@@ -94,7 +94,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     }
                     .AnalysisViews => {
                         doc_heading("da_h1", "Analysis Tabs & Visualizers", st_h1, mut v)
-                        doc_para("da_p1", "• Analysis: Main triage workspace with protocol/flow/text filters, mini Topology & TCP Seq/ACK Ladder switcher, Flow Health donut, Protocol byte share, severity-coded Timeline, virtualized Packet List, Inspector (Packet Details / Stream TCP / Reconstructed), color-coded Hex/ASCII/Fields byte viewer, and Findings sidebar.", st_body, mut v)
+                        doc_para("da_p1", "• Analysis: Dossier-inspired cockpit with a two-bar header (primary tabs + capture KPI strip), Navigation sidebar (protocol counts, Conversations, Top Talkers bars, display-filter & Saved Filters), 4 center graphs (Topology, Flow Graph, TCP Seq/ACK Ladder, Service Map), Traffic/Health/Protocols HUD, Timeline with 5 protocol/anomaly event lanes, side-by-side Packet List + stacked Inspector/Hex view, and Diagnostics / AI Insights right sidebar.", st_body, mut v)
                         doc_para("da_p2", "• Flows: Full bidirectional conversation table showing packet/byte counts, duration, TCP handshake RTT, Window Scale / SACK flags, retransmissions, dup-ACKs, and one-click jump into filtered Analysis.", st_body, mut v)
                         doc_para("da_p3", "• Protocols: Protocol distribution breakdown by packet count and byte share.", st_body, mut v)
                         doc_para("da_p4", "• Topology: Expanded interactive host-to-host communication graph; click a host to filter traffic.", st_body, mut v)

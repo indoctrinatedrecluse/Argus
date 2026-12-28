@@ -1,0 +1,268 @@
+namespace argus_ui
+
+/// Render a real directional Flow Graph (top conversations as weighted curved ribbons).
+pub fn draw_flow_graph_view(s: AppState, mut v: ui.View<Msg>) {
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 9.5 } })
+    let st_btn = v.style(ui.Style {
+        bg: .Some(c_card()),
+        hover_bg: .Some(c_card_hi()),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        color: .Some(c_text()),
+        radius: 3.0,
+        pad: ui.Insets.xy(5.0, 1.5),
+        font: ui.Font { size_pt: 8.5, tabular_digits: true },
+    })
+
+    if s.report.flows.len() == 0 {
+        v.text("fg_empty", "No flows loaded.", st_muted)
+        return
+    }
+
+    let max_flows: u64 = if s.report.flows.len() < 8 { s.report.flows.len() } else { 8 }
+    let max_b: u64 = 1
+    for i in 0..max_flows {
+        if s.report.flows[i].bytes > max_b { max_b = s.report.flows[i].bytes }
+    }
+
+    let flows = s.report.flows
+    let sev_map: Map<u64, u8> = Map.new()
+    for f in s.report.findings {
+        if f.flow_id == 0 { continue }
+        let lv: u8 = if f.severity == "High" { 2u8 } else if f.severity == "Medium" { 1u8 } else { 0u8 }
+        let prev = sev_map.lookup(f.flow_id) ?? 0u8
+        if lv > prev { sev_map.insert(f.flow_id, lv) }
+    }
+
+    v.grid("fg_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 142.0 }, gap: 6.0 }, [.Fixed { pt: 292.0 }, .Fixed { pt: 196.0 }]) { mut v =>
+        v.canvas_static("fg_cv", ui.Size { w: 288.0, h: 138.0 }) { mut c =>
+            let w = c.bounds.w
+            let h = c.bounds.h
+            let grid_st = ui.canvas.StrokeStyle.plain(c_border().with_alpha(0.28))
+            let gy: f32 = 24.0
+            while gy < h {
+                c.line(ui.canvas.Pt.new(0.0, gy), ui.canvas.Pt.new(w, gy), grid_st)
+                gy = gy + 28.0
+            }
+            let lx: f32 = 22.0
+            let rx: f32 = w - 22.0
+            let dy = if max_flows > 1 { (h - 32.0) / (max_flows - 1).to_f32() } else { 0.0 }
+            for i in 0..max_flows {
+                let fl = flows[i]
+                let y = 16.0 + i.to_f32() * dy
+                let weight = fl.bytes.to_f32() / max_b.to_f32()
+                let thick = 1.6 + weight * 6.5
+                let sev = sev_map.lookup(fl.id) ?? 0u8
+                let col = if sev >= 2u8 {
+                    c_red().with_alpha(0.88)
+                } else if sev == 1u8 {
+                    c_amber().with_alpha(0.86)
+                } else if fl.protocol == "UDP" {
+                    c_green().with_alpha(0.82)
+                } else {
+                    c_cyan().with_alpha(0.82)
+                }
+                let p0 = ui.canvas.Pt.new(lx, y)
+                let p1 = ui.canvas.Pt.new(rx, y)
+                let mid = ui.canvas.Pt.new((lx + rx) * 0.5, y - 4.0 + (i % 2).to_f32() * 8.0)
+                c.quad_bezier(p0, mid, p1, ui.canvas.StrokeStyle {
+                    width: thick,
+                    ink: col,
+                    dash_period: 0.0,
+                    dash_duty: 1.0,
+                    drift: ui.canvas.Drift.Slide { period_ns: 2200000000 },
+                })
+                c.pulse(p0, mid, p1, 0.0, 0.18, 7.0, ui.canvas.StrokeStyle { width: thick + 1.0, ink: col.with_alpha(1.0), drift: ui.canvas.Drift.Slide { period_ns: 1800000000 } })
+                c.ring(p0, 4.5, 0.0, 6.2831853, 0.9, ui.canvas.StrokeStyle { width: 1.8, ink: c_cyan() })
+                c.ring(p1, 4.5, 0.0, 6.2831853, 0.9, ui.canvas.StrokeStyle { width: 1.8, ink: col })
+            }
+        }
+        v.scroll("fg_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..max_flows {
+                let fl = flows[i]
+                v.button_styled(
+                    "fg_r_$i",
+                    "#${fl.id} ${fl.protocol} ${fmt_bytes(fl.bytes)} (${fl.packets}p)",
+                    st_btn,
+                    .SelectFlowFilter(fl.id),
+                )
+            }
+        }
+    }
+}
+
+priv fn role_bucket_index(role: str) -> u64 {
+    if role == "DNS" {
+        1
+    } else if role == "TLS/HTTPS" {
+        2
+    } else if role == "HTTP" {
+        3
+    } else if role == "QUIC" {
+        4
+    } else if role == "DHCP" {
+        5
+    } else {
+        0
+    }
+}
+
+/// Render a real Service Map grouped by detected endpoint role (`Client`, `DNS`, `TLS`, `HTTP`, `QUIC`, `DHCP`).
+pub fn draw_service_map_view(s: AppState, mut v: ui.View<Msg>) {
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 9.0 } })
+    let st_chip = v.style(ui.Style {
+        bg: .Some(c_bg().with_alpha(0.88)),
+        hover_bg: .Some(c_cyan().with_alpha(0.24)),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        color: .Some(c_text()),
+        radius: 3.0,
+        pad: ui.Insets.xy(5.0, 2.0),
+        font: ui.Font { size_pt: 8.5, tabular_digits: true },
+    })
+
+    if s.caches.hosts.len() == 0 {
+        v.text("sm_empty", "No services observed yet.", st_muted)
+        return
+    }
+
+    let counts: Vec<u64> = Vec.filled(6, 0)
+    let bytes: Vec<u64> = Vec.filled(6, 0)
+    let worst: Vec<u8> = Vec.filled(6, 0u8)
+    for h in s.caches.hosts {
+        let bi = role_bucket_index(h.role_hint)
+        counts[bi] = counts[bi] + 1
+        bytes[bi] = bytes[bi] + h.total_bytes
+        if h.severity_level > worst[bi] { worst[bi] = h.severity_level }
+    }
+    let labels: [str] = ["Clients", "DNS", "TLS/HTTPS", "HTTP", "QUIC", "DHCP"]
+    let xs: [f32] = [74.0, 250.0, 420.0, 250.0, 420.0, 120.0]
+    let ys: [f32] = [72.0, 36.0, 36.0, 108.0, 108.0, 118.0]
+
+    v.stack("sm_stk", ui.Box { w: .Fixed { pt: 492.0 }, h: .Fixed { pt: 142.0 } }) { mut v =>
+        v.canvas_static("sm_cv", ui.Size { w: 492.0, h: 142.0 }) { mut c =>
+            let grid_st = ui.canvas.StrokeStyle.plain(c_border().with_alpha(0.25))
+            let gx: f32 = 30.0
+            while gx < c.bounds.w {
+                c.line(ui.canvas.Pt.new(gx, 0.0), ui.canvas.Pt.new(gx, c.bounds.h), grid_st)
+                gx = gx + 38.0
+            }
+            let hub = ui.canvas.Pt.new(xs[0], ys[0])
+            for bi in 1..6u64 {
+                if counts[bi] == 0 { continue }
+                let dst = ui.canvas.Pt.new(xs[bi], ys[bi])
+                let col = if worst[bi] >= 2u8 { c_red() } else if worst[bi] == 1u8 { c_amber() } else { c_cyan() }
+                let ctrl = ui.canvas.Pt.new((hub.x + dst.x) * 0.5, (hub.y + dst.y) * 0.5 - 10.0)
+                c.quad_bezier(hub, ctrl, dst, ui.canvas.StrokeStyle { width: 2.2, ink: col.with_alpha(0.82), dash_period: 8.0, dash_duty: 0.6, drift: ui.canvas.Drift.Slide { period_ns: 2200000000 } })
+            }
+            for bi in 0..6u64 {
+                if counts[bi] == 0 { continue }
+                let p = ui.canvas.Pt.new(xs[bi], ys[bi])
+                let col = if worst[bi] >= 2u8 { c_red() } else if worst[bi] == 1u8 { c_amber() } else if bi == 0 { c_cyan() } else { c_green() }
+                c.ring(p, if bi == 0 { 16.0 } else { 13.0 }, 0.0, 6.2831853, 0.85, ui.canvas.StrokeStyle { width: 2.4, ink: col })
+            }
+        }
+        for bi in 0..6u64 {
+            if counts[bi] == 0 { continue }
+            let left = if xs[bi] > 42.0 { xs[bi] - 42.0 } else { 2.0 }
+            let top = if ys[bi] + 15.0 < 124.0 { ys[bi] + 14.0 } else { ys[bi] - 28.0 }
+            let filter_code: u8 = match bi {
+                1 => 3u8,
+                2 => 4u8,
+                3 => 5u8,
+                4 => 9u8,
+                5 => 8u8,
+                _ => 0u8,
+            }
+            v.col("sm_np_$bi", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: left, top: top, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.button_styled("sm_nb_$bi", "${labels[bi]} (${counts[bi]}) ${fmt_bytes(bytes[bi])}", st_chip, .SelectProtoFilter(filter_code))
+            }
+        }
+    }
+}
+
+/// Render the upgraded Packet/Flow Timeline: histogram + 5 real protocol event lanes.
+pub fn draw_timeline_lanes(s: AppState, sel_idx: u64, mut v: ui.View<Msg>) {
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.5 } })
+    let buckets = s.caches.timeline
+    let max_bucket = s.caches.timeline_max
+    let packets = s.report.packets
+    let p_cnt = packets.len()
+    let sel_pos = if p_cnt > 1 { sel_idx.to_f32() / (p_cnt - 1).to_f32() } else { 0.0 }
+    let min_ts: u64 = if p_cnt > 0 { packets[0].ts_ns } else { 0 }
+    let max_ts: u64 = if p_cnt > 0 { packets[p_cnt - 1].ts_ns } else { 0 }
+    let span: u64 = if max_ts > min_ts { max_ts - min_ts } else { 0 }
+    let find_pkts = s.caches.finding_pkts
+
+    let st_l_tcp = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 8.0 } })
+    let st_l_tls = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 8.0 } })
+    let st_l_http = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: 8.0 } })
+    let st_l_dns = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xa78bfau32, 1.0)), font: ui.Font { size_pt: 8.0 } })
+    let st_l_bad = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 8.0 } })
+
+    v.row("tl_head_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        v.text("tl_lbl", "Packet / Flow Timeline • ${fmt_duration(s.report.capture.duration_ns)} • ${s.caches.filtered.len()}/${p_cnt} pkts", st_muted)
+        v.text("tl_lg1", "■ TCP", st_l_tcp)
+        v.text("tl_lg2", "■ TLS/QUIC", st_l_tls)
+        v.text("tl_lg3", "■ HTTP/WS", st_l_http)
+        v.text("tl_lg4", "■ DNS/DHCP", st_l_dns)
+        v.text("tl_lg5", "■ Anomaly", st_l_bad)
+    }
+
+    v.canvas_static("tl_cv", ui.Size { w: 656.0, h: 48.0 }) { mut c =>
+        let w = c.bounds.w
+        let usable = w - 16.0
+        let hist_bot: f32 = 25.0
+        let n = buckets.len()
+        let step = usable / n.to_f32()
+        c.line(ui.canvas.Pt.new(8.0, hist_bot), ui.canvas.Pt.new(w - 8.0, hist_bot), ui.canvas.StrokeStyle.plain(c_border()))
+        for i in 0..n {
+            let bk = buckets[i]
+            if bk.packet_count == 0 { continue }
+            let x = 8.0 + i.to_f32() * step + step * 0.5
+            let bh = 3.0 + (bk.packet_count.to_f32() / max_bucket.to_f32()) * (hist_bot - 5.0)
+            let col = if bk.severity_level >= 2u8 { c_red() } else if bk.severity_level == 1u8 { c_amber() } else { c_cyan().with_alpha(0.78) }
+            c.line(ui.canvas.Pt.new(x, hist_bot), ui.canvas.Pt.new(x, hist_bot - bh), ui.canvas.StrokeStyle { width: if step * 0.6 > 2.5 { step * 0.6 } else { 2.5 }, ink: col })
+        }
+
+        // 5 real event-lane strips below the histogram (TCP, TLS, HTTP, DNS, Anomalies)
+        let lane_ys: [f32] = [30.0, 35.0, 40.0, 45.0, 50.0]
+        for li in 0..5u64 {
+            c.line(ui.canvas.Pt.new(8.0, lane_ys[li]), ui.canvas.Pt.new(w - 8.0, lane_ys[li]), ui.canvas.StrokeStyle.plain(c_border().with_alpha(0.28)))
+        }
+        let sample_step: u64 = if p_cnt > 180 { p_cnt / 180 } else { 1 }
+        let idx: u64 = 0
+        while idx < p_cnt {
+            let p = packets[idx]
+            let pos = if span > 0 {
+                let rel = if p.ts_ns >= min_ts { p.ts_ns - min_ts } else { 0 }
+                rel.to_f32() / span.to_f32()
+            } else if p_cnt > 1 {
+                idx.to_f32() / (p_cnt - 1).to_f32()
+            } else {
+                0.0
+            }
+            let x = 8.0 + pos * usable
+            if p.transport_proto == "TCP" {
+                c.line(ui.canvas.Pt.new(x, lane_ys[0]), ui.canvas.Pt.new(x + 2.5, lane_ys[0]), ui.canvas.StrokeStyle { width: 2.5, ink: c_cyan().with_alpha(0.85) })
+            }
+            if p.app_proto == "TLS" || p.app_proto == "QUIC" {
+                c.line(ui.canvas.Pt.new(x, lane_ys[1]), ui.canvas.Pt.new(x + 2.5, lane_ys[1]), ui.canvas.StrokeStyle { width: 2.5, ink: c_green().with_alpha(0.9) })
+            }
+            if p.app_proto == "HTTP" || p.app_proto == "WS" {
+                c.line(ui.canvas.Pt.new(x, lane_ys[2]), ui.canvas.Pt.new(x + 2.5, lane_ys[2]), ui.canvas.StrokeStyle { width: 2.5, ink: c_amber().with_alpha(0.9) })
+            }
+            if p.app_proto == "DNS" || p.app_proto == "DHCP" {
+                c.line(ui.canvas.Pt.new(x, lane_ys[3]), ui.canvas.Pt.new(x + 2.5, lane_ys[3]), ui.canvas.StrokeStyle { width: 2.5, ink: ui.Color.from_rgb(0xa78bfau32, 0.9) })
+            }
+            if find_pkts.contains(p.id) || p.is_malformed {
+                c.line(ui.canvas.Pt.new(x, lane_ys[4]), ui.canvas.Pt.new(x + 3.0, lane_ys[4]), ui.canvas.StrokeStyle { width: 3.0, ink: c_red() })
+            }
+            idx = idx + sample_step
+        }
+
+        // Amber selection cursor spanning histogram + all 5 lanes
+        let sx = 8.0 + sel_pos * usable
+        c.line(ui.canvas.Pt.new(sx, 1.0), ui.canvas.Pt.new(sx, 47.0), ui.canvas.StrokeStyle { width: 1.8, ink: c_amber() })
+    }
+}

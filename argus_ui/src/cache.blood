@@ -102,7 +102,7 @@ pub fn rebuild_capture_caches(mut s: AppState) {
             tmax = bk.packet_count
         }
     }
-    let topo_mini = build_topology_layout(hosts, s.report.flows, s.report.findings, 360.0, 122.0, 8)
+    let topo_mini = build_topology_layout(hosts, s.report.flows, s.report.findings, 492.0, 140.0, 8)
     let topo_full = build_topology_layout(hosts, s.report.flows, s.report.findings, 820.0, 300.0, 12)
 
     s.caches.hosts = hosts
