@@ -11,11 +11,20 @@ pub enum MdKind {
     Paragraph
 }
 
+/// Clickable deterministic citation extracted from AI Markdown (`pkt #N`, `flow #N`, `RULE-...`).
+@derive(Eq)
+pub enum CitationKind {
+    Packet(u64)
+    Flow(u64)
+    Rule(str)
+}
+
 /// Standardized Markdown block produced by `parse_markdown` for uniform native UI rendering.
 @derive(Eq)
 pub struct MdBlock {
     pub kind: MdKind
     pub text: str
+    pub citations: Vec<CitationKind> = []
 }
 
 priv fn strip_inline_md(s: str) -> str {
@@ -23,7 +32,136 @@ priv fn strip_inline_md(s: str) -> str {
     s.replace("**", "").replace("__", "").replace("`", "")
 }
 
-/// Parse standard Markdown into clean display blocks (headings, lists, quotes, fenced code, paragraphs).
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_rule_char(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8
+}
+
+priv fn is_ascii_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn match_word_ci(bs: [u8], pos: u64, word: [u8]) -> bool {
+    if pos + word.len() > bs.len() {
+        return false
+    }
+    for i in 0..word.len() {
+        if is_ascii_lower(bs[pos + i]) != word[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_u64_at(bs: [u8], start: u64) -> (bool, u64, u64) {
+    let i = start
+    let val: u64 = 0
+    let digits: u64 = 0
+    while i < bs.len() && is_ascii_digit(bs[i]) {
+        if digits < 15 {
+            val = val * 10 + (bs[i] - 48u8).to_u64()
+        }
+        digits = digits + 1
+        i = i + 1
+    }
+    (digits > 0 && val > 0, val, i)
+}
+
+priv fn push_citation_unique(mut out: Vec<CitationKind>, c: CitationKind) {
+    if out.len() >= 8 {
+        return
+    }
+    for i in 0..out.len() {
+        if out[i] == c {
+            return
+        }
+    }
+    out.push(c.clone())
+}
+
+/// Extract deterministic clickable citations (`pkt #N`, `packet #N`, `flow #N`, `RULE-...`).
+pub fn extract_citations(text: str) -> Vec<CitationKind> {
+    let out: Vec<CitationKind> = []
+    let bs = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bs.len() && out.len() < 8 {
+        let prev_is_alnum = if i > 0 {
+            let p = bs[i - 1]
+            (p >= 65u8 && p <= 90u8) || (p >= 97u8 && p <= 122u8) || is_ascii_digit(p) || p == 95u8
+        } else {
+            false
+        }
+        if !prev_is_alnum {
+            if match_word_ci(bs, i, [112u8, 107u8, 116u8]) {
+                let j = i + 3
+                while j < bs.len() && bs[j] == 32u8 { j = j + 1 }
+                if j < bs.len() && bs[j] == 35u8 {
+                    let (ok, num, end_i) = parse_u64_at(bs, j + 1)
+                    if ok {
+                        push_citation_unique(mut out, .Packet(num))
+                        i = end_i
+                        continue
+                    }
+                }
+            }
+            if match_word_ci(bs, i, [112u8, 97u8, 99u8, 107u8, 101u8, 116u8]) {
+                let j = i + 6
+                while j < bs.len() && bs[j] == 32u8 { j = j + 1 }
+                if j < bs.len() && bs[j] == 35u8 {
+                    let (ok, num, end_i) = parse_u64_at(bs, j + 1)
+                    if ok {
+                        push_citation_unique(mut out, .Packet(num))
+                        i = end_i
+                        continue
+                    }
+                }
+            }
+            if match_word_ci(bs, i, [102u8, 108u8, 111u8, 119u8]) {
+                let j = i + 4
+                while j < bs.len() && bs[j] == 32u8 { j = j + 1 }
+                if j < bs.len() && bs[j] == 35u8 {
+                    let (ok, num, end_i) = parse_u64_at(bs, j + 1)
+                    if ok {
+                        push_citation_unique(mut out, .Flow(num))
+                        i = end_i
+                        continue
+                    }
+                }
+            }
+            if i + 5 < bs.len() && bs[i] == 82u8 && bs[i + 1] == 85u8 && bs[i + 2] == 76u8 && bs[i + 3] == 69u8 && bs[i + 4] == 45u8 {
+                let j = i + 5
+                while j < bs.len() && is_rule_char(bs[j]) {
+                    j = j + 1
+                }
+                while j > i + 5 && bs[j - 1] == 45u8 {
+                    j = j - 1
+                }
+                if j > i + 5 {
+                    let rid = std.text.from_utf8_lossy(bs[i..j])
+                    push_citation_unique(mut out, .Rule(rid))
+                    i = j
+                    continue
+                }
+            }
+        }
+        i = i + 1
+    }
+    out
+}
+
+/// Format a citation as a compact UI badge label.
+pub fn citation_label(c: CitationKind) -> str {
+    match c {
+        .Packet(id) => "pkt #$id",
+        .Flow(id) => "flow #$id",
+        .Rule(rid) => rid.clone(),
+    }
+}
+
+/// Parse standard Markdown into clean display blocks with pre-extracted clickable citations.
 pub fn parse_markdown(md: str) -> Vec<MdBlock> {
     let blocks: Vec<MdBlock> = []
     let in_code = false
@@ -35,24 +173,38 @@ pub fn parse_markdown(md: str) -> Vec<MdBlock> {
             continue
         }
         if in_code {
-            blocks.push(MdBlock { kind: .CodeLine, text: raw.clone() })
+            let clean_code = raw.clone()
+            let cites = extract_citations(clean_code)
+            blocks.push(MdBlock { kind: .CodeLine, text: clean_code, citations: cites })
             continue
         }
         if trimmed.len() == 0 {
             continue
         }
         if trimmed.starts_with("### ") {
-            blocks.push(MdBlock { kind: .H3, text: strip_inline_md(trimmed[4..trimmed.len()].trim()) })
+            let t = strip_inline_md(trimmed[4..trimmed.len()].trim())
+            let c = extract_citations(t)
+            blocks.push(MdBlock { kind: .H3, text: t, citations: c })
         } else if trimmed.starts_with("## ") {
-            blocks.push(MdBlock { kind: .H2, text: strip_inline_md(trimmed[3..trimmed.len()].trim()) })
+            let t = strip_inline_md(trimmed[3..trimmed.len()].trim())
+            let c = extract_citations(t)
+            blocks.push(MdBlock { kind: .H2, text: t, citations: c })
         } else if trimmed.starts_with("# ") {
-            blocks.push(MdBlock { kind: .H1, text: strip_inline_md(trimmed[2..trimmed.len()].trim()) })
+            let t = strip_inline_md(trimmed[2..trimmed.len()].trim())
+            let c = extract_citations(t)
+            blocks.push(MdBlock { kind: .H1, text: t, citations: c })
         } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
-            blocks.push(MdBlock { kind: .Bullet, text: "• ${strip_inline_md(trimmed[2..trimmed.len()].trim())}" })
+            let t = "• ${strip_inline_md(trimmed[2..trimmed.len()].trim())}"
+            let c = extract_citations(t)
+            blocks.push(MdBlock { kind: .Bullet, text: t, citations: c })
         } else if trimmed.starts_with("> ") {
-            blocks.push(MdBlock { kind: .Quote, text: strip_inline_md(trimmed[2..trimmed.len()].trim()) })
+            let t = strip_inline_md(trimmed[2..trimmed.len()].trim())
+            let c = extract_citations(t)
+            blocks.push(MdBlock { kind: .Quote, text: t, citations: c })
         } else {
-            blocks.push(MdBlock { kind: .Paragraph, text: strip_inline_md(trimmed) })
+            let t = strip_inline_md(trimmed)
+            let c = extract_citations(t)
+            blocks.push(MdBlock { kind: .Paragraph, text: t, citations: c })
         }
     }
     blocks

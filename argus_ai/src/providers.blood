@@ -75,6 +75,7 @@ pub struct ProviderConfig {
 pub struct AiConfigFile {
     pub active_provider: str = "ollama"
     pub redact_cloud: bool = true
+    pub stream_responses: bool = true
     pub openai: ProviderConfig
     pub openrouter: ProviderConfig
     pub deepseek: ProviderConfig

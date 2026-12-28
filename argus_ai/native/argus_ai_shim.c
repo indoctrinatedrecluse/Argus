@@ -57,13 +57,18 @@ static void zero_and_free_wide(wchar_t *p) {
  * Returns HTTP status code (> 0) on response received, or negative code on transport error.
  * Response body bytes written to `out_buf` (bounded by `out_cap`) and length stored in `*out_len`.
  */
-int32_t argus_http_post_json(
+typedef struct ArgusAsyncJob ArgusAsyncJob;
+static void append_stream_chunk(ArgusAsyncJob *job, const uint8_t *chunk, size_t len);
+
+static int32_t http_post_json_impl(
     const uint8_t *url_ptr, uint64_t url_len,
     const uint8_t *auth_header_ptr, uint64_t auth_header_len,
     const uint8_t *body_ptr, uint64_t body_len,
     int32_t timeout_ms,
     uint8_t *out_buf, uint64_t out_cap,
-    uint64_t *out_len
+    uint64_t *out_len,
+    ArgusAsyncJob *stream_job,
+    int32_t stream_sse
 ) {
     if (out_len) {
         *out_len = 0;
@@ -147,7 +152,9 @@ int32_t argus_http_post_json(
             auth_w = NULL;
         }
     }
-    const wchar_t *ct_hdr = L"Content-Type: application/json\r\nAccept: application/json\r\n";
+    const wchar_t *ct_hdr = stream_sse
+        ? L"Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n"
+        : L"Content-Type: application/json\r\nAccept: application/json\r\n";
     WinHttpAddRequestHeaders(
         h_request,
         ct_hdr,
@@ -197,7 +204,10 @@ int32_t argus_http_post_json(
         if (!WinHttpReadData(h_request, chunk, to_read, &read_bytes) || read_bytes == 0) {
             break;
         }
-        if (total < (size_t)out_cap) {
+        if (stream_job && stream_sse) {
+            append_stream_chunk(stream_job, chunk, (size_t)read_bytes);
+            total = (total + (size_t)read_bytes) <= (size_t)out_cap ? (total + (size_t)read_bytes) : (size_t)out_cap;
+        } else if (total < (size_t)out_cap) {
             size_t space = (size_t)out_cap - total;
             size_t take = (size_t)read_bytes < space ? (size_t)read_bytes : space;
             memcpy(out_buf + total, chunk, take);
@@ -213,6 +223,20 @@ int32_t argus_http_post_json(
         *out_len = (uint64_t)total;
     }
     return (int32_t)status_code;
+}
+
+int32_t argus_http_post_json(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    return http_post_json_impl(
+        url_ptr, url_len, auth_header_ptr, auth_header_len,
+        body_ptr, body_len, timeout_ms, out_buf, out_cap, out_len, NULL, 0
+    );
 }
 
 /*
@@ -292,6 +316,7 @@ typedef struct ArgusAsyncJob {
     uint8_t *body;
     uint64_t body_len;
     int32_t timeout_ms;
+    int32_t stream_sse;
     uint8_t *resp_buf;
     uint64_t resp_cap;
     uint64_t resp_len;
@@ -339,16 +364,32 @@ static uint8_t *dup_bytes(const uint8_t *src, uint64_t len) {
     return p;
 }
 
+static void append_stream_chunk(ArgusAsyncJob *job, const uint8_t *chunk, size_t len) {
+    if (!job || !chunk || len == 0) {
+        return;
+    }
+    EnterCriticalSection(&g_job_lock);
+    if (!job->discarded && job->resp_buf && job->resp_len < job->resp_cap) {
+        size_t space = (size_t)(job->resp_cap - job->resp_len);
+        size_t take = len < space ? len : space;
+        memcpy(job->resp_buf + job->resp_len, chunk, take);
+        job->resp_len += (uint64_t)take;
+    }
+    LeaveCriticalSection(&g_job_lock);
+}
+
 static DWORD WINAPI async_post_thread(LPVOID param) {
     ArgusAsyncJob *job = (ArgusAsyncJob *)param;
     uint64_t out_len = 0;
-    int32_t status = argus_http_post_json(
+    int32_t status = http_post_json_impl(
         job->url, job->url_len,
         job->auth, job->auth_len,
         job->body, job->body_len,
         job->timeout_ms,
         job->resp_buf, job->resp_cap,
-        &out_len
+        &out_len,
+        job->stream_sse ? job : NULL,
+        job->stream_sse
     );
     /* Wipe auth header as soon as the request completes. */
     if (job->auth && job->auth_len > 0) {
@@ -359,7 +400,9 @@ static DWORD WINAPI async_post_thread(LPVOID param) {
     }
     EnterCriticalSection(&g_job_lock);
     job->status_code = status;
-    job->resp_len = out_len;
+    if (!job->stream_sse) {
+        job->resp_len = out_len;
+    }
     LONG drop = job->discarded;
     if (!drop) {
         InterlockedExchange(&job->done, 1);
@@ -372,11 +415,12 @@ static DWORD WINAPI async_post_thread(LPVOID param) {
     return 0;
 }
 
-uint64_t argus_http_post_async_start(
+uint64_t argus_http_post_async_start_ex(
     const uint8_t *url_ptr, uint64_t url_len,
     const uint8_t *auth_header_ptr, uint64_t auth_header_len,
     const uint8_t *body_ptr, uint64_t body_len,
-    int32_t timeout_ms
+    int32_t timeout_ms,
+    int32_t stream_sse
 ) {
     if (!url_ptr || url_len == 0) {
         return 0;
@@ -406,6 +450,7 @@ uint64_t argus_http_post_async_start(
         }
     }
     job->timeout_ms = timeout_ms;
+    job->stream_sse = stream_sse ? 1 : 0;
     job->resp_cap = 262144;
     job->resp_buf = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, (size_t)job->resp_cap);
     if (!job->url || !job->resp_buf) {
@@ -442,6 +487,18 @@ uint64_t argus_http_post_async_start(
     return id;
 }
 
+uint64_t argus_http_post_async_start(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms
+) {
+    return argus_http_post_async_start_ex(
+        url_ptr, url_len, auth_header_ptr, auth_header_len,
+        body_ptr, body_len, timeout_ms, 0
+    );
+}
+
 int32_t argus_http_post_async_poll(
     uint64_t job_id,
     int32_t *out_status,
@@ -457,6 +514,7 @@ int32_t argus_http_post_async_poll(
 
     ArgusAsyncJob *finished = NULL;
     int32_t state = -1;
+    uint64_t partial_take = 0;
     EnterCriticalSection(&g_job_lock);
     ArgusAsyncJob **cur = &g_jobs;
     while (*cur) {
@@ -467,6 +525,10 @@ int32_t argus_http_post_async_poll(
                 state = 1;
             } else {
                 state = 0;
+                if ((*cur)->stream_sse && (*cur)->resp_len > 0 && out_buf && out_cap > 0 && (*cur)->resp_buf) {
+                    partial_take = (*cur)->resp_len < out_cap ? (*cur)->resp_len : out_cap;
+                    memcpy(out_buf, (*cur)->resp_buf, (size_t)partial_take);
+                }
             }
             break;
         }
@@ -474,6 +536,9 @@ int32_t argus_http_post_async_poll(
     }
     LeaveCriticalSection(&g_job_lock);
 
+    if (state == 0 && out_len) {
+        *out_len = partial_take;
+    }
     if (finished) {
         if (out_status) { *out_status = finished->status_code; }
         uint64_t take = finished->resp_len < out_cap ? finished->resp_len : out_cap;
@@ -544,6 +609,18 @@ int64_t argus_dpapi_protect(const uint8_t *in_ptr, uint64_t in_len, uint8_t *out
 int64_t argus_dpapi_unprotect(const uint8_t *in_ptr, uint64_t in_len, uint8_t *out_buf, uint64_t out_cap) {
     (void)in_ptr; (void)in_len; (void)out_buf; (void)out_cap;
     return -10;
+}
+
+uint64_t argus_http_post_async_start_ex(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms,
+    int32_t stream_sse
+) {
+    (void)url_ptr; (void)url_len; (void)auth_header_ptr; (void)auth_header_len;
+    (void)body_ptr; (void)body_len; (void)timeout_ms; (void)stream_sse;
+    return 0;
 }
 
 uint64_t argus_http_post_async_start(

@@ -18,6 +18,7 @@ priv fn render_markdown_blocks(blocks: [argus_ai.MdBlock], mut v: ui.View<Msg>) 
     let st_bullet = v.style(ui.Style { color: .Some(c_text()), pad: ui.Insets { left: 10.0, top: 1.0, right: 0.0, bottom: 1.0, specified: true }, font: ui.Font { size_pt: 11.5 } })
     let st_quote = v.style(ui.Style { bg: .Some(c_card_hi()), border: .Some(c_cyan().with_alpha(0.5)), border_w: 1.0, color: .Some(c_muted()), radius: 3.0, pad: ui.Insets.xy(10.0, 4.0), font: ui.Font { size_pt: 11.0 } })
     let st_code = v.style(ui.Style { bg: .Some(c_bg()), color: .Some(c_cyan()), pad: ui.Insets.xy(8.0, 2.0), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
+    let st_cite = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.16)), hover_bg: .Some(c_cyan().with_alpha(0.32)), border: .Some(c_cyan().with_alpha(0.65)), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(6.0, 1.5), font: ui.Font { size_pt: 9.5, tabular_digits: true } })
 
     for i in 0..blocks.len() {
         let bk = blocks[i]
@@ -29,6 +30,14 @@ priv fn render_markdown_blocks(blocks: [argus_ai.MdBlock], mut v: ui.View<Msg>) 
             .Quote => v.text("md_$i", bk.text, st_quote),
             .CodeLine => v.text("md_$i", bk.text, st_code),
             .Paragraph => v.text("md_$i", bk.text, st_body),
+        }
+        if bk.citations.len() > 0 {
+            v.row("mdc_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                for ci in 0..bk.citations.len() {
+                    let ct = bk.citations[ci]
+                    v.button_styled("mdcb_${i}_$ci", "↗ ${argus_ai.citation_label(ct)}", st_cite, .JumpToCitation(ct.clone()))
+                }
+            }
         }
     }
 }
@@ -63,28 +72,32 @@ pub fn draw_ai_tab(s: AppState, mut v: ui.View<Msg>) {
                 v.button_styled("ap_ds", "DeepSeek", if active_p == .DeepSeek { st_tab_on } else { st_tab }, .SelectAiProvider(.DeepSeek))
                 v.button_styled("ap_gm", "Gemini", if active_p == .Gemini { st_tab_on } else { st_tab }, .SelectAiProvider(.Gemini))
                 v.button_styled("ap_ol", "Ollama (Local)", if active_p == .Ollama { st_tab_on } else { st_tab }, .SelectAiProvider(.Ollama))
-                v.button_styled("ap_red", if s.ai_config.redact_cloud { "Redaction: ON" } else { "Redaction: OFF" }, if s.ai_config.redact_cloud { st_tab_on } else { st_tab }, .ToggleAiRedact)
-                v.button_styled("ap_set", "BYOK Settings...", st_tab, .SelectTab(.Settings))
+                v.button_styled("ap_red", if s.ai_config.redact_cloud { "Redact: ON" } else { "Redact: OFF" }, if s.ai_config.redact_cloud { st_tab_on } else { st_tab }, .ToggleAiRedact)
+                v.button_styled("ap_stm", if s.ai_config.stream_responses { "Stream: ON" } else { "Stream: OFF" }, if s.ai_config.stream_responses { st_tab_on } else { st_tab }, .ToggleAiStream)
+                v.button_styled("ap_set", "Settings...", st_tab, .SelectTab(.Settings))
             }
-            v.text("ai_meta", "Model: ${pcfg.model}  •  Endpoint: ${pcfg.endpoint}  •  Key: ${if has_key { "ready" } else { "missing (open Settings)" }}  •  Exec: background worker", st_muted)
-            v.row("ai_act_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("ai_meta", "Model: ${pcfg.model}  •  Endpoint: ${pcfg.endpoint}  •  Key: ${if has_key { "ready" } else { "missing (open Settings)" }}", st_muted)
+            v.row("ai_act_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 v.button_styled("ai_exp_cap", if is_busy { "Running..." } else { "Explain Capture" }, st_tab_on, .AiExplainCapture)
-                v.button_styled("ai_exp_fnd", "Explain Selected Finding", st_tab, .AiExplainFinding)
+                v.button_styled("ai_exp_fnd", "Explain Finding", st_tab, .AiExplainFinding)
                 if is_busy {
-                    v.button_styled("ai_cancel", "Cancel Request", st_err, .AiCancel)
+                    v.button_styled("ai_cancel", "Cancel", st_err, .AiCancel)
                 }
                 v.button_styled("ai_clr", "Clear Output", st_tab, .AiClearOutput)
+                if s.ai_history.len() > 0 {
+                    v.button_styled("ai_hclr", "Clear History (${s.ai_history.len()})", st_tab, .AiClearHistory)
+                }
             }
             v.row("ai_q_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.field("ai_q_in", "Ask a question about this capture...", s.ai_question, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st_field }, { move q => .SetAiQuestion(q) })
+                v.field("ai_q_in", "Ask a question about this capture...", s.ai_question, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st_field }, { move q => .SetAiQuestion(q) })
                 v.button_styled("ai_ask", "Ask AI", st_tab_on, .AiAskQuestion)
             }
         }
 
         // Adaptive Markdown Output Section (expands to fill all remaining space!)
-        v.col("ai_out", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: st_panel }) { mut v =>
-            v.text("ao_hdr", if is_busy { "RUNNING IN BACKGROUND  •  ${s.ai_last_meta}" } else if s.ai_last_meta.len() > 0 { "RESPONSE  •  ${s.ai_last_meta}" } else { "RESPONSE (STANDARD MARKDOWN)" }, st_title)
-            if is_busy {
+        v.col("ai_out", ui.Box { w: .Fill, h: .Fill, gap: 5.0, style: st_panel }) { mut v =>
+            v.text("ao_hdr", if is_busy && s.ai_streaming_live { "STREAMING LIVE  •  ${s.ai_last_meta}" } else if is_busy { "RUNNING IN BACKGROUND  •  ${s.ai_last_meta}" } else if s.ai_last_meta.len() > 0 { "RESPONSE  •  ${s.ai_last_meta}" } else { "RESPONSE (STANDARD MARKDOWN + CLICKABLE CITATIONS)" }, st_title)
+            if is_busy && !s.ai_streaming_live {
                 v.text("ao_busy", "Waiting for ${pcfg.model} on a background worker thread — you can switch tabs or inspect packets while it runs.", st_muted)
             }
             if s.ai_error.len() > 0 {
@@ -92,9 +105,19 @@ pub fn draw_ai_tab(s: AppState, mut v: ui.View<Msg>) {
             }
             v.scroll("ao_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_card }) { mut v =>
                 if s.ai_md_blocks.len() == 0 {
-                    v.text("ao_empty", if is_busy { "Request in flight..." } else if s.has_capture { "Click 'Explain Capture', 'Explain Selected Finding', or ask a question above. Responses are requested in standard Markdown." } else { "Load a capture first, then ask AI to explain findings & causal chains." }, st_muted)
+                    v.text("ao_empty", if is_busy { "Request in flight..." } else if s.has_capture { "Click 'Explain Capture', 'Explain Finding', or ask a question above. Cited pkt #, flow #, and RULE-... tokens become clickable jump buttons." } else { "Load a capture first, then ask AI to explain findings & causal chains." }, st_muted)
                 } else {
                     render_markdown_blocks(s.ai_md_blocks, mut v)
+                }
+            }
+            if s.ai_history.len() > 0 {
+                v.row("ai_hist_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                    v.text("ah_lbl", "Saved History:", st_muted)
+                    let h_start: u64 = if s.ai_history.len() > 4 { s.ai_history.len() - 4 } else { 0 }
+                    for hi in h_start..s.ai_history.len() {
+                        let he = s.ai_history[hi]
+                        v.button_styled("ah_$hi", "${he.label} (${he.model})", st_tab, .SelectAiHistory(hi))
+                    }
                 }
             }
         }

@@ -1,0 +1,94 @@
+namespace argus_ai
+
+/// One persisted non-authoritative AI Q&A / explanation entry tied to a capture fingerprint.
+/// Strictly never stores API keys or raw packet bytes.
+@derive(Eq, std.Json)
+pub struct AiHistoryEntry {
+    pub label: str
+    pub provider: str
+    pub model: str
+    pub markdown: str
+}
+
+@derive(Eq, std.Json)
+priv struct AiHistoryFile {
+    fingerprint: str
+    entries: Vec<AiHistoryEntry> = []
+}
+
+/// Restrict fingerprint filenames strictly to ASCII hex characters to prevent path traversal.
+pub fn sanitize_fingerprint(fp: str) -> str {
+    let bs = std.bytes.of_str(fp)
+    let out = ""
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let is_hex = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+        if is_hex && out.len() < 32 {
+            out.push(std.text.from_utf8_lossy(bs[i..i + 1]))
+        }
+    }
+    if out.len() == 0 { "unknown" } else { out }
+}
+
+pub fn ai_history_dir() -> str needs { std.sys.Env } {
+    std.path.join(argus_config_dir(), "ai_history")
+}
+
+pub fn ai_history_path(fingerprint: str) -> str needs { std.sys.Env } {
+    let safe = sanitize_fingerprint(fingerprint)
+    std.path.join(ai_history_dir(), "$safe.json")
+}
+
+/// Load persisted AI conversation history for the given capture FNV-1a64 fingerprint.
+pub fn load_ai_history(fingerprint: str) -> Vec<AiHistoryEntry> needs { std.sys.Env, std.sys.Fs } {
+    let p = ai_history_path(fingerprint)
+    let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return []
+    }
+    let parsed: Option<Vec<AiHistoryEntry>> = try {
+        let txt = std.sys.Fs.read_text(p)?
+        let f: AiHistoryFile = std.json.decode(txt)?
+        .Some(f.entries)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(entries) { entries } else { [] }
+}
+
+/// Persist up to the 20 most recent AI entries for the given capture fingerprint.
+pub fn save_ai_history(fingerprint: str, entries: [AiHistoryEntry]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = ai_history_dir()
+    let capped: Vec<AiHistoryEntry> = []
+    let start: u64 = if entries.len() > 20 { entries.len() - 20 } else { 0 }
+    for i in start..entries.len() {
+        capped.push(entries[i].clone())
+    }
+    let payload = AiHistoryFile {
+        fingerprint: sanitize_fingerprint(fingerprint),
+        entries: capped,
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let raw = std.json.encode(payload)
+        std.sys.write_text(ai_history_path(fingerprint), raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Delete persisted history for the given capture fingerprint.
+pub fn clear_ai_history(fingerprint: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let p = ai_history_path(fingerprint)
+    try {
+        if std.sys.Fs.exists(p)? {
+            std.sys.write_text(p, "{\"fingerprint\":\"${sanitize_fingerprint(fingerprint)}\",\"entries\":[]}")?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}

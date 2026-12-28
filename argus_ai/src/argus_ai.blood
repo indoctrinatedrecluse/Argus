@@ -11,6 +11,7 @@ priv struct ChatReq {
     model: str
     messages: Vec<ChatMsg>
     temperature: f64 = 0.1
+    stream: bool = false
 }
 
 /// Structured result of an AI explanation request (always marked non-authoritative).
@@ -61,6 +62,55 @@ pub fn parse_chat_response(body_json: str) -> (bool, str) {
     }
 }
 
+/// Parse accumulated OpenAI-compatible SSE (`data: {...}`) text deltas into Markdown.
+/// Falls back cleanly to non-SSE JSON response parsing when no `data:` events are present.
+pub fn parse_sse_content(raw: str) -> (bool, str) {
+    let acc = ""
+    let saw_sse = false
+    for line in raw.lines() {
+        let t = line.trim()
+        if !t.starts_with("data:") {
+            continue
+        }
+        saw_sse = true
+        let payload = t[5..t.len()].trim()
+        if payload.len() == 0 || payload == "[DONE]" {
+            continue
+        }
+        let cursor = std.json.Cursor.new(std.bytes.of_str(payload))
+        let piece: Option<str> = try {
+            let choices = cursor.field("choices")?
+            let first = choices.index(0)?
+            let delta = first.field("delta")?
+            .Some(delta.field("content")?.as_str()?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if piece is .Some(s) {
+            acc.push(s)
+        } else {
+            let msg_piece: Option<str> = try {
+                let choices = cursor.field("choices")?
+                let first = choices.index(0)?
+                let msg = first.field("message")?
+                .Some(msg.field("content")?.as_str()?)
+            } catch {
+                std.json.Bad { .. } => .None
+            }
+            if msg_piece is .Some(s) {
+                acc.push(s)
+            }
+        }
+    }
+    if saw_sse {
+        return (true, acc)
+    }
+    if raw.trim().starts_with("{") {
+        return parse_chat_response(raw)
+    }
+    (false, "")
+}
+
 /// Handle for an in-flight background AI request executed on an OS worker thread.
 @derive(Eq)
 pub struct AiJobHandle {
@@ -68,17 +118,19 @@ pub struct AiJobHandle {
     pub provider_name: str
     pub model: str
     pub label: str
+    pub streaming: bool = false
 }
 
 /// Result of polling a background AI job.
 @derive(Eq)
 pub enum AiPollResult {
     Pending
+    Streaming(str)
     Done(AiResponse)
     Missing
 }
 
-priv fn finalize_http_response(pname: str, model: str, status: i32, out_buf: [u8], out_len: u64, out_cap: u64) -> AiResponse {
+priv fn finalize_http_response(pname: str, model: str, status: i32, out_buf: [u8], out_len: u64, out_cap: u64, streaming: bool) -> AiResponse {
     if status <= 0 {
         return AiResponse {
             ok: false,
@@ -92,7 +144,12 @@ priv fn finalize_http_response(pname: str, model: str, status: i32, out_buf: [u8
 
     let clamped = if out_len < out_cap { out_len } else { out_cap }
     let body_text = std.text.from_utf8_lossy(out_buf[0..clamped])
-    let (ok, text) = parse_chat_response(body_text)
+    let (ok, text) = if streaming {
+        let (sse_ok, sse_txt) = parse_sse_content(body_text)
+        if sse_ok && sse_txt.len() > 0 { (true, sse_txt) } else { parse_chat_response(body_text) }
+    } else {
+        parse_chat_response(body_text)
+    }
     if status >= 200 && status < 300 && ok {
         AiResponse {
             ok: true,
@@ -115,7 +172,7 @@ priv fn finalize_http_response(pname: str, model: str, status: i32, out_buf: [u8
     }
 }
 
-priv fn encode_chat_request(cfg: AiConfigFile, sec: AiSecrets, provider: ProviderId, user_prompt: str) -> (bool, str, str, str, Vec<u8>, Vec<u8>, Vec<u8>) {
+priv fn encode_chat_request(cfg: AiConfigFile, sec: AiSecrets, provider: ProviderId, user_prompt: str, stream: bool) -> (bool, str, str, str, Vec<u8>, Vec<u8>, Vec<u8>) {
     let pcfg = get_provider_config(cfg, provider)
     let pname = provider_display_name(provider)
     let key = get_provider_key(sec, provider)
@@ -131,6 +188,7 @@ priv fn encode_chat_request(cfg: AiConfigFile, sec: AiSecrets, provider: Provide
             ChatMsg { role: "system", content: system_prompt_markdown() },
             ChatMsg { role: "user", content: user_prompt.clone() },
         ],
+        stream: stream,
     }
     let body_bytes = std.bytes.of_str(std.json.encode(req))
     let url_bytes = std.bytes.of_str(pcfg.endpoint.trim())
@@ -144,6 +202,7 @@ priv fn encode_chat_request(cfg: AiConfigFile, sec: AiSecrets, provider: Provide
 }
 
 /// Start a background OpenAI-compatible `/chat/completions` POST on a worker thread.
+/// Uses SSE token streaming when `cfg.stream_responses` is true.
 pub fn start_chat_async(
     cfg: AiConfigFile,
     sec: AiSecrets,
@@ -151,23 +210,34 @@ pub fn start_chat_async(
     user_prompt: str,
     label: str,
 ) -> std.Result<AiJobHandle, str> needs { AiNative } {
-    let (ok, pname, model, err, url_bytes, auth_bytes, body_bytes) = encode_chat_request(cfg, sec, provider, user_prompt)
+    let stream = cfg.stream_responses
+    let (ok, pname, model, err, url_bytes, auth_bytes, body_bytes) = encode_chat_request(cfg, sec, provider, user_prompt, stream)
     if !ok {
         return .Err(err)
     }
-    let job_id = AiNative.http_post_async_start(
-        url_bytes, url_bytes.len(),
-        auth_bytes, auth_bytes.len(),
-        body_bytes, body_bytes.len(),
-        60000i32,
-    )
+    let job_id = if stream {
+        AiNative.http_post_async_start_ex(
+            url_bytes, url_bytes.len(),
+            auth_bytes, auth_bytes.len(),
+            body_bytes, body_bytes.len(),
+            60000i32,
+            1i32,
+        )
+    } else {
+        AiNative.http_post_async_start(
+            url_bytes, url_bytes.len(),
+            auth_bytes, auth_bytes.len(),
+            body_bytes, body_bytes.len(),
+            60000i32,
+        )
+    }
     if job_id == 0 {
         return .Err("Failed to start background HTTP worker thread for $pname.")
     }
-    .Ok(AiJobHandle { id: job_id, provider_name: pname, model: model, label: label.clone() })
+    .Ok(AiJobHandle { id: job_id, provider_name: pname, model: model, label: label.clone(), streaming: stream })
 }
 
-/// Non-blocking poll of an in-flight background AI request.
+/// Non-blocking poll of an in-flight background AI request (yields partial Markdown when streaming).
 pub fn poll_chat_async(handle: AiJobHandle) -> AiPollResult needs { AiNative } {
     let out_cap: u64 = 262144
     let out_buf: Vec<u8> = Vec.filled(out_cap, 0u8)
@@ -181,9 +251,17 @@ pub fn poll_chat_async(handle: AiJobHandle) -> AiPollResult needs { AiNative } {
         mut out_len,
     )
     if st == 0i32 {
+        if handle.streaming && out_len > 0 {
+            let clamped = if out_len < out_cap { out_len } else { out_cap }
+            let raw = std.text.from_utf8_lossy(out_buf[0..clamped])
+            let (ok, partial) = parse_sse_content(raw)
+            if ok && partial.len() > 0 {
+                return .Streaming(partial)
+            }
+        }
         .Pending
     } else if st == 1i32 {
-        .Done(finalize_http_response(handle.provider_name, handle.model, status, out_buf, out_len, out_cap))
+        .Done(finalize_http_response(handle.provider_name, handle.model, status, out_buf, out_len, out_cap, handle.streaming))
     } else {
         .Missing
     }
@@ -203,7 +281,7 @@ pub fn run_chat(
     provider: ProviderId,
     user_prompt: str,
 ) -> AiResponse needs { AiNative } {
-    let (ok, pname, model, err, url_bytes, auth_bytes, body_bytes) = encode_chat_request(cfg, sec, provider, user_prompt)
+    let (ok, pname, model, err, url_bytes, auth_bytes, body_bytes) = encode_chat_request(cfg, sec, provider, user_prompt, false)
     if !ok {
         return AiResponse {
             ok: false,
@@ -231,7 +309,7 @@ pub fn run_chat(
         out_cap,
         mut out_len,
     )
-    finalize_http_response(pname, model, status, out_buf, out_len, out_cap)
+    finalize_http_response(pname, model, status, out_buf, out_len, out_cap, false)
 }
 
 /// Build the forensic capture-explanation prompt.

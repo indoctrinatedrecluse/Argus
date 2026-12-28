@@ -64,6 +64,7 @@ test "async background chat job finishes cleanly on invalid url" {
             let res = poll_chat_async(handle)
             match res {
                 .Pending => {}
+                .Streaming(_) => {}
                 .Done(resp) => {
                     assert !resp.ok
                     assert resp.status_code == -3i32 || resp.status_code == -4i32
@@ -78,4 +79,31 @@ test "async background chat job finishes cleanly on invalid url" {
         }
         assert finished
     }
+}
+
+test "markdown citation extractor finds packets, flows, and rules" {
+    let cites = extract_citations("Check pkt #12, Packet #15, flow #3, and RULE-DNS-LATENCY (also pkt #12).")
+    assert cites.len() == 4
+    assert cites[0] == .Packet(12)
+    assert cites[1] == .Packet(15)
+    assert cites[2] == .Flow(3)
+    assert cites[3] == .Rule("RULE-DNS-LATENCY")
+}
+
+test "sse parser accumulates delta chunks and falls back to json" {
+    let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"## Hi\\n\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"- pkt #7\"}}]}\n\ndata: [DONE]\n"
+    let (ok, txt) = parse_sse_content(sse)
+    assert ok
+    assert txt == "## Hi\n- pkt #7"
+
+    let plain = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"non-sse ok\"}}]}"
+    let (ok2, txt2) = parse_sse_content(plain)
+    assert ok2
+    assert txt2 == "non-sse ok"
+}
+
+test "fingerprint sanitizer blocks path traversal chars" {
+    assert sanitize_fingerprint("../../etc/passwd") == "ecad"
+    assert sanitize_fingerprint("4c148b83092bec40") == "4c148b83092bec40"
+    assert sanitize_fingerprint("!!!") == "unknown"
 }

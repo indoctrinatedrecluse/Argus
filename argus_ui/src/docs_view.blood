@@ -71,7 +71,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     .QuickStart => {
                         doc_heading("dq_h1", "Quick Start & Keyboard Shortcuts", st_h1, mut v)
                         doc_para("dq_p1", "1. Open a capture via the top-bar 'Open...' button (Ctrl+O), the empty-state path input, or launch argus_ui.exe <path-to-capture.pcapng>.", st_body, mut v)
-                        doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, DNS, TLS, HTTP, ARP), free-text search (IP, port, protocol, info), Top Talkers, or Conversations.", st_body, mut v)
+                        doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, ARP, DNS, TLS, HTTP, WS, DHCP), free-text search (IP, port, protocol, info), Top Talkers, or Conversations.", st_body, mut v)
                         doc_para("dq_p3", "3. Click any packet row to inspect L2/L3/L4/Payload byte spans, TCP stream reassembly, and reconstructed DNS/TLS/HTTP/WebSocket/DHCP transactions.", st_body, mut v)
                         doc_para("dq_p4", "4. Click any finding card on the right (or inside Diagnostics) to jump straight to its packet and highlight its exact Evidence byte span in red.", st_body, mut v)
                         doc_para("dq_p5", "5. Use 'Replay' in the top bar to step through packets at 250 ms intervals, or export the full deterministic report from the Reports tab.", st_body, mut v)
@@ -126,9 +126,10 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("dai_s2", "• Keys are masked by default in Settings with a Show / Edit / Hide toggle beside each provider, wiped with SecureZeroMemory after HTTP dispatch, and never written to JSON reports or logs.", st_body, mut v)
                         doc_para("dai_s3", "• All HTTP/HTTPS calls use OS WinHTTP with Schannel TLS and system root CAs (not Blood's unaudited TLS package).", st_body, mut v)
                         doc_para("dai_s4", "• Redaction is ON by default for cloud providers (masks IPs, domains, SNIs, and local paths before sending). Local Ollama skips redaction automatically.", st_body, mut v)
-                        doc_heading("dai_h2c", "Background Execution & Markdown Output", st_h2, mut v)
-                        doc_para("dai_b1", "• Explain Capture, Explain Selected Finding, and Ask AI dispatch to a Win32 worker thread and poll cleanly without blocking UI navigation or packet inspection. Use 'Cancel Request' to discard an in-flight call.", st_body, mut v)
-                        doc_para("dai_b2", "• All prompts request standard Markdown responses, parsed and rendered natively in an adaptive scrolling view.", st_body, mut v)
+                        doc_heading("dai_h2c", "Streaming, Citations & Per-Capture History", st_h2, mut v)
+                        doc_para("dai_b1", "• Explain Capture, Explain Finding, and Ask AI run on a background Win32 worker thread with live SSE token streaming (toggle 'Stream: ON/OFF'). Use 'Cancel' to discard an in-flight call immediately.", st_body, mut v)
+                        doc_para("dai_b2", "• All prompts request standard Markdown. Cited 'pkt #N', 'flow #N', and 'RULE-...' tokens render as clickable jump buttons that open Analysis and highlight exact packet/evidence spans.", st_body, mut v)
+                        doc_para("dai_b3", "• Completed responses are saved per capture FNV-1a64 fingerprint in %APPDATA%\\Argus\\ai_history\\<fp>.json (max 20 entries, zero API keys stored) and reload automatically when reopening the capture.", st_body, mut v)
                     }
                     .CliMcp => {
                         doc_heading("dm_h1", "Headless CLI & MCP Server (Option C)", st_h1, mut v)

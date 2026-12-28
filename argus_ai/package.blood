@@ -5,6 +5,7 @@ Package {
         symbols: [
             "argus_http_post_json",
             "argus_http_post_async_start",
+            "argus_http_post_async_start_ex",
             "argus_http_post_async_poll",
             "argus_http_post_async_cancel",
             "argus_dpapi_protect",

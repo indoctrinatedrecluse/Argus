@@ -72,6 +72,7 @@ pub enum Msg {
     BrowseCompare
     SelectAiProvider(argus_ai.ProviderId)
     ToggleAiRedact
+    ToggleAiStream
     SetAiQuestion(str)
     AiExplainCapture
     AiExplainFinding
@@ -79,6 +80,9 @@ pub enum Msg {
     AiPollTick
     AiCancel
     AiClearOutput
+    AiClearHistory
+    SelectAiHistory(u64)
+    JumpToCitation(argus_ai.CitationKind)
     SelectDocSection(DocSection)
     ToggleRevealKey(argus_ai.ProviderId)
     SetProviderKey(argus_ai.ProviderId, str)
@@ -138,6 +142,8 @@ pub struct AppState {
     pub ai_error: str = ""
     pub ai_md_blocks: Vec<argus_ai.MdBlock> = []
     pub ai_pending_job: Option<argus_ai.AiJobHandle> = .None
+    pub ai_streaming_live: bool = false
+    pub ai_history: Vec<argus_ai.AiHistoryEntry> = []
     pub doc_section: DocSection = DocSection.Overview
     pub reveal_openai: bool = false
     pub reveal_openrouter: bool = false
@@ -229,7 +235,7 @@ priv fn active_highlight_span(s: AppState, p: argus_core.PacketRecord) -> (bool,
     }
 }
 
-priv fn load_capture_from_path(mut s: AppState, path: str) needs { std.sys.Fs } {
+priv fn load_capture_from_path(mut s: AppState, path: str) needs { std.sys.Fs, std.sys.Env } {
     let trimmed = path.trim()
     if trimmed.len() == 0 {
         s.status_msg = "Enter a path to a .pcap or .pcapng file."
@@ -259,6 +265,11 @@ priv fn load_capture_from_path(mut s: AppState, path: str) needs { std.sys.Fs } 
         s.packet_offset = 0
         s.replay_active = false
         s.active_tab = .Analysis
+        s.ai_history = argus_ai.load_ai_history(s.report.manifest.capture_fingerprint_fnv1a64)
+        s.ai_md_blocks = []
+        s.ai_last_meta = ""
+        s.ai_error = ""
+        s.ai_streaming_live = false
         rebuild_capture_caches(mut s)
         s.status_msg = "Loaded ${s.report.capture.packet_count} packets from ${s.source_label}"
     } catch {
@@ -939,6 +950,7 @@ pub fn main() -> u8 {
                             s.ai_error = ""
                         }
                         .ToggleAiRedact => s.ai_config.redact_cloud = !s.ai_config.redact_cloud,
+                        .ToggleAiStream => s.ai_config.stream_responses = !s.ai_config.stream_responses,
                         .SetAiQuestion(q) => s.ai_question = q,
                         .AiClearOutput => {
                             let old_id: u64 = if s.ai_pending_job is .Some(h) { h.id } else { 0 }
@@ -946,15 +958,88 @@ pub fn main() -> u8 {
                                 argus_ai.cancel_chat_async(old_id)
                                 s.ai_pending_job = .None
                             }
+                            s.ai_streaming_live = false
                             s.ai_md_blocks = []
                             s.ai_last_meta = ""
                             s.ai_error = ""
+                        }
+                        .AiClearHistory => {
+                            s.ai_history = []
+                            if s.has_capture {
+                                let _ok = argus_ai.clear_ai_history(s.report.manifest.capture_fingerprint_fnv1a64)
+                                s.status_msg = "Cleared saved AI history for this capture."
+                            }
+                        }
+                        .SelectAiHistory(idx) => {
+                            if idx < s.ai_history.len() {
+                                let he = s.ai_history[idx]
+                                s.ai_error = ""
+                                s.ai_last_meta = "${he.provider} / ${he.model} (${he.label}) [history]"
+                                s.ai_md_blocks = argus_ai.parse_markdown(he.markdown)
+                            }
+                        }
+                        .JumpToCitation(cite) => {
+                            match cite {
+                                .Packet(pid) => {
+                                    if pid > 0 && pid <= s.report.packets.len() {
+                                        s.selected_packet = pid
+                                        s.has_evidence_hl = false
+                                        if s.hl_layer == .Evidence { s.hl_layer = .L4 }
+                                        s.active_tab = .Analysis
+                                        ensure_selected_visible(mut s)
+                                        rebuild_inspector_cache(mut s)
+                                        s.status_msg = "Jumped to cited packet #$pid"
+                                    } else {
+                                        s.status_msg = "Cited packet #$pid is outside loaded capture (1..${s.report.packets.len()})."
+                                    }
+                                }
+                                .Flow(fid) => {
+                                    if fid > 0 && fid <= s.report.flows.len() {
+                                        s.flow_filter = fid
+                                        s.proto_filter = 0u8
+                                        s.packet_offset = 0
+                                        s.active_tab = .Analysis
+                                        rebuild_filter_cache(mut s)
+                                        s.status_msg = "Filtered to cited flow #$fid"
+                                    } else {
+                                        s.status_msg = "Cited flow #$fid not found in capture."
+                                    }
+                                }
+                                .Rule(rid) => {
+                                    let matched: Option<u64> = .None
+                                    for fi in 0..s.report.findings.len() {
+                                        if s.report.findings[fi].rule_id == rid {
+                                            matched = .Some(fi)
+                                            break
+                                        }
+                                    }
+                                    if matched is .Some(fi) {
+                                        s.selected_finding = fi
+                                        s.active_tab = .Analysis
+                                        rebuild_finding_cache(mut s)
+                                        let f = s.report.findings[fi]
+                                        if f.evidence.len() > 0 {
+                                            let ev = f.evidence[0]
+                                            s.selected_packet = ev.packet_id
+                                            s.evidence_hl = ev.span
+                                            s.has_evidence_hl = true
+                                            s.hl_layer = .Evidence
+                                            ensure_selected_visible(mut s)
+                                        }
+                                        rebuild_inspector_cache(mut s)
+                                        s.status_msg = "Jumped to finding $rid"
+                                    } else {
+                                        s.status_msg = "No finding with rule $rid in loaded capture."
+                                    }
+                                }
+                            }
                         }
                         .AiCancel => {
                             let old_id: u64 = if s.ai_pending_job is .Some(h) { h.id } else { 0 }
                             if old_id > 0 {
                                 argus_ai.cancel_chat_async(old_id)
                                 s.ai_pending_job = .None
+                                s.ai_streaming_live = false
                                 s.ai_error = "Request cancelled."
                                 s.ai_last_meta = ""
                             }
@@ -964,12 +1049,28 @@ pub fn main() -> u8 {
                             if cur_job is .Some(h) {
                                 match argus_ai.poll_chat_async(h) {
                                     .Pending => cmds.after(std.time.millis(120), .AiPollTick),
+                                    .Streaming(partial) => {
+                                        s.ai_streaming_live = true
+                                        s.ai_error = ""
+                                        s.ai_md_blocks = argus_ai.parse_markdown(partial)
+                                        cmds.after(std.time.millis(120), .AiPollTick)
+                                    }
                                     .Done(resp) => {
                                         s.ai_pending_job = .None
+                                        s.ai_streaming_live = false
                                         if resp.ok {
                                             s.ai_error = ""
                                             s.ai_last_meta = "${resp.provider_name} / ${resp.model} (${h.label})"
                                             s.ai_md_blocks = argus_ai.parse_markdown(resp.markdown)
+                                            if s.has_capture {
+                                                s.ai_history.push(argus_ai.AiHistoryEntry {
+                                                    label: h.label.clone(),
+                                                    provider: resp.provider_name.clone(),
+                                                    model: resp.model.clone(),
+                                                    markdown: resp.markdown.clone(),
+                                                })
+                                                let _saved = argus_ai.save_ai_history(s.report.manifest.capture_fingerprint_fnv1a64, s.ai_history)
+                                            }
                                             s.status_msg = "AI explanation ready (${resp.provider_name})"
                                         } else {
                                             s.ai_error = resp.error_message
@@ -978,6 +1079,7 @@ pub fn main() -> u8 {
                                     }
                                     .Missing => {
                                         s.ai_pending_job = .None
+                                        s.ai_streaming_live = false
                                         s.ai_error = "Background AI worker handle was lost."
                                     }
                                 }
