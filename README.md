@@ -31,7 +31,7 @@
 - **AI Intelligence (Non-Authoritative):**
   - *Option A (In-App BYOK):* Background-executed Markdown explanations via OpenAI (& compatible), OpenRouter (& compatible), DeepSeek, Gemini / Google AI Studio, and local Ollama with IP/domain/SNI redaction, custom endpoints, reveal/hide key toggles, OS WinHTTP/Schannel TLS, and Windows DPAPI secret encryption at rest.
   - *Option C (MCP Server):* `argus.exe --mcp` stdio JSON-RPC 2.0 server exposing deterministic analysis, evidence summarization, diffing, and capture-status tools to external AI agents.
-- **Native Workbench UI:** Dark-mode GPU-accelerated desktop workbench featuring Analysis (Filters, Topology/TCP Sequence ladder, Flow Health, Timeline, virtualized Packet List, Inspector, color-coded Hex/ASCII/Fields viewer), Capture, Flows, Protocols, Topology, Diagnostics, Diff, AI Analyze, Settings, in-app Documentation, and Reports tabs.
+- **Native Workbench UI:** Dark-mode GPU-accelerated desktop workbench with a responsive, resize-adaptive layout featuring Analysis (Filters, Topology/TCP Sequence ladder, Flow Health, Timeline, virtualized Packet List, Inspector, color-coded Hex/ASCII/Fields viewer), Capture, Flows, Protocols, Topology, Diagnostics, Diff, AI Analyze, Settings, in-app Documentation, and Reports tabs.
 - **Out of Scope:** Bundling Npcap free edition or GPL `tshark`/Wireshark, treating AI output as authoritative proof, or using unaudited pure-Blood crypto for API keys or cloud transport.
 
 ---
