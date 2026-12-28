@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-latest
+    env:
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_SHA256: "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        shell: pwsh
+        run: |
+          $url = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $env:BLOOD_SHA256) {
+            throw "Blood SHA-256 mismatch: expected $env:BLOOD_SHA256, got $actual"
+          }
+          Expand-Archive -Path $zip -DestinationPath "C:\blood_dist" -Force
+          $binDir = Get-ChildItem -Path "C:\blood_dist" -Recurse -Filter "blood.exe" | Select-Object -First 1 -ExpandProperty DirectoryName
+          "BloodPATH=$binDir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - name: Check, lint, test, and build ARGUS
+        shell: pwsh
+        run: .\scripts\build.ps1
+
+      - name: Smoke-test fixture analysis & MCP ping
+        shell: pwsh
+        run: |
+          $json = .\target\argus.exe .\fixtures\mixed_protocols.pcap
+          if ($LASTEXITCODE -ne 0) { throw "fixture analysis failed" }
+          $rep = ($json -join "`n") | ConvertFrom-Json
+          if ($rep.capture.packet_count -ne 13) { throw "unexpected packet count: $($rep.capture.packet_count)" }
+          $mcp = '{"jsonrpc":"2.0","id":1,"method":"ping"}' + "`n" | .\target\argus.exe --mcp
+          if ($LASTEXITCODE -ne 0 -or -not ($mcp -match '"result":\{\}')) { throw "MCP ping failed: $mcp" }
+
+      - name: Upload built Windows binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: argus-windows-x64
+          path: |
+            target/argus.exe
+            target/argus_ui.exe
+            LICENSE
+            NOTICE
+            fixtures/mixed_protocols.pcap

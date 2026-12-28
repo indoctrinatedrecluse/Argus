@@ -21,6 +21,8 @@ param(
     [Alias("skip-tests")]
     [switch]$SkipTests,
 
+    [switch]$Release,
+
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
 )
@@ -34,6 +36,8 @@ if ($ExtraArgs) {
         switch ($arg) {
             "--skip-tests" { $SkipTests = $true }
             "-skip-tests"  { $SkipTests = $true }
+            "--release"    { $Release = $true }
+            "-release"     { $Release = $true }
             "--run"        { $Run = $true }
             "-run"         { $Run = $true }
             "-h" {
@@ -126,12 +130,32 @@ try {
     $CliOut = Join-Path $TargetDir "argus.exe"
     $UiOut  = Join-Path $TargetDir "argus_ui.exe"
 
-    Invoke-Step "blood build argus_cli" { & $Blood build argus_cli.main -o $CliOut }
-    Invoke-Step "blood build argus_ui"  { & $Blood build argus_ui.main -o $UiOut }
+    $BuildMode = if ($Release) { "--release" } else { "--dev" }
+    Invoke-Step "blood build argus_cli ($BuildMode)" { & $Blood build $BuildMode argus_cli.main -o $CliOut }
+    Invoke-Step "blood build argus_ui ($BuildMode)"  { & $Blood build $BuildMode argus_ui.main -o $UiOut }
 
     Write-Host "Build complete:" -ForegroundColor Green
     Write-Host "  CLI: $CliOut"
     Write-Host "  UI:  $UiOut"
+
+    if ($Release) {
+        $DistDir = Join-Path $RepoRoot "dist"
+        $StageDir = Join-Path $DistDir "argus-v0.3.0-poc-windows-x64"
+        $ZipOut = Join-Path $DistDir "argus-v0.3.0-poc-windows-x64.zip"
+        if (Test-Path -LiteralPath $StageDir) { Remove-Item -Recurse -Force -LiteralPath $StageDir }
+        if (Test-Path -LiteralPath $ZipOut) { Remove-Item -Force -LiteralPath $ZipOut }
+        New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "fixtures") | Out-Null
+        Copy-Item -LiteralPath $CliOut -Destination $StageDir
+        Copy-Item -LiteralPath $UiOut -Destination $StageDir
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") -Destination $StageDir
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "NOTICE") -Destination $StageDir
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "fixtures\mixed_protocols.pcap") -Destination (Join-Path $StageDir "fixtures")
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "fixtures\README.md") -Destination (Join-Path $StageDir "fixtures")
+        Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipOut -Force
+        $Hash = (Get-FileHash -Path $ZipOut -Algorithm SHA256).Hash.ToLower()
+        Write-Host "Release bundle: $ZipOut" -ForegroundColor Green
+        Write-Host "  SHA-256: $Hash"
+    }
 
     if ($Run) {
         Write-Host "==> launching argus_ui.exe" -ForegroundColor Cyan

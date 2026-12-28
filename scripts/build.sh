@@ -9,6 +9,7 @@ set -euo pipefail
 
 RUN=0
 SKIP_TESTS=0
+RELEASE=0
 CAPTURE_PATH=""
 
 usage() {
@@ -18,6 +19,7 @@ Usage: ./scripts/build.sh [options] [capture.pcap|capture.pcapng]
 Options:
   -run, --run                  Launch argus_ui after building
   --skip-tests, -skip-tests    Skip `blood test`
+  --release, -release          Build with --release
   -h, --help                   Show this help message
 EOF
 }
@@ -30,6 +32,10 @@ while [ "$#" -gt 0 ]; do
             ;;
         --skip-tests|-skip-tests)
             SKIP_TESTS=1
+            shift
+            ;;
+        --release|-release)
+            RELEASE=1
             shift
             ;;
         -h|--help)
@@ -172,11 +178,16 @@ else
     UI_RUN="$UI_OUT"
 fi
 
-echo "==> blood build argus_cli"
-"$BLOOD" build argus_cli.main -o "$CLI_OUT"
+BUILD_MODE="--dev"
+if [ "$RELEASE" -eq 1 ]; then
+    BUILD_MODE="--release"
+fi
 
-echo "==> blood build argus_ui"
-"$BLOOD" build argus_ui.main -o "$UI_OUT"
+echo "==> blood build argus_cli ($BUILD_MODE)"
+"$BLOOD" build "$BUILD_MODE" argus_cli.main -o "$CLI_OUT"
+
+echo "==> blood build argus_ui ($BUILD_MODE)"
+"$BLOOD" build "$BUILD_MODE" argus_ui.main -o "$UI_OUT"
 
 echo "Build complete:"
 echo "  CLI: $CLI_OUT"
