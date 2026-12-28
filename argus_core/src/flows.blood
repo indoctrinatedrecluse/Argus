@@ -16,6 +16,8 @@ priv struct DirState {
     has_ack: bool = false
     last_ack: u32 = 0
     last_win: u16 = 0
+    has_syn_ts: bool = false
+    syn_ts_ns: u64 = 0
 }
 
 priv fn fmt_endpoint(ip: str, port: u16) -> str {
@@ -102,8 +104,26 @@ pub fn track_flows(packets: [PacketRecord]) -> FlowTrackResult {
 
             if is_syn && is_ack {
                 flows[flow_idx].syn_ack_count = flows[flow_idx].syn_ack_count + 1
+                let peer_st = if is_forward { rev_states[flow_idx] } else { fwd_states[flow_idx] }
+                if !flows[flow_idx].handshake_rtt_known && peer_st.has_syn_ts && pkt.ts_ns >= peer_st.syn_ts_ns {
+                    flows[flow_idx].handshake_rtt_us = (pkt.ts_ns - peer_st.syn_ts_ns) / 1000
+                    flows[flow_idx].handshake_rtt_known = true
+                }
             } else if is_syn {
                 flows[flow_idx].syn_count = flows[flow_idx].syn_count + 1
+                if !st.has_syn_ts {
+                    st.has_syn_ts = true
+                    st.syn_ts_ns = pkt.ts_ns
+                }
+            }
+            if pkt.tcp_has_win_scale && pkt.tcp_win_scale > flows[flow_idx].max_win_scale {
+                flows[flow_idx].max_win_scale = pkt.tcp_win_scale
+            }
+            if pkt.tcp_sack_permitted {
+                flows[flow_idx].sack_permitted = true
+            }
+            if pkt.tcp_sack_blocks > 0u8 {
+                flows[flow_idx].sack_blocks = flows[flow_idx].sack_blocks + pkt.tcp_sack_blocks.to_u64()
             }
             if is_fin { flows[flow_idx].fin_count = flows[flow_idx].fin_count + 1 }
             if is_rst { flows[flow_idx].rst_count = flows[flow_idx].rst_count + 1 }

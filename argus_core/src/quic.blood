@@ -1,0 +1,162 @@
+namespace argus_core
+
+/// Parsed RFC 9000 QUIC Long Header metadata record.
+@derive(Eq, std.Json)
+pub struct QuicPacketRecord {
+    pub packet_id: u64
+    pub flow_id: u64
+    pub packet_type: str
+    pub version_hex: str
+    pub dcid_hex: str
+    pub scid_hex: str
+    pub token_len: u64
+    pub is_version_neg: bool
+    pub is_malformed: bool
+    pub span: ByteSpan
+}
+
+priv fn quic_hex_slice(data: [u8], start: u64, len: u64) -> str {
+    let out = ""
+    let end = start + len
+    if end > data.len() {
+        return ""
+    }
+    for i in start..end {
+        out.push(fmt_hex_byte(data[i]))
+    }
+    out
+}
+
+priv fn quic_version_label(ver: u32) -> str {
+    match ver {
+        0x00000000u32 => "VersionNeg",
+        0x00000001u32 => "v1",
+        0x6b3343cfu32 => "v2",
+        _ => {
+            let b0 = fmt_hex_byte(((ver >> 24) & 0xffu32).to_u8())
+            let b1 = fmt_hex_byte(((ver >> 16) & 0xffu32).to_u8())
+            let b2 = fmt_hex_byte(((ver >> 8) & 0xffu32).to_u8())
+            let b3 = fmt_hex_byte((ver & 0xffu32).to_u8())
+            "0x$b0$b1$b2$b3"
+        }
+    }
+}
+
+priv fn quic_read_varint_len(data: [u8], pos: u64, end: u64) -> (bool, u64, u64) {
+    if pos >= end {
+        return (false, 0, pos)
+    }
+    let first = data[pos]
+    let tag = (first >> 6) & 0x03u8
+    let width: u64 = match tag {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    }
+    if pos + width > end {
+        return (false, 0, end)
+    }
+    let val = (first & 0x3fu8).to_u64()
+    for i in 1..width {
+        val = (val << 8) | data[pos + i].to_u64()
+    }
+    (true, val, pos + width)
+}
+
+/// Dissect RFC 9000 QUIC Long Header packets carried over UDP (typically port 443).
+pub fn analyze_quic_packets(data: [u8], mut packets: Vec<PacketRecord>, packet_flow_ids: [u64]) -> Vec<QuicPacketRecord> {
+    let out: Vec<QuicPacketRecord> = []
+    for i in 0..packets.len() {
+        let p = packets[i]
+        if p.transport_proto != "UDP" || !p.has_payload_span {
+            continue
+        }
+        let s = p.payload_span.start
+        let e = p.payload_span.end
+        if e - s < 6 || e > data.len() {
+            continue
+        }
+        let first = data[s]
+        // Long header bit = 0x80. Check port 443 or known QUIC version (v1/v2) with fixed bit 0x40.
+        if (first & 0x80u8) == 0u8 {
+            continue
+        }
+        let ver = read_u32_be(data, s + 1)
+        let is_port_443 = p.src_port == 443u16 || p.dst_port == 443u16
+        let is_known_ver = ver == 0x00000001u32 || ver == 0x6b3343cfu32
+        if !is_port_443 && !is_known_ver {
+            continue
+        }
+        let fid = if i < packet_flow_ids.len() { packet_flow_ids[i] } else { 0 }
+        let is_vneg = ver == 0x00000000u32
+        let ptype = if is_vneg {
+            "VersionNeg"
+        } else if ver == 0x6b3343cfu32 {
+            match (first >> 4) & 0x03u8 {
+                0 => "Retry",
+                1 => "Initial",
+                2 => "0-RTT",
+                _ => "Handshake",
+            }
+        } else {
+            match (first >> 4) & 0x03u8 {
+                0 => "Initial",
+                1 => "0-RTT",
+                2 => "Handshake",
+                _ => "Retry",
+            }
+        }
+        let dcid_len = data[s + 5].to_u64()
+        let pos = s + 6
+        let bad = false
+        if !is_vneg && dcid_len > 20 {
+            bad = true
+        }
+        let dcid_hex = ""
+        let scid_hex = ""
+        let token_len: u64 = 0
+        if pos + dcid_len + 1 > e {
+            bad = true
+        } else {
+            dcid_hex = quic_hex_slice(data, pos, dcid_len)
+            pos = pos + dcid_len
+            let scid_len = data[pos].to_u64()
+            pos = pos + 1
+            if !is_vneg && scid_len > 20 {
+                bad = true
+            }
+            if pos + scid_len > e {
+                bad = true
+            } else {
+                scid_hex = quic_hex_slice(data, pos, scid_len)
+                pos = pos + scid_len
+                if ptype == "Initial" && !is_vneg && pos < e {
+                    let (tok_ok, tlen, next_pos) = quic_read_varint_len(data, pos, e)
+                    if !tok_ok || next_pos + tlen > e {
+                        bad = true
+                    } else {
+                        token_len = tlen
+                    }
+                }
+            }
+        }
+        let vlabel = quic_version_label(ver)
+        out.push(QuicPacketRecord {
+            packet_id: p.id,
+            flow_id: fid,
+            packet_type: ptype.clone(),
+            version_hex: vlabel.clone(),
+            dcid_hex: dcid_hex.clone(),
+            scid_hex: scid_hex.clone(),
+            token_len: token_len,
+            is_version_neg: is_vneg,
+            is_malformed: bad,
+            span: p.payload_span,
+        })
+        packets[i].app_proto = "QUIC"
+        let mal_tag = if bad { " [MALFORMED]" } else { "" }
+        packets[i].info = "QUIC $vlabel $ptype dcid=$dcid_hex$mal_tag"
+    }
+    out
+}

@@ -16,6 +16,7 @@ pub fn run_rules(
     http_txns: [HttpTransaction],
     ws_sessions: [WsSession],
     dhcp_txns: [DhcpTransaction],
+    quic_packets: [QuicPacketRecord],
     tcp_streams: [TcpStreamSummary],
 ) -> Vec<Finding> {
     let findings: Vec<Finding> = []
@@ -481,6 +482,52 @@ pub fn run_rules(
                 evidence: [],
             })
         }
+    }
+
+    // 12. QUIC (RFC 9000) version negotiation & malformed long headers
+    let quic_vneg_ev: Vec<EvidenceRef> = []
+    let quic_bad_ev: Vec<EvidenceRef> = []
+    for qp in quic_packets {
+        if qp.is_version_neg {
+            quic_vneg_ev.push(EvidenceRef {
+                packet_id: qp.packet_id,
+                field_path: "quic.version",
+                span: qp.span,
+                note: "Version Negotiation packet (dcid=${qp.dcid_hex})",
+            })
+        }
+        if qp.is_malformed {
+            quic_bad_ev.push(EvidenceRef {
+                packet_id: qp.packet_id,
+                field_path: "quic.long_header",
+                span: qp.span,
+                note: "Malformed QUIC ${qp.version_hex} ${qp.packet_type} header",
+            })
+        }
+    }
+    if quic_vneg_ev.len() > 0 {
+        findings.push(Finding {
+            rule_id: "RULE-QUIC-VERSION-NEG",
+            rule_version: rv.clone(),
+            severity: "Low",
+            title: "QUIC Version Negotiation Observed",
+            summary: "Observed ${quic_vneg_ev.len()} QUIC Version Negotiation packet(s).",
+            limitation: "Version Negotiation is unauthenticated and can indicate either client/server version mismatch or active interference.",
+            flow_id: 0,
+            evidence: quic_vneg_ev,
+        })
+    }
+    if quic_bad_ev.len() > 0 {
+        findings.push(Finding {
+            rule_id: "RULE-QUIC-MALFORMED",
+            rule_version: rv.clone(),
+            severity: "High",
+            title: "Malformed QUIC Long Header",
+            summary: "Detected ${quic_bad_ev.len()} truncated or invalid QUIC long-header packet(s) (e.g. CID length > 20).",
+            limitation: "Heuristic long-header inspection only covers unencrypted outer header fields.",
+            flow_id: 0,
+            evidence: quic_bad_ev,
+        })
     }
 
     findings

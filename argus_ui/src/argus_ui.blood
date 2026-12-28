@@ -176,6 +176,7 @@ priv fn proto_filter_name(code: u8) -> str {
         6 => "ARP",
         7 => "WS",
         8 => "DHCP",
+        9 => "QUIC",
         _ => "ALL",
     }
 }
@@ -212,9 +213,8 @@ priv fn matches_filters(s: AppState, p: argus_core.PacketRecord) -> bool {
     if s.filter_text.len() > 0 {
         let q = s.filter_text.trim()
         if q.len() > 0 {
-            let lbl = packet_proto_label(p)
-            let hay = "$lbl ${p.net_proto} ${p.transport_proto} ${p.app_proto} ${p.src_ip}:${p.src_port} ${p.dst_ip}:${p.dst_port} ${p.info}"
-            if !hay.contains(q) {
+            let (_ok, matched) = argus_core.eval_display_filter(q, p, s.caches.finding_pkts.contains(p.id))
+            if !matched {
                 return false
             }
         }
@@ -325,7 +325,7 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, mut v
 
     v.grid("inspector_split", ui.Box { w: .Fill, h: .Fixed { pt: 150.0 }, gap: 6.0 }, [.Fixed { pt: 290.0 }, .Fixed { pt: 372.0 }]) { mut v =>
         v.col("det_col", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_panel }) { mut v =>
-            let total_rec_cnt = s.report.dns_transactions.len() + s.report.tls_sessions.len() + s.report.http_transactions.len() + s.report.ws_sessions.len() + s.report.dhcp_transactions.len()
+            let total_rec_cnt = s.report.dns_transactions.len() + s.report.tls_sessions.len() + s.report.http_transactions.len() + s.report.ws_sessions.len() + s.report.dhcp_transactions.len() + s.report.quic_packets.len()
             v.row("det_tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
                 v.button_styled("dt_pkt", "Packet Details", if s.detail_tab == .PacketDetails { st_tab_on } else { st_tab }, .SelectDetailTab(.PacketDetails))
                 v.button_styled("dt_str", "Stream (TCP)", if s.detail_tab == .StreamTcp { st_tab_on } else { st_tab }, .SelectDetailTab(.StreamTcp))
@@ -367,9 +367,13 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, mut v
                         }
                     }
                     .Reconstructed => {
-                        let total_rec = s.report.dns_transactions.len() + s.report.tls_sessions.len() + s.report.http_transactions.len() + s.report.ws_sessions.len() + s.report.dhcp_transactions.len()
+                        let total_rec = s.report.dns_transactions.len() + s.report.tls_sessions.len() + s.report.http_transactions.len() + s.report.ws_sessions.len() + s.report.dhcp_transactions.len() + s.report.quic_packets.len()
                         if total_rec == 0 {
-                            v.text("dn_none", "No DNS, TLS, HTTP/1.x, WebSocket, or DHCP transactions in capture.", st_muted)
+                            v.text("dn_none", "No DNS, TLS, HTTP/1.x, WebSocket, DHCP, or QUIC transactions in capture.", st_muted)
+                        }
+                        for qp in s.report.quic_packets {
+                            let bad_tag = if qp.is_malformed { " [MALFORMED]" } else { "" }
+                            v.text("qp_${qp.packet_id}", "[QUIC ${qp.version_hex}] pkt #${qp.packet_id}  ${qp.packet_type}  DCID=${qp.dcid_hex}  SCID=${qp.scid_hex}$bad_tag", st_text)
                         }
                         for ts in s.report.tls_sessions {
                             let sni = if ts.sni.len() > 0 { ts.sni.clone() } else { ts.server.clone() }
@@ -566,10 +570,11 @@ priv fn draw_analysis_tab(s: AppState, mut v: ui.View<Msg>) {
             v.row("pf_r3", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
                 v.button_styled("pf_7", "WS", if s.proto_filter == 7u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(7u8))
                 v.button_styled("pf_8", "DHCP", if s.proto_filter == 8u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(8u8))
+                v.button_styled("pf_9", "QUIC", if s.proto_filter == 9u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(9u8))
             }
 
-            v.text("flt_hdr", "FILTER (IP / PORT / INFO)", st_muted)
-            v.field("flt_input", "Filter", s.filter_text, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st_field }, { move txt => .SetFilterText(txt) })
+            v.text("flt_hdr", "FILTER (EXPR OR TEXT)", st_muted)
+            v.field("flt_input", "e.g. tcp.port == 443 && syn", s.filter_text, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st_field }, { move txt => .SetFilterText(txt) })
             if s.proto_filter != 0u8 || s.flow_filter > 0 || s.filter_text.len() > 0 {
                 v.button_styled("clr_flt", "Clear Active Filters", st_tab, .ClearFilters)
             }

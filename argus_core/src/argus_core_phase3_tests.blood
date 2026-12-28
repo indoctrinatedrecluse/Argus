@@ -1,0 +1,174 @@
+namespace argus_core
+
+priv fn p3_push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xffu16).to_u8())
+    buf.push(((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn p3_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8) & 0xffu32).to_u8())
+    buf.push(((v >> 16) & 0xffu32).to_u8())
+    buf.push(((v >> 24) & 0xffu32).to_u8())
+}
+
+priv fn p3_push_u16_be(mut buf: Vec<u8>, v: u16) {
+    buf.push(((v >> 8) & 0xffu16).to_u8())
+    buf.push((v & 0xffu16).to_u8())
+}
+
+priv fn p3_push_u32_be(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 0xffu32).to_u8())
+    buf.push(((v >> 16) & 0xffu32).to_u8())
+    buf.push(((v >> 8) & 0xffu32).to_u8())
+    buf.push((v & 0xffu32).to_u8())
+}
+
+priv fn p3_pcap_hdr() -> Vec<u8> {
+    let b: Vec<u8> = []
+    p3_push_u32_le(mut b, 0xa1b2c3d4u32)
+    p3_push_u16_le(mut b, 2u16)
+    p3_push_u16_le(mut b, 4u16)
+    p3_push_u32_le(mut b, 0u32)
+    p3_push_u32_le(mut b, 0u32)
+    p3_push_u32_le(mut b, 65535u32)
+    p3_push_u32_le(mut b, 1u32)
+    b
+}
+
+priv fn p3_append_pkt(mut cap: Vec<u8>, ts_sec: u32, ts_usec: u32, frame: [u8]) {
+    p3_push_u32_le(mut cap, ts_sec)
+    p3_push_u32_le(mut cap, ts_usec)
+    p3_push_u32_le(mut cap, frame.len().to_u32())
+    p3_push_u32_le(mut cap, frame.len().to_u32())
+    for x in frame {
+        cap.push(x)
+    }
+}
+
+priv fn p3_udp_frame(sport: u16, dport: u16, payload: [u8]) -> Vec<u8> {
+    let f: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x08u8, 0x00u8]
+    let udp_len = (8 + payload.len()).to_u16()
+    let ip_len = (20 + udp_len.to_u64()).to_u16()
+    f.push(0x45u8)
+    f.push(0u8)
+    p3_push_u16_be(mut f, ip_len)
+    p3_push_u16_be(mut f, 1u16)
+    p3_push_u16_be(mut f, 0u16)
+    f.push(64u8)
+    f.push(17u8)
+    p3_push_u16_be(mut f, 0u16)
+    f.push(10u8); f.push(0u8); f.push(0u8); f.push(1u8)
+    f.push(10u8); f.push(0u8); f.push(0u8); f.push(2u8)
+    p3_push_u16_be(mut f, sport)
+    p3_push_u16_be(mut f, dport)
+    p3_push_u16_be(mut f, udp_len)
+    p3_push_u16_be(mut f, 0u16)
+    for b in payload { f.push(b) }
+    f
+}
+
+priv fn p3_tcp_opt_frame(src_last: u8, dst_last: u8, sport: u16, dport: u16, seq: u32, ack: u32, flags: u8, opts: [u8]) -> Vec<u8> {
+    let f: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x08u8, 0x00u8]
+    let tcp_len = 20 + opts.len()
+    let ip_len = (20 + tcp_len).to_u16()
+    f.push(0x45u8)
+    f.push(0u8)
+    p3_push_u16_be(mut f, ip_len)
+    p3_push_u16_be(mut f, 1u16)
+    p3_push_u16_be(mut f, 0u16)
+    f.push(64u8)
+    f.push(6u8)
+    p3_push_u16_be(mut f, 0u16)
+    f.push(10u8); f.push(0u8); f.push(0u8); f.push(src_last)
+    f.push(10u8); f.push(0u8); f.push(0u8); f.push(dst_last)
+    p3_push_u16_be(mut f, sport)
+    p3_push_u16_be(mut f, dport)
+    p3_push_u32_be(mut f, seq)
+    p3_push_u32_be(mut f, ack)
+    f.push(((tcp_len / 4).to_u8()) << 4)
+    f.push(flags)
+    p3_push_u16_be(mut f, 64240u16)
+    p3_push_u16_be(mut f, 0u16)
+    p3_push_u16_be(mut f, 0u16)
+    for b in opts { f.push(b) }
+    f
+}
+
+test "display filter evaluates structured expressions and substring fallback" {
+    let cap = p3_pcap_hdr()
+    let syn_opts: [u8] = [2u8, 4u8, 0x05u8, 0xb4u8, 3u8, 3u8, 7u8, 4u8, 2u8, 1u8, 1u8, 1u8]
+    p3_append_pkt(mut cap, 100u32, 0u32, p3_tcp_opt_frame(1u8, 2u8, 50000u16, 443u16, 100u32, 0u32, 0x02u8, syn_opts))
+    p3_append_pkt(mut cap, 100u32, 12500u32, p3_tcp_opt_frame(2u8, 1u8, 443u16, 50000u16, 200u32, 101u32, 0x12u8, syn_opts))
+
+    let rep = analyze_capture(cap)?
+    assert rep.packets.len() == 2
+    let p0 = rep.packets[0]
+    let p1 = rep.packets[1]
+
+    assert eval_display_filter("tcp.port == 443 && syn && ip.src == 10.0.0.1", p0, false) == (true, true)
+    assert eval_display_filter("tcp.port == 443 && !ack", p0, false) == (true, true)
+    assert eval_display_filter("tcp.port == 443 && !ack", p1, false) == (true, false)
+    assert eval_display_filter("(proto == dns || proto == tls) && len > 40", p0, false) == (true, true)
+    assert eval_display_filter("has_finding", p0, true) == (true, true)
+    assert eval_display_filter("has_finding", p0, false) == (true, false)
+    // Substring fallback
+    assert eval_display_filter("10.0.0.2", p1, false) == (true, true)
+    // Syntax error returns (false, false)
+    assert eval_display_filter("tcp.port == (", p0, false) == (false, false)
+}
+
+test "tcp options parse mss, window scale, sack and compute handshake rtt" {
+    let cap = p3_pcap_hdr()
+    let opts: [u8] = [
+        2u8, 4u8, 0x05u8, 0xb4u8, // MSS 1460
+        3u8, 3u8, 8u8,            // WS shift 8
+        4u8, 2u8,                 // SACK permitted
+        1u8, 1u8, 0u8,            // NOP NOP EOL
+    ]
+    p3_append_pkt(mut cap, 10u32, 1000u32, p3_tcp_opt_frame(1u8, 2u8, 51000u16, 443u16, 1u32, 0u32, 0x02u8, opts))
+    p3_append_pkt(mut cap, 10u32, 26500u32, p3_tcp_opt_frame(2u8, 1u8, 443u16, 51000u16, 50u32, 2u32, 0x12u8, opts))
+
+    let rep = analyze_capture(cap)?
+    assert rep.packets[0].tcp_mss == 1460u16
+    assert rep.packets[0].tcp_has_win_scale
+    assert rep.packets[0].tcp_win_scale == 8u8
+    assert rep.packets[0].tcp_sack_permitted
+    assert rep.flows.len() == 1
+    assert rep.flows[0].handshake_rtt_known
+    assert rep.flows[0].handshake_rtt_us == 25500
+    assert rep.flows[0].max_win_scale == 8u8
+    assert rep.flows[0].sack_permitted
+}
+
+test "quic long header dissector decodes v1 initial, version neg, and malformed" {
+    let cap = p3_pcap_hdr()
+    // QUIC v1 Initial: flags=0xc0, ver=1, dcid_len=4, dcid=aabbccdd, scid_len=2, scid=1122, tok_len=0
+    let q_init: [u8] = [0xc0u8, 0, 0, 0, 1u8, 4u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 2u8, 0x11u8, 0x22u8, 0u8]
+    p3_append_pkt(mut cap, 50u32, 0u32, p3_udp_frame(55000u16, 443u16, q_init))
+    // QUIC Version Negotiation: flags=0x80, ver=0, dcid_len=2, dcid=0102, scid_len=2, scid=0304
+    let q_vneg: [u8] = [0x80u8, 0, 0, 0, 0, 2u8, 1u8, 2u8, 2u8, 3u8, 4u8]
+    p3_append_pkt(mut cap, 50u32, 1000u32, p3_udp_frame(443u16, 55000u16, q_vneg))
+    // QUIC malformed: dcid_len=25 (> 20)
+    let q_bad: [u8] = [0xc0u8, 0, 0, 0, 1u8, 25u8, 1u8, 2u8]
+    p3_append_pkt(mut cap, 50u32, 2000u32, p3_udp_frame(55000u16, 443u16, q_bad))
+
+    let rep = analyze_capture(cap)?
+    assert rep.quic_packets.len() == 3
+    assert rep.quic_packets[0].version_hex == "v1"
+    assert rep.quic_packets[0].packet_type == "Initial"
+    assert rep.quic_packets[0].dcid_hex == "aabbccdd"
+    assert rep.quic_packets[0].scid_hex == "1122"
+    assert rep.quic_packets[1].is_version_neg
+    assert rep.quic_packets[2].is_malformed
+    assert rep.packets[0].app_proto == "QUIC"
+
+    let saw_vneg = false
+    let saw_mal = false
+    for f in rep.findings {
+        if f.rule_id == "RULE-QUIC-VERSION-NEG" { saw_vneg = true }
+        if f.rule_id == "RULE-QUIC-MALFORMED" { saw_mal = true }
+    }
+    assert saw_vneg
+    assert saw_mal
+}

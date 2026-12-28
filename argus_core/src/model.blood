@@ -68,6 +68,11 @@ pub struct PacketRecord {
     pub tcp_ack: u32
     pub tcp_flags: u8
     pub tcp_window: u16
+    pub tcp_mss: u16 = 0u16
+    pub tcp_win_scale: u8 = 0u8
+    pub tcp_has_win_scale: bool = false
+    pub tcp_sack_permitted: bool = false
+    pub tcp_sack_blocks: u8 = 0u8
     pub payload_len: u64
     pub has_l2_span: bool
     pub l2_span: ByteSpan
@@ -100,6 +105,11 @@ pub struct FlowSummary {
     pub rst_count: u64
     pub retransmissions: u64
     pub dup_acks: u64
+    pub handshake_rtt_us: u64 = 0
+    pub handshake_rtt_known: bool = false
+    pub max_win_scale: u8 = 0u8
+    pub sack_permitted: bool = false
+    pub sack_blocks: u64 = 0
 }
 
 /// Correlated DNS query/response transaction with deterministic latency measurement.
@@ -313,6 +323,7 @@ pub struct AnalysisReport {
     pub http_transactions: Vec<HttpTransaction>
     pub ws_sessions: Vec<WsSession>
     pub dhcp_transactions: Vec<DhcpTransaction>
+    pub quic_packets: Vec<QuicPacketRecord> = []
     pub tcp_streams: Vec<TcpStreamSummary>
     pub findings: Vec<Finding>
     pub causal_chains: Vec<CausalChain>

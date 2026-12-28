@@ -375,6 +375,40 @@ pub fn dissect_packet(data: [u8], linktype: u32, raw: RawPacket) -> PacketRecord
         rec.tcp_ack = read_u32_be(data, l4_start + 8)
         rec.tcp_flags = data[l4_start + 13]
         rec.tcp_window = read_u16_be(data, l4_start + 14)
+        // Parse TCP options (MSS, Window Scale, SACK Permitted, SACK blocks), bounded loop.
+        if hdr_len > 20 {
+            let opt_pos = l4_start + 20
+            let opt_end = l4_start + hdr_len
+            let guard: u64 = 0
+            while opt_pos < opt_end && guard < 40 {
+                guard = guard + 1
+                let kind = data[opt_pos]
+                if kind == 0u8 {
+                    break
+                } else if kind == 1u8 {
+                    opt_pos = opt_pos + 1
+                } else {
+                    if opt_pos + 1 >= opt_end {
+                        break
+                    }
+                    let olen = data[opt_pos + 1].to_u64()
+                    if olen < 2 || opt_pos + olen > opt_end {
+                        break
+                    }
+                    if kind == 2u8 && olen == 4 {
+                        rec.tcp_mss = read_u16_be(data, opt_pos + 2)
+                    } else if kind == 3u8 && olen == 3 {
+                        rec.tcp_has_win_scale = true
+                        rec.tcp_win_scale = data[opt_pos + 2]
+                    } else if kind == 4u8 && olen == 2 {
+                        rec.tcp_sack_permitted = true
+                    } else if kind == 5u8 && olen >= 10 {
+                        rec.tcp_sack_blocks = ((olen - 2) / 8).to_u8()
+                    }
+                    opt_pos = opt_pos + olen
+                }
+            }
+        }
         rec.has_l4_span = true
         rec.l4_span = ByteSpan { start: l4_start, end: l4_start + hdr_len }
         rec.payload_len = avail - hdr_len

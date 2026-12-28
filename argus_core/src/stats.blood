@@ -81,6 +81,7 @@ pub fn empty_report() -> AnalysisReport {
         http_transactions: [],
         ws_sessions: [],
         dhcp_transactions: [],
+        quic_packets: [],
         tcp_streams: [],
         findings: [],
         causal_chains: [],
@@ -201,6 +202,11 @@ pub fn compute_protocol_stats(report: AnalysisReport) -> Vec<ProtocolStat> {
     stats
 }
 
+priv fn strip_ep_port(ep: str) -> str {
+    let parts = ep.split(":")
+    if parts.len() == 2 { parts[0].clone() } else { ep.clone() }
+}
+
 /// Compute real unique host inventory sorted descending by total bytes.
 pub fn compute_host_stats(report: AnalysisReport) -> Vec<HostStat> {
     let idx_map: Map<str, u64> = Map.new()
@@ -253,13 +259,19 @@ pub fn compute_host_stats(report: AnalysisReport) -> Vec<HostStat> {
         }
     }
 
-    // Count unique findings referencing each host via flow endpoints.
+    // Count unique findings referencing each host via O(1) endpoint IP lookup.
     for f in report.findings {
         if f.flow_id > 0 && f.flow_id <= report.flows.len() {
             let fl = report.flows[f.flow_id - 1]
             let lv: u8 = if f.severity == "High" { 2u8 } else if f.severity == "Medium" { 1u8 } else { 0u8 }
-            for hi in 0..hosts.len() {
-                if fl.endpoint_a.starts_with(hosts[hi].ip) || fl.endpoint_b.starts_with(hosts[hi].ip) {
+            let ip_a = strip_ep_port(fl.endpoint_a)
+            let ip_b = strip_ep_port(fl.endpoint_b)
+            if idx_map.lookup(ip_a) is .Some(hi) {
+                hosts[hi].finding_count = hosts[hi].finding_count + 1
+                if lv > hosts[hi].severity_level { hosts[hi].severity_level = lv }
+            }
+            if ip_b != ip_a {
+                if idx_map.lookup(ip_b) is .Some(hi) {
                     hosts[hi].finding_count = hosts[hi].finding_count + 1
                     if lv > hosts[hi].severity_level { hosts[hi].severity_level = lv }
                 }

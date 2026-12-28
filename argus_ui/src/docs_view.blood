@@ -71,7 +71,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     .QuickStart => {
                         doc_heading("dq_h1", "Quick Start & Keyboard Shortcuts", st_h1, mut v)
                         doc_para("dq_p1", "1. Open a capture via the top-bar 'Open...' button (Ctrl+O), the empty-state path input, or launch argus_ui.exe <path-to-capture.pcapng>.", st_body, mut v)
-                        doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, ARP, DNS, TLS, HTTP, WS, DHCP), free-text search (IP, port, protocol, info), Top Talkers, or Conversations.", st_body, mut v)
+                        doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, ARP, DNS, TLS, HTTP, WS, DHCP, QUIC), plain text, or structured display filters (e.g. tcp.port == 443 && syn, ip == 10.0.0.5 && len > 200, proto == quic, has_finding).", st_body, mut v)
                         doc_para("dq_p3", "3. Click any packet row to inspect L2/L3/L4/Payload byte spans, TCP stream reassembly, and reconstructed DNS/TLS/HTTP/WebSocket/DHCP transactions.", st_body, mut v)
                         doc_para("dq_p4", "4. Click any finding card on the right (or inside Diagnostics) to jump straight to its packet and highlight its exact Evidence byte span in red.", st_body, mut v)
                         doc_para("dq_p5", "5. Use 'Replay' in the top bar to step through packets at 250 ms intervals, or export the full deterministic report from the Reports tab.", st_body, mut v)
@@ -95,7 +95,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     .AnalysisViews => {
                         doc_heading("da_h1", "Analysis Tabs & Visualizers", st_h1, mut v)
                         doc_para("da_p1", "• Analysis: Main triage workspace with protocol/flow/text filters, mini Topology & TCP Seq/ACK Ladder switcher, Flow Health donut, Protocol byte share, severity-coded Timeline, virtualized Packet List, Inspector (Packet Details / Stream TCP / Reconstructed), color-coded Hex/ASCII/Fields byte viewer, and Findings sidebar.", st_body, mut v)
-                        doc_para("da_p2", "• Flows: Full bidirectional conversation table showing packet/byte counts, retransmissions, dup-ACKs, and one-click jump into filtered Analysis.", st_body, mut v)
+                        doc_para("da_p2", "• Flows: Full bidirectional conversation table showing packet/byte counts, duration, TCP handshake RTT, Window Scale / SACK flags, retransmissions, dup-ACKs, and one-click jump into filtered Analysis.", st_body, mut v)
                         doc_para("da_p3", "• Protocols: Protocol distribution breakdown by packet count and byte share.", st_body, mut v)
                         doc_para("da_p4", "• Topology: Expanded interactive host-to-host communication graph; click a host to filter traffic.", st_body, mut v)
                         doc_para("da_p5", "• Diagnostics: ReplayManifest (FNV-1a64 fingerprint, keylog status, CoverageGaps, crypto disclaimer), CausalChains (steps, support level, alternative explanations), and full EvidenceRef jump links.", st_body, mut v)
@@ -103,7 +103,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("da_p7", "• Reports: Preview and export the complete deterministic JSON report (never contains API keys).", st_body, mut v)
                     }
                     .RulesRef => {
-                        doc_heading("dr_h1", "Deterministic Diagnostic Rules (11 Families)", st_h1, mut v)
+                        doc_heading("dr_h1", "Deterministic Diagnostic Rules (12 Families)", st_h1, mut v)
                         doc_para("dr_r1", "1. Header Malformed — truncated or invalid L2 Ethernet/VLAN, ARP, IPv4/IPv6, ICMP/v6, TCP, or UDP headers.", st_body, mut v)
                         doc_para("dr_r2", "2. IPv4 / IPv6 Fragmentation & Overlap — fragmented packets (incl. IPv6 Fragment Header 44) and overlapping fragment ranges.", st_body, mut v)
                         doc_para("dr_r3", "3. TCP Retransmission — wrap-safe sequence regression within a flow direction.", st_body, mut v)
@@ -115,6 +115,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("dr_r9", "9. HTTP/1.x — Content-Length + Transfer-Encoding smuggling conflicts, 4xx/5xx error responses, high latency, and missing responses.", st_body, mut v)
                         doc_para("dr_r10", "10. DHCP — DHCP NAK responses and unanswered DHCP requests.", st_body, mut v)
                         doc_para("dr_r11", "11. WebSocket (RFC 6455) — HTTP Upgrade detection, unmasked client frames, non-zero RSV bits, malformed frame lengths, and close error codes.", st_body, mut v)
+                        doc_para("dr_r12", "12. QUIC (RFC 9000) — Long-header detection (v1, v2, Version Negotiation), DCID/SCID/Initial token length, RULE-QUIC-VERSION-NEG, and RULE-QUIC-MALFORMED.", st_body, mut v)
                     }
                     .AiByok => {
                         doc_heading("dai_h1", "AI Analyze (Option A — In-App BYOK)", st_h1, mut v)

@@ -141,9 +141,11 @@ pub fn draw_flows_tab(s: AppState, mut v: ui.View<Msg>) {
         v.scroll("ft_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
             for f in s.report.flows {
                 let dur = if f.last_ts_ns >= f.first_ts_ns { f.last_ts_ns - f.first_ts_ns } else { 0 }
+                let rtt_s = if f.handshake_rtt_known { "  RTT=${f.handshake_rtt_us / 1000}.${(f.handshake_rtt_us % 1000) / 100}ms" } else { "" }
+                let opt_s = if f.sack_permitted || f.max_win_scale > 0u8 { "  WS=${f.max_win_scale}${if f.sack_permitted { " SACK" } else { "" }}" } else { "" }
                 v.button_styled(
                     "ft_row_${f.id}",
-                    "#${f.id}  ${f.protocol}   ${f.endpoint_a}  ↔  ${f.endpoint_b}   |  ${f.packets} pkts  ${fmt_bytes(f.bytes)}  dur=${fmt_duration(dur)}  SYN=${f.syn_count}/${f.syn_ack_count}  FIN=${f.fin_count}  RST=${f.rst_count}  Retrans=${f.retransmissions}  DupACK=${f.dup_acks}",
+                    "#${f.id}  ${f.protocol}   ${f.endpoint_a}  ↔  ${f.endpoint_b}   |  ${f.packets} pkts  ${fmt_bytes(f.bytes)}  dur=${fmt_duration(dur)}$rtt_s$opt_s  SYN=${f.syn_count}/${f.syn_ack_count}  FIN=${f.fin_count}  RST=${f.rst_count}  Retrans=${f.retransmissions}  DupACK=${f.dup_acks}",
                     st_row,
                     .InspectFlow(f.id),
                 )
