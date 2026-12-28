@@ -361,16 +361,7 @@ static DWORD WINAPI async_post_thread(LPVOID param) {
     job->status_code = status;
     job->resp_len = out_len;
     LONG drop = job->discarded;
-    if (drop) {
-        ArgusAsyncJob **cur = &g_jobs;
-        while (*cur) {
-            if (*cur == job) {
-                *cur = job->next;
-                break;
-            }
-            cur = &(*cur)->next;
-        }
-    } else {
+    if (!drop) {
         InterlockedExchange(&job->done, 1);
     }
     LeaveCriticalSection(&g_job_lock);
@@ -508,11 +499,13 @@ void argus_http_post_async_cancel(uint64_t job_id) {
     ArgusAsyncJob **cur = &g_jobs;
     while (*cur) {
         if ((*cur)->id == job_id) {
-            if ((*cur)->done) {
-                finished = *cur;
-                *cur = finished->next;
+            ArgusAsyncJob *target = *cur;
+            *cur = target->next;
+            target->next = NULL;
+            if (target->done) {
+                finished = target;
             } else {
-                (*cur)->discarded = 1;
+                target->discarded = 1;
             }
             break;
         }

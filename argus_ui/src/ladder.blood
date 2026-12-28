@@ -7,15 +7,16 @@ priv fn draw_topo_with_labels(
     layout: TopoLayout,
     mut v: ui.View<Msg>,
 ) {
+    let is_compact = w < 500.0
     let st_lbl = v.style(ui.Style {
-        bg: .Some(c_bg().with_alpha(0.84)),
+        bg: .Some(c_bg().with_alpha(0.86)),
         hover_bg: .Some(c_cyan().with_alpha(0.24)),
         border: .Some(c_border()),
         border_w: 1.0,
         color: .Some(c_text()),
         radius: 3.0,
-        pad: ui.Insets.xy(5.0, 2.0),
-        font: ui.Font { size_pt: 9.5, tabular_digits: true },
+        pad: ui.Insets.xy(4.0, 1.0),
+        font: ui.Font { size_pt: if is_compact { 8.5 } else { 9.5 }, tabular_digits: true },
     })
     let st_lbl_hi = v.style(ui.Style {
         bg: .Some(c_red().with_alpha(0.24)),
@@ -24,23 +25,24 @@ priv fn draw_topo_with_labels(
         border_w: 1.0,
         color: .Some(c_text()),
         radius: 3.0,
-        pad: ui.Insets.xy(5.0, 2.0),
-        font: ui.Font { size_pt: 9.5, tabular_digits: true },
+        pad: ui.Insets.xy(4.0, 1.0),
+        font: ui.Font { size_pt: if is_compact { 8.5 } else { 9.5 }, tabular_digits: true },
     })
 
     v.stack("${key_prefix}_stk", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
         v.canvas_static("${key_prefix}_cv", ui.Size { w: w, h: h }) { mut c =>
             paint_topology_layout(mut c, layout)
         }
-        // Real host IP + role hint overlays anchored at computed node coordinates.
+        // Real host IP (+ role hint on full view) overlays anchored at computed node coordinates.
         for i in 0..layout.nodes.len() {
             let nd = layout.nodes[i]
             let ip = layout.node_ips[i]
             let role = layout.node_roles[i]
-            let tag = if role.len() > 0 { "$ip ($role)" } else { ip.clone() }
-            let left = if nd.x > 46.0 { nd.x - 46.0 } else { 2.0 }
-            let clamped_left = if left + 120.0 > w { (if w > 122.0 { w - 122.0 } else { 0.0 }) } else { left }
-            let top = if nd.y + nd.radius + 2.0 + 18.0 < h { nd.y + nd.radius + 2.0 } else { (if nd.y > 22.0 { nd.y - nd.radius - 20.0 } else { 2.0 }) }
+            let tag = if !is_compact && role.len() > 0 { "$ip ($role)" } else { ip.clone() }
+            let est_w = tag.len().to_f32() * 4.8 + 10.0
+            let left = if nd.x > est_w * 0.5 { nd.x - est_w * 0.5 } else { 2.0 }
+            let clamped_left = if left + est_w > w { (if w > est_w + 2.0 { w - est_w - 2.0 } else { 0.0 }) } else { left }
+            let top = if nd.y + nd.radius + 2.0 + 16.0 < h { nd.y + nd.radius + 2.0 } else { (if nd.y > 20.0 { nd.y - nd.radius - 18.0 } else { 2.0 }) }
             v.col("${key_prefix}_np_$i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: clamped_left, top: top, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
                 v.button_styled(
                     "${key_prefix}_nb_$i",

@@ -66,8 +66,8 @@ pub fn build_topology_layout(
     findings: [argus_core.Finding],
     width: f32,
     height: f32,
+    max_nodes: u64,
 ) -> TopoLayout {
-    let max_nodes: u64 = 12
     let count = if hosts.len() < max_nodes { hosts.len() } else { max_nodes }
     let nodes: Vec<TopoNode> = []
     let node_ips: Vec<str> = []

@@ -50,7 +50,7 @@ pub fn draw_capture_tab(s: AppState, mut v: ui.View<Msg>) {
                 v.field("kl_in", "SSLKEYLOGFILE (optional)", s.keylog_path_input, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st_field }, { move p => .SetKeylogPath(p) })
                 v.button_styled("kl_load", "Apply Keylog", st_btn, .ApplyKeylog)
             }
-            v.text("kl_note", "Optional TLS 1.3 keylog decryption uses Blood std.crypto (experimental, unaudited) — for lab captures only.", st_muted)
+            v.text("kl_note", "Optional TLS 1.2 & 1.3 keylog decryption uses Blood std.crypto (experimental, unaudited) — for lab captures only.", st_muted)
         }
 
         // Capture Metadata
@@ -314,7 +314,7 @@ pub fn draw_diff_tab(s: AppState, mut v: ui.View<Msg>) {
 
     v.col("dif_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
         v.row("df_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.text("df_hdr", "CAPTURE DIFFING (A vs B)", st_title)
+            v.text("dif_hdr", "CAPTURE DIFFING (A vs B)", st_title)
             v.button_styled("df_pick", "Compare With Capture B...", st_btn, .BrowseCompare)
         }
         v.text("df_base", "Baseline (A): ${s.source_label}", st_muted)
@@ -381,11 +381,15 @@ pub fn draw_reports_tab(s: AppState, mut v: ui.View<Msg>) {
             }
         }
         v.scroll("rp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
-            let preview = if s.json_preview.len() > 6000 {
+            let is_trunc = s.json_preview.len() > 6000
+            let preview = if is_trunc {
                 let end = s.json_preview.floor_char_boundary(6000)
                 s.json_preview[0..end].clone()
             } else {
                 s.json_preview.clone()
+            }
+            if is_trunc {
+                v.text("rp_trunc", "Showing first 6,000 bytes of ${s.json_preview.len()} bytes. Click 'Export JSON Report...' for the full file.", st_muted)
             }
             v.text("rp_json", preview, st_text)
         }
