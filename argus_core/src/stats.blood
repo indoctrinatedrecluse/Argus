@@ -207,6 +207,15 @@ priv fn strip_ep_port(ep: str) -> str {
     if parts.len() == 2 { parts[0].clone() } else { ep.clone() }
 }
 
+priv fn service_role_for_port(port: u16, transport: str) -> str {
+    if port == 53u16 { return "DNS" }
+    if transport == "UDP" && (port == 67u16 || port == 68u16) { return "DHCP" }
+    if transport == "UDP" && port == 443u16 { return "QUIC" }
+    if transport == "TCP" && port == 443u16 { return "TLS/HTTPS" }
+    if transport == "TCP" && port == 80u16 { return "HTTP" }
+    ""
+}
+
 /// Compute real unique host inventory sorted descending by total bytes.
 pub fn compute_host_stats(report: AnalysisReport) -> Vec<HostStat> {
     let idx_map: Map<str, u64> = Map.new()
@@ -232,7 +241,7 @@ pub fn compute_host_stats(report: AnalysisReport) -> Vec<HostStat> {
                 hosts.push(HostStat {
                     ip: ip, tx_bytes: sz, rx_bytes: 0, tx_packets: 1, rx_packets: 0,
                     total_bytes: sz, total_packets: 1, finding_count: 0, severity_level: lv,
-                    role_hint: if p.src_port == 53u16 { "DNS" } else if p.src_port == 443u16 { "TLS/HTTPS" } else if p.src_port == 80u16 { "HTTP" } else { "" },
+                    role_hint: service_role_for_port(p.src_port, p.transport_proto),
                 })
             }
         }
@@ -245,7 +254,7 @@ pub fn compute_host_stats(report: AnalysisReport) -> Vec<HostStat> {
                 hosts[ix].total_packets = hosts[ix].total_packets + 1
                 if lv > hosts[ix].severity_level { hosts[ix].severity_level = lv }
                 if hosts[ix].role_hint.len() == 0 {
-                    hosts[ix].role_hint = if p.dst_port == 53u16 { "DNS" } else if p.dst_port == 443u16 { "TLS/HTTPS" } else if p.dst_port == 80u16 { "HTTP" } else { "" }
+                    hosts[ix].role_hint = service_role_for_port(p.dst_port, p.transport_proto)
                 }
             } else {
                 let ix = hosts.len()
@@ -253,17 +262,17 @@ pub fn compute_host_stats(report: AnalysisReport) -> Vec<HostStat> {
                 hosts.push(HostStat {
                     ip: ip, tx_bytes: 0, rx_bytes: sz, tx_packets: 0, rx_packets: 1,
                     total_bytes: sz, total_packets: 1, finding_count: 0, severity_level: lv,
-                    role_hint: if p.dst_port == 53u16 { "DNS" } else if p.dst_port == 443u16 { "TLS/HTTPS" } else if p.dst_port == 80u16 { "HTTP" } else { "" },
+                    role_hint: service_role_for_port(p.dst_port, p.transport_proto),
                 })
             }
         }
     }
 
-    // Count unique findings referencing each host via O(1) endpoint IP lookup.
+    // Count unique findings referencing each host; flow-0 findings attribute via evidence packets.
     for f in report.findings {
+        let lv: u8 = if f.severity == "High" { 2u8 } else if f.severity == "Medium" { 1u8 } else { 0u8 }
         if f.flow_id > 0 && f.flow_id <= report.flows.len() {
             let fl = report.flows[f.flow_id - 1]
-            let lv: u8 = if f.severity == "High" { 2u8 } else if f.severity == "Medium" { 1u8 } else { 0u8 }
             let ip_a = strip_ep_port(fl.endpoint_a)
             let ip_b = strip_ep_port(fl.endpoint_b)
             if idx_map.lookup(ip_a) is .Some(hi) {
@@ -274,6 +283,26 @@ pub fn compute_host_stats(report: AnalysisReport) -> Vec<HostStat> {
                 if idx_map.lookup(ip_b) is .Some(hi) {
                     hosts[hi].finding_count = hosts[hi].finding_count + 1
                     if lv > hosts[hi].severity_level { hosts[hi].severity_level = lv }
+                }
+            }
+        } else {
+            let seen: Set<str> = Set.new()
+            for ev in f.evidence {
+                if ev.packet_id == 0 || ev.packet_id > report.packets.len() { continue }
+                let ep = report.packets[ev.packet_id - 1]
+                if ep.src_ip.len() > 0 && !seen.contains(ep.src_ip.clone()) {
+                    seen.insert(ep.src_ip.clone())
+                    if idx_map.lookup(ep.src_ip) is .Some(hi) {
+                        hosts[hi].finding_count = hosts[hi].finding_count + 1
+                        if lv > hosts[hi].severity_level { hosts[hi].severity_level = lv }
+                    }
+                }
+                if ep.dst_ip.len() > 0 && !seen.contains(ep.dst_ip.clone()) {
+                    seen.insert(ep.dst_ip.clone())
+                    if idx_map.lookup(ep.dst_ip) is .Some(hi) {
+                        hosts[hi].finding_count = hosts[hi].finding_count + 1
+                        if lv > hosts[hi].severity_level { hosts[hi].severity_level = lv }
+                    }
                 }
             }
         }

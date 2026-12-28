@@ -205,6 +205,17 @@ test "tcp out-of-order reordering stitches cleanly without unresolved gap" {
     assert st.unresolved_gap_count == 0
     assert st.a_to_b_bytes == 9
     assert st.a_to_b_preview == "AAABBBCCC"
+    // An out-of-order future segment is queued, not falsely counted as a retransmission.
+    assert r.flows[0].retransmissions == 0
+    let saw_reorder = false
+    for f in r.findings {
+        if f.rule_id == "RULE-TCP-REORDERED" {
+            saw_reorder = true
+            assert f.evidence.len() == 1
+            assert f.evidence[0].packet_id == 2
+        }
+    }
+    assert saw_reorder
 }
 
 test "causal chain links slow dns to matching tls sni clienthello" {
@@ -309,7 +320,17 @@ test "dhcp discover and nak correlation" {
     assert r.dhcp_transactions[0].saw_nak
     let saw_nak = false
     for f in r.findings {
-        if f.rule_id == "RULE-DHCP-NAK" { saw_nak = true }
+        if f.rule_id == "RULE-DHCP-NAK" {
+            saw_nak = true
+            assert f.evidence.len() == 1
+            assert f.evidence[0].packet_id == 2
+        }
     }
     assert saw_nak
+    let hosts = compute_host_stats(r)
+    let saw_dhcp_role = false
+    for h in hosts {
+        if h.role_hint == "DHCP" { saw_dhcp_role = true }
+    }
+    assert saw_dhcp_role
 }

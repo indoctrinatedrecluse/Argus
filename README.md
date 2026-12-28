@@ -8,7 +8,7 @@
 ![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0c1625?style=for-the-badge&logo=windows&logoColor=2dd4f5)
 ![Core](https://img.shields.io/badge/argus__core-caps%3A%20%5B%5D%20Zero--FFI-2ce59b?style=for-the-badge)
 ![Formats](https://img.shields.io/badge/Captures-PCAP%20%7C%20PCAPNG-152842?style=for-the-badge)
-![Protocols](https://img.shields.io/badge/Protocols-TLS%201.3%20%7C%20WS%20%7C%20HTTP%20%7C%20DNS%20%7C%20DHCP-1f3652?style=for-the-badge)
+![Protocols](https://img.shields.io/badge/Protocols-TLS%201.3%20%7C%20WS%20%7C%20HTTP%20%7C%20DNS%20%7C%20DHCP%20%7C%20QUIC-1f3652?style=for-the-badge)
 ![AI](https://img.shields.io/badge/AI-BYOK%20%2B%20MCP%20Server-f5b942?style=for-the-badge)
 ![Security](https://img.shields.io/badge/Secrets-Windows%20DPAPI%20%2B%20WinHTTP-ff5b6b?style=for-the-badge)
 ![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=for-the-badge)
@@ -25,8 +25,8 @@
 
 ## Scope
 
-- **Deterministic Dissection & Reassembly:** Classic PCAP (LE/BE, µs/ns) and PCAPNG (multi-section SHB, IDB `if_tsresol`, EPB, SPB); Ethernet (+ 802.1Q VLAN), ARP, IPv4/IPv6 (fragmentation & overlap), ICMP/ICMPv6, TCP (wrap-safe retrans/dup-ACK, bounded 64 KiB/dir + 32-segment out-of-order stream reassembly), UDP, DNS (loop-guarded compression & latency), TLS 1.2/1.3 metadata + ASN.1 DER X.509 leaf certificates + optional lab `SSLKEYLOGFILE` decryption, HTTP/1.x (`CL+TE` conflict), RFC 6455 WebSockets, and DHCP.
-- **Forensic Diagnostics & Correlation:** 11 deterministic rule families with exact `ByteSpan` `EvidenceRef`s, FNV-1a64 `ReplayManifest`, explicit `CoverageGaps`, `CausalChain` synthesis, capture-to-capture diffing, and deterministic JSON report export.
+- **Deterministic Dissection & Reassembly:** Classic PCAP (LE/BE, µs/ns) and PCAPNG (multi-section SHB, IDB `if_tsresol`, EPB, SPB); Ethernet (+ 802.1Q VLAN), ARP, IPv4/IPv6 (fragmentation & overlap), ICMP/ICMPv6, TCP (wrap-safe retrans/dup-ACK, bounded 64 KiB/dir + 32-segment out-of-order stream reassembly), UDP, DNS (loop-guarded compression & latency), TLS 1.2/1.3 metadata + ASN.1 DER X.509 leaf certificates + optional lab `SSLKEYLOGFILE` decryption, HTTP/1.x (`CL+TE` conflict), RFC 6455 WebSockets, DHCP, and QUIC (RFC 9000) long-header inspection.
+- **Forensic Diagnostics & Correlation:** 12 deterministic rule families with exact `ByteSpan` `EvidenceRef`s, FNV-1a64 `ReplayManifest`, explicit `CoverageGaps`, `CausalChain` synthesis, capture-to-capture diffing, and deterministic JSON report export.
 - **Native Windows Live Capture:** Built-in Windows `pktmon` control and ETL-to-PCAPNG conversion (requires Administrator elevation for live capture), Win32 native file dialogs, and optional runtime `wpcap.dll` adapter listing without bundling Npcap or `tshark`.
 - **AI Intelligence (Non-Authoritative):**
   - *Option A (In-App BYOK):* Background-executed Markdown explanations via OpenAI (& compatible), OpenRouter (& compatible), DeepSeek, Gemini / Google AI Studio, and local Ollama with IP/domain/SNI redaction, custom endpoints, reveal/hide key toggles, OS WinHTTP/Schannel TLS, and Windows DPAPI secret encryption at rest.
@@ -49,9 +49,9 @@ flowchart LR
 
     subgraph Core["argus_core (caps: [], Pure Blood)"]
         READ["pcap / pcapng Readers"]
-        DISSECT["L2-L7 Dissectors\n(IPv4/6, TCP, DNS, TLS, X.509, HTTP, WS, DHCP)"]
+        DISSECT["L2-L7 Dissectors\n(IPv4/6, TCP, DNS, TLS, X.509, HTTP, WS, DHCP, QUIC)"]
         FLOW["Flows & Bounded\nOOO TCP Streams"]
-        RULES["11 Rule Families,\nCausalChains & Diff"]
+        RULES["12 Rule Families,\nCausalChains & Diff"]
         READ --> DISSECT --> FLOW --> RULES
     end
 

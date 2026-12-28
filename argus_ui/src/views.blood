@@ -162,23 +162,57 @@ pub fn draw_protocols_tab(s: AppState, proto_stats: [argus_core.ProtocolStat], m
     let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
     let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
 
+    let vw = v.width()
+    let content_w = if vw - 52.0 > 200.0 { vw - 52.0 } else { 200.0 }
+    let total_bytes: u64 = 0
+    for i in 0..proto_stats.len() {
+        total_bytes = total_bytes + proto_stats[i].bytes
+    }
+
     v.col("pro_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
         v.text("pt_hdr", "PROTOCOL BREAKDOWN (${proto_stats.len()} observed)", st_title)
         if proto_stats.len() == 0 {
             v.text("pt_empty", "No packets loaded.", st_muted)
         }
         v.scroll("pt_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            if proto_stats.len() > 0 {
+                v.col("pt_dist", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st_card }) { mut v =>
+                    v.text("ptd_lbl", "BYTE SHARE DISTRIBUTION  —  proportional stacked bar across observed protocols", st_muted)
+                    v.canvas_static("ptd_cv", ui.Size { w: content_w, h: 16.0 }) { mut c =>
+                        let bw = c.bounds.w - 4.0
+                        let x0 = 2.0
+                        c.line(ui.canvas.Pt.new(x0, 8.0), ui.canvas.Pt.new(x0 + bw, 8.0), ui.canvas.StrokeStyle { width: 12.0, ink: c_border() })
+                        let safe_total = if total_bytes > 0 { total_bytes.to_f32() } else { 1.0 }
+                        let acc: f32 = 0.0
+                        for pi in 0..proto_stats.len() {
+                            let pst = proto_stats[pi]
+                            let frac = if total_bytes > 0 { pst.bytes.to_f32() / safe_total } else { pst.pct_x10.to_f32() / 1000.0 }
+                            let sw = bw * frac
+                            if sw >= 1.5 && acc < 1.0 {
+                                let seg_end = if acc + frac > 1.0 { 1.0 } else { acc + frac }
+                                c.line(
+                                    ui.canvas.Pt.new(x0 + bw * acc, 8.0),
+                                    ui.canvas.Pt.new(x0 + bw * seg_end, 8.0),
+                                    ui.canvas.StrokeStyle { width: 12.0, ink: proto_color(pst.name) },
+                                )
+                            }
+                            acc = acc + frac
+                        }
+                    }
+                }
+            }
             for i in 0..proto_stats.len() {
                 let ps = proto_stats[i]
                 let pct_f = ps.pct_x10.to_f32() / 10.0
+                let pcol = proto_color(ps.name)
                 v.col("ps_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st_card }) { mut v =>
                     v.text("ps_l_$i", "${ps.name}   —   ${ps.packets} packets   •   ${fmt_bytes(ps.bytes)}   •   ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}%", st_text)
-                    v.canvas_static("ps_bar_$i", ui.Size { w: 680.0, h: 12.0 }) { mut c =>
+                    v.canvas_static("ps_bar_$i", ui.Size { w: content_w, h: 12.0 }) { mut c =>
                         let bw = c.bounds.w - 8.0
                         c.line(ui.canvas.Pt.new(4.0, 6.0), ui.canvas.Pt.new(4.0 + bw, 6.0), ui.canvas.StrokeStyle { width: 8.0, ink: c_border() })
                         let fw = bw * (pct_f / 100.0)
                         if fw > 1.0 {
-                            c.line(ui.canvas.Pt.new(4.0, 6.0), ui.canvas.Pt.new(4.0 + fw, 6.0), ui.canvas.StrokeStyle { width: 8.0, ink: c_cyan() })
+                            c.line(ui.canvas.Pt.new(4.0, 6.0), ui.canvas.Pt.new(4.0 + fw, 6.0), ui.canvas.StrokeStyle { width: 8.0, ink: pcol })
                         }
                     }
                 }
@@ -196,11 +230,15 @@ pub fn draw_topology_tab(s: AppState, mut v: ui.View<Msg>) {
 
     let hosts = s.caches.hosts
     let layout = s.caches.topo_full
+    let vw = v.width()
+    let vh = v.height()
+    let cv_w = if vw - 40.0 > 280.0 { vw - 40.0 } else { 280.0 }
+    let cv_h = if vh >= 820.0 { 320.0 } else if vh >= 660.0 { 240.0 } else { 176.0 }
 
     v.col("top_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-        v.col("top_cv_box", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: 4.0, style: st_panel }) { mut v =>
+        v.col("top_cv_box", ui.Box { w: .Fill, h: .Fixed { pt: cv_h + 48.0 }, gap: 4.0, style: st_panel }) { mut v =>
             v.text("tc_hdr", "DYNAMIC NETWORK TOPOLOGY (${hosts.len()} hosts, ${s.report.flows.len()} flows) — click a host badge to filter", st_title)
-            draw_topo_with_labels("top_full", 920.0, 320.0, layout, mut v)
+            draw_topo_scaled("top_full", 820.0, 300.0, cv_w, cv_h, layout, mut v)
         }
         v.col("top_hosts_box", ui.Box { w: .Fill, h: .Fill, gap: 5.0, style: st_panel }) { mut v =>
             v.text("th_hdr", "HOST INVENTORY  —  click a host to filter Analysis", st_title)

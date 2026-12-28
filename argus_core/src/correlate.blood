@@ -134,13 +134,22 @@ pub fn build_causal_chains(
         // Look for a TCP flow initiated by the same client within 5s after the slow DNS reply.
         let matched_flow_id: u64 = 0
         let matched_pkt_id: u64 = 0
+        let qname_norm = ascii_lower_str(tx.qname)
+        let qb = std.bytes.of_str(qname_norm)
+        let qend = qb.len()
+        while qend > 0 && qb[qend - 1] == 46u8 { qend = qend - 1 }
+        let qname_trim = std.text.from_utf8_lossy(qb[0..qend])
         let name_matched = for ts in tls_sessions {
             if ip_from_ep(ts.client) == client_ip && ts.client_hello_packet_id > 0 && ts.client_hello_packet_id <= packets.len() {
                 let ch_ts = packets[ts.client_hello_packet_id - 1].ts_ns
                 if ch_ts >= resp_ts && ch_ts - resp_ts <= 5000000000 {
                     matched_flow_id = ts.flow_id
                     matched_pkt_id = ts.client_hello_packet_id
-                    if ts.sni.len() > 0 && ts.sni == tx.qname {
+                    let sni_low = ascii_lower_str(ts.sni)
+                    let sb = std.bytes.of_str(sni_low)
+                    let send = sb.len()
+                    while send > 0 && sb[send - 1] == 46u8 { send = send - 1 }
+                    if ts.sni.len() > 0 && std.text.from_utf8_lossy(sb[0..send]) == qname_trim {
                         break true
                     }
                 }
@@ -155,7 +164,13 @@ pub fn build_causal_chains(
                     if rq_ts >= resp_ts && rq_ts - resp_ts <= 5000000000 {
                         matched_flow_id = ht.flow_id
                         matched_pkt_id = ht.req_packet_id
-                        if ht.host.len() > 0 && ht.host.starts_with(tx.qname) {
+                        let host_norm = ascii_lower_str(ht.host)
+                        let hb = std.bytes.of_str(host_norm)
+                        let hend = hb.len()
+                        while hend > 0 && hb[hend - 1] == 46u8 { hend = hend - 1 }
+                        let host_trim = std.text.from_utf8_lossy(hb[0..hend])
+                        if host_trim.len() > 0 && qname_trim.len() > 0
+                            && (host_trim == qname_trim || host_trim.ends_with(".$qname_trim")) {
                             break true
                         }
                     }

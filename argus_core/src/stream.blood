@@ -324,6 +324,21 @@ pub fn reassemble_tcp_streams(
         let unresolved = st.a_ooo.len() + st.b_ooo.len()
         let a_prev = make_safe_preview(st.a_buf)
         let b_prev = make_safe_preview(st.b_buf)
+        let gap_segs: Vec<StreamSegment> = []
+        for e in st.a_ooo {
+            gap_segs.push(StreamSegment {
+                packet_id: e.packet_id, direction: "A->B", seq: e.seq,
+                stream_offset: 0, length: e.p_end - e.p_start, span: e.span,
+                is_overlap: false, was_reordered: false,
+            })
+        }
+        for e in st.b_ooo {
+            gap_segs.push(StreamSegment {
+                packet_id: e.packet_id, direction: "B->A", seq: e.seq,
+                stream_offset: 0, length: e.p_end - e.p_start, span: e.span,
+                is_overlap: false, was_reordered: false,
+            })
+        }
         out.push(TcpStreamSummary {
             flow_id: st.flow_id,
             endpoint_a: st.endpoint_a,
@@ -338,6 +353,7 @@ pub fn reassemble_tcp_streams(
             a_to_b_preview: a_prev,
             b_to_a_preview: b_prev,
             segments: st.segments,
+            gap_segments: gap_segs,
         })
     }
     out

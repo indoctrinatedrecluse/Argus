@@ -261,6 +261,7 @@ pub struct TcpStreamSummary {
     pub a_to_b_preview: str
     pub b_to_a_preview: str
     pub segments: Vec<StreamSegment>
+    pub gap_segments: Vec<StreamSegment> = []
 }
 
 /// Packet-level evidence link attached to every diagnostic finding.

@@ -241,7 +241,7 @@ priv fn parse_ws_frame(
 /// Detect RFC 6455 WebSocket upgrade handshakes and decode subsequent frames per TCP flow.
 pub fn analyze_websocket_sessions(
     data: [u8],
-    packets: [PacketRecord],
+    mut packets: [PacketRecord],
     packet_flow_ids: [u64],
 ) -> Vec<WsSession> {
     let sessions: Vec<WsSession> = []
@@ -283,6 +283,8 @@ pub fn analyze_websocket_sessions(
                 if fr.is_malformed {
                     sessions[sidx].malformed_frames = sessions[sidx].malformed_frames + 1
                 }
+                packets[idx].app_proto = "WS"
+                packets[idx].info = "WS ${fr.opcode_name} ${fr.payload_len}B${if fr.masked { " masked" } else { " unmasked" }}"
                 if sessions[sidx].frames.len() < 64 {
                     sessions[sidx].frames.push(fr)
                 }

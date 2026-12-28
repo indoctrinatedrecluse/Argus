@@ -56,9 +56,22 @@ test "websocket upgrade unmask text close error and unmasked client rule" {
     let saw_unmask = false
     let saw_close = false
     for f in r.findings {
-        if f.rule_id == "RULE-WS-UNMASKED-CLIENT" { saw_unmask = true }
-        if f.rule_id == "RULE-WS-CLOSE-ERROR" { saw_close = true }
+        if f.rule_id == "RULE-WS-UNMASKED-CLIENT" {
+            saw_unmask = true
+            assert f.evidence.len() == 1
+            assert f.evidence[0].packet_id == 4
+        }
+        if f.rule_id == "RULE-WS-CLOSE-ERROR" {
+            saw_close = true
+            assert f.evidence.len() == 1
+            assert f.evidence[0].packet_id == 5
+        }
     }
     assert saw_unmask
     assert saw_close
+    // WebSocket frames are tagged as WS so filters and timeline lanes can isolate them.
+    assert r.packets[2].app_proto == "WS"
+    assert r.packets[3].app_proto == "WS"
+    assert r.packets[4].app_proto == "WS"
+    assert r.packets[0].app_proto == "HTTP"
 }

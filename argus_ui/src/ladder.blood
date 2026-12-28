@@ -39,7 +39,7 @@ priv fn draw_topo_with_labels(
             let ip = layout.node_ips[i]
             let role = layout.node_roles[i]
             let tag = if !is_compact && role.len() > 0 { "$ip ($role)" } else { ip.clone() }
-            let est_w = tag.len().to_f32() * 4.8 + 10.0
+            let est_w = tag.len().to_f32() * 5.0 + 10.0
             let left = if nd.x > est_w * 0.5 { nd.x - est_w * 0.5 } else { 2.0 }
             let clamped_left = if left + est_w > w { (if w > est_w + 2.0 { w - est_w - 2.0 } else { 0.0 }) } else { left }
             let top = if nd.y + nd.radius + 2.0 + 16.0 < h { nd.y + nd.radius + 2.0 } else { (if nd.y > 20.0 { nd.y - nd.radius - 18.0 } else { 2.0 }) }
@@ -53,6 +53,26 @@ priv fn draw_topo_with_labels(
             }
         }
     }
+}
+
+priv fn draw_topo_scaled(
+    key_prefix: str,
+    src_w: f32,
+    src_h: f32,
+    dst_w: f32,
+    dst_h: f32,
+    layout: TopoLayout,
+    mut v: ui.View<Msg>,
+) {
+    let sx = if src_w > 1.0 { dst_w / src_w } else { 1.0 }
+    let sy = if src_h > 1.0 { dst_h / src_h } else { 1.0 }
+    let nodes: Vec<TopoNode> = []
+    for nd in layout.nodes {
+        nodes.push(TopoNode { x: nd.x * sx, y: nd.y * sy, radius: nd.radius, severity: nd.severity, share: nd.share })
+    }
+    let src = layout.clone()
+    let scaled = TopoLayout { nodes: nodes, edges: src.edges, node_ips: src.node_ips, node_roles: src.node_roles }
+    draw_topo_with_labels(key_prefix, dst_w, dst_h, scaled, mut v)
 }
 
 @derive(Copy)
@@ -112,7 +132,7 @@ priv fn collect_tcp_ladder(s: AppState) -> (str, str, Vec<LadderStep>) {
             seq: p.tcp_seq,
             ack: p.tcp_ack,
             payload_len: p.payload_len,
-            is_anomaly: s.caches.finding_pkts.contains(p.id),
+            is_anomaly: s.caches.anomaly_pkts.contains(p.id),
         })
         if steps.len() >= max_steps { break }
     }
@@ -120,7 +140,7 @@ priv fn collect_tcp_ladder(s: AppState) -> (str, str, Vec<LadderStep>) {
 }
 
 /// Render a real TCP Sequence/ACK ladder diagram from decoded flow packets.
-pub fn draw_tcp_sequence_view(s: AppState, mut v: ui.View<Msg>) {
+pub fn draw_tcp_sequence_view(s: AppState, avail_w: f32, graph_h: f32, mut v: ui.View<Msg>) {
     let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
     let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 } })
     let st_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 10.0, tabular_digits: true } })
@@ -133,10 +153,13 @@ pub fn draw_tcp_sequence_view(s: AppState, mut v: ui.View<Msg>) {
     }
 
     let sel_id = s.selected_packet
-    v.row("seq_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 166.0 }, gap: 8.0 }) { mut v =>
-        v.col("seq_cv_col", ui.Box { w: .Fixed { pt: 290.0 }, h: .Fill, gap: 2.0 }) { mut v =>
+    let list_w = if avail_w >= 760.0 { 240.0 } else if avail_w >= 520.0 { 185.0 } else { 150.0 }
+    let seq_cv_w = if avail_w - list_w - 8.0 > 160.0 { avail_w - list_w - 8.0 } else { 160.0 }
+    let cv_h = if graph_h - 16.0 > 76.0 { graph_h - 16.0 } else { 76.0 }
+    v.row("seq_wrap", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        v.col("seq_cv_col", ui.Box { w: .Fixed { pt: seq_cv_w }, h: .Fill, gap: 2.0 }) { mut v =>
             v.text("seq_ep", "$ep_a   ⟷   $ep_b", st_text)
-            v.canvas_static("seq_cv", ui.Size { w: 280.0, h: 146.0 }) { mut c =>
+            v.canvas_static("seq_cv", ui.Size { w: seq_cv_w, h: cv_h }) { mut c =>
                 let lx: f32 = 34.0
                 let rx: f32 = c.bounds.w - 34.0
                 let top_y: f32 = 10.0

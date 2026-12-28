@@ -41,17 +41,21 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
     let st_code = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
     let st_warn = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.14)), border: .Some(c_amber().with_alpha(0.6)), border_w: 1.0, color: .Some(c_amber()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
 
+    let vw = v.width()
+    let nav_w = if vw >= 1120.0 { 220.0 } else if vw >= 900.0 { 180.0 } else { 150.0 }
+    let narrow_nav = vw < 900.0
+
     v.row("docs_root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
-        v.col("docs_nav", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 5.0, style: st_panel }) { mut v =>
+        v.col("docs_nav", ui.Box { w: .Fixed { pt: nav_w }, h: .Fill, gap: 5.0, style: st_panel }) { mut v =>
             v.text("dn_hdr", "DOCUMENTATION", st_muted)
             doc_nav_btn(s, .Overview, "ds_ov", "1. Overview", st_tab_on, st_tab, mut v)
             doc_nav_btn(s, .QuickStart, "ds_qs", "2. Quick Start", st_tab_on, st_tab, mut v)
-            doc_nav_btn(s, .CaptureKeylog, "ds_ck", "3. Capture & Keylog", st_tab_on, st_tab, mut v)
-            doc_nav_btn(s, .AnalysisViews, "ds_av", "4. Analysis & Views", st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .CaptureKeylog, "ds_ck", if narrow_nav { "3. Capture" } else { "3. Capture & Keylog" }, st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .AnalysisViews, "ds_av", if narrow_nav { "4. Analysis" } else { "4. Analysis & Views" }, st_tab_on, st_tab, mut v)
             doc_nav_btn(s, .RulesRef, "ds_rr", "5. Rules Reference", st_tab_on, st_tab, mut v)
-            doc_nav_btn(s, .AiByok, "ds_ai", "6. AI Analyze & BYOK", st_tab_on, st_tab, mut v)
-            doc_nav_btn(s, .CliMcp, "ds_cm", "7. CLI & MCP Server", st_tab_on, st_tab, mut v)
-            doc_nav_btn(s, .Architecture, "ds_ar", "8. Architecture & Limits", st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .AiByok, "ds_ai", if narrow_nav { "6. AI & BYOK" } else { "6. AI Analyze & BYOK" }, st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .CliMcp, "ds_cm", if narrow_nav { "7. CLI & MCP" } else { "7. CLI & MCP Server" }, st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .Architecture, "ds_ar", if narrow_nav { "8. Arch & Limits" } else { "8. Architecture & Limits" }, st_tab_on, st_tab, mut v)
             v.text("dn_ver", "Engine ${s.report.engine_version}\nRules ${s.report.rule_set_version}\nMade with Blood 0.0.25", st_muted)
         }
 
@@ -63,7 +67,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("do_p1", "ARGUS is a deterministic, Blood-first packet forensics workbench built for analyzing, explaining, and diagnosing network captures (.pcap and .pcapng). Made with Blood (toolchain 0.0.25).", st_body, mut v)
                         doc_heading("do_h2", "Core Principles", st_h2, mut v)
                         doc_para("do_b1", "• Deterministic first: the analysis engine (argus_core) has zero OS capabilities (caps: []), zero FFI, and zero network access. Given identical capture bytes and keylog, it produces the same FNV-1a64 fingerprint, findings, and byte spans.", st_body, mut v)
-                        doc_para("do_b2", "• Evidence-linked diagnostics: every finding attaches packet IDs and exact ByteSpans that highlight directly inside the Hex viewer.", st_body, mut v)
+                        doc_para("do_b2", "• Evidence-linked diagnostics: every finding across all 12 rule families attaches packet IDs and exact ByteSpans that highlight directly inside the Hex viewer (including WebSocket frame, TCP handshake/reorder/gap, DHCP, and TLS downgrade evidence).", st_body, mut v)
                         doc_para("do_b3", "• Explainable causality: CausalChains separate observed facts from candidate explanations, alternative causes, and CoverageGaps.", st_body, mut v)
                         doc_para("do_b4", "• Non-authoritative AI: optional BYOK AI analysis runs in the background strictly over structured Evidence Bundles and never replaces deterministic parsing.", st_body, mut v)
                         doc_para("do_b5", "• Built-in Windows capture: integrates Windows pktmon without bundling Npcap free edition or GPL tshark.", st_body, mut v)
@@ -71,10 +75,10 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     .QuickStart => {
                         doc_heading("dq_h1", "Quick Start & Keyboard Shortcuts", st_h1, mut v)
                         doc_para("dq_p1", "1. Open a capture via the top-bar 'Open...' button (Ctrl+O), the empty-state path input, or launch argus_ui.exe <path-to-capture.pcapng>.", st_body, mut v)
-                        doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, ARP, DNS, TLS, HTTP, WS, DHCP, QUIC), plain text, or structured display filters (e.g. tcp.port == 443 && syn, ip == 10.0.0.5 && len > 200, proto == quic, has_finding).", st_body, mut v)
-                        doc_para("dq_p3", "3. Click any packet row to inspect L2/L3/L4/Payload byte spans, TCP stream reassembly, and reconstructed DNS/TLS/HTTP/WebSocket/DHCP transactions.", st_body, mut v)
-                        doc_para("dq_p4", "4. Click any finding card on the right (or inside Diagnostics) to jump straight to its packet and highlight its exact Evidence byte span in red.", st_body, mut v)
-                        doc_para("dq_p5", "5. Use 'Replay' in the top bar to step through packets at 250 ms intervals, or export the full deterministic report from the Reports tab.", st_body, mut v)
+                        doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, ARP, DNS, TLS, HTTP, WS, DHCP, QUIC), plain text, or structured display filters (e.g. tcp.port == 443 && syn, ip == 10.0.0.5 && len > 200, proto == quic, has_finding). Invalid display-filter syntax is reported inline in red and leaves the packet view unfiltered.", st_body, mut v)
+                        doc_para("dq_p3", "3. Click any packet row to inspect L2/L3/L4/Payload byte spans, TCP stream reassembly, and reconstructed DNS/TLS/HTTP/WebSocket/DHCP transactions. WebSocket frames are tagged with app_proto WS so the WS pill and filter isolate them.", st_body, mut v)
+                        doc_para("dq_p4", "4. Click any finding card on the right (or inside Diagnostics) to jump straight to its packet and highlight its exact Evidence byte span in red. Clicking a host label or service-map node applies a structured display filter (e.g. ip == ...), letting you return to the full list by clearing filters.", st_body, mut v)
+                        doc_para("dq_p5", "5. Use 'Replay' in the top bar to step through the currently filtered packets at 250 ms intervals (stops at the end of the capture or filtered list), or export the full deterministic report from the Reports tab.", st_body, mut v)
                         doc_heading("dq_h2", "Keyboard Shortcuts", st_h2, mut v)
                         doc_code("dq_k1", "Up / Down     Step previous / next visible packet\nPageUp / Dn   Scroll packet list by 10 rows\nEscape        Clear all active protocol/flow/text filters\nCtrl + O      Open Windows file picker for .pcap / .pcapng", st_code, mut v)
                     }
@@ -94,10 +98,11 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     }
                     .AnalysisViews => {
                         doc_heading("da_h1", "Analysis Tabs & Visualizers", st_h1, mut v)
-                        doc_para("da_p1", "• Analysis: Dossier-inspired cockpit with a two-bar header (primary tabs + capture KPI strip), Navigation sidebar (protocol counts, Conversations, Top Talkers bars, display-filter & Saved Filters), 4 center graphs (Topology, Flow Graph, TCP Seq/ACK Ladder, Service Map), Traffic/Health/Protocols HUD, Timeline with 5 protocol/anomaly event lanes, side-by-side Packet List + stacked Inspector/Hex view, and Diagnostics / AI Insights right sidebar.", st_body, mut v)
+                        doc_para("da_p1", "• Analysis: Responsive dossier-style cockpit with a two-bar header (primary tabs + capture KPI strip; labels shorten on narrow windows), Navigation sidebar (protocol counts, Conversations, Top Talkers bars with byte percentages, display-filter & Saved Filters), center workspace with 4 focus views (Topology, Flow Graph, TCP Seq/ACK Ladder, Service Map), Traffic/Health/Protocols HUD, Timeline histogram with 5 protocol/anomaly event lanes and playhead badge, columnar Packet List (No/Time/Source/Destination/Proto/Len/Info with colored protocol chips) beside a stacked Inspector/Hex view, and Diagnostics / AI Insights right sidebar. Layout adapts to window size: sidebars (176/164/148 px, then hidden below 820/1080 px), HUD (hidden when center is too narrow), graph heights, timeline height, inspector columns/hex density, and rows-per-page all respond live to resizes, with compact/tiny topbar variants below 1020/840 px.", st_body, mut v)
+                        doc_para("da_p1b", "• Anomaly highlighting is global: timeline anomaly markers, packet-row badges, TCP ladder markers, the has_finding filter, and the global anomaly counter all reflect every finding's evidence packets plus malformed/truncated packets, independent of which finding card is selected.", st_body, mut v)
                         doc_para("da_p2", "• Flows: Full bidirectional conversation table showing packet/byte counts, duration, TCP handshake RTT, Window Scale / SACK flags, retransmissions, dup-ACKs, and one-click jump into filtered Analysis.", st_body, mut v)
-                        doc_para("da_p3", "• Protocols: Protocol distribution breakdown by packet count and byte share.", st_body, mut v)
-                        doc_para("da_p4", "• Topology: Expanded interactive host-to-host communication graph; click a host to filter traffic.", st_body, mut v)
+                        doc_para("da_p3", "• Protocols: Protocol distribution breakdown by packet count and byte share, with a proportional stacked byte-share bar across all observed protocols and per-protocol colored bars sized to the window width.", st_body, mut v)
+                        doc_para("da_p4", "• Topology: Expanded interactive host-to-host communication graph with coordinate grid, radar rings, role glyphs (DNS/TLS/HTTP/QUIC/DHCP/Client/Server), severity-colored edges and directional arrows; canvas resizes with the window. Click a host to filter traffic.", st_body, mut v)
                         doc_para("da_p5", "• Diagnostics: ReplayManifest (FNV-1a64 fingerprint, keylog status, CoverageGaps, crypto disclaimer), CausalChains (steps, support level, alternative explanations), and full EvidenceRef jump links.", st_body, mut v)
                         doc_para("da_p6", "• Diff: Load a comparison capture (B) against the active baseline (A) to inspect host changes, rule deltas, TLS changes, and DNS latency shifts.", st_body, mut v)
                         doc_para("da_p7", "• Reports: Preview and export the complete deterministic JSON report (never contains API keys).", st_body, mut v)
@@ -105,6 +110,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     .RulesRef => {
                         doc_heading("dr_h1", "Deterministic Diagnostic Rules (12 Families)", st_h1, mut v)
                         doc_para("dr_r1", "1. Header Malformed — truncated or invalid L2 Ethernet/VLAN, ARP, IPv4/IPv6, ICMP/v6, TCP, or UDP headers.", st_body, mut v)
+                        doc_para("dr_note", "All findings in the families below attach exact evidence packet IDs and ByteSpans; select a finding to highlight its span in the Hex viewer.", st_muted, mut v)
                         doc_para("dr_r2", "2. IPv4 / IPv6 Fragmentation & Overlap — fragmented packets (incl. IPv6 Fragment Header 44) and overlapping fragment ranges.", st_body, mut v)
                         doc_para("dr_r3", "3. TCP Retransmission — wrap-safe sequence regression within a flow direction.", st_body, mut v)
                         doc_para("dr_r4", "4. TCP Duplicate ACK — repeated ACK number with unchanged window size.", st_body, mut v)

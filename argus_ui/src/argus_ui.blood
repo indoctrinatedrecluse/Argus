@@ -175,6 +175,41 @@ priv fn c_amber() -> ui.Color { ui.Color.from_rgb(0xf5b942u32, 1.0) }
 priv fn c_red() -> ui.Color { ui.Color.from_rgb(0xff5b6bu32, 1.0) }
 priv fn c_text() -> ui.Color { ui.Color.from_rgb(0xe2edf8u32, 1.0) }
 priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0x7c97b5u32, 1.0) }
+priv fn c_violet() -> ui.Color { ui.Color.from_rgb(0xa78bfau32, 1.0) }
+priv fn c_pink() -> ui.Color { ui.Color.from_rgb(0xf472b6u32, 1.0) }
+
+priv fn proto_color(name: str) -> ui.Color {
+    if name == "TCP" {
+        c_cyan()
+    } else if name == "UDP" {
+        c_green()
+    } else if name == "TLS" || name == "HTTPS" {
+        c_green()
+    } else if name == "HTTP" {
+        c_amber()
+    } else if name == "WS" {
+        ui.Color.from_rgb(0xfb923cu32, 1.0)
+    } else if name == "DNS" {
+        c_violet()
+    } else if name == "QUIC" {
+        ui.Color.from_rgb(0x22d3eeu32, 1.0)
+    } else if name == "DHCP" {
+        c_pink()
+    } else if name == "ARP" {
+        ui.Color.from_rgb(0x94a3b8u32, 1.0)
+    } else {
+        c_cyan()
+    }
+}
+
+priv fn endpoint_host(ep: str) -> str {
+    let parts = ep.split(":")
+    if parts.len() == 2 {
+        parts[0].clone()
+    } else {
+        ep.clone()
+    }
+}
 
 priv fn proto_filter_name(code: u8) -> str {
     match code {
@@ -223,7 +258,7 @@ priv fn matches_filters(s: AppState, p: argus_core.PacketRecord) -> bool {
     if s.filter_text.len() > 0 {
         let q = s.filter_text.trim()
         if q.len() > 0 {
-            let (_ok, matched) = argus_core.eval_display_filter(q, p, s.caches.finding_pkts.contains(p.id))
+            let (_ok, matched) = argus_core.eval_display_filter(q, p, s.caches.anomaly_pkts.contains(p.id))
             if !matched {
                 return false
             }
@@ -317,8 +352,8 @@ priv fn ensure_selected_visible(mut s: AppState) {
         if s.report.packets[pidx].id == s.selected_packet {
             if vi < s.packet_offset {
                 s.packet_offset = vi
-            } else if vi >= s.packet_offset + 8 {
-                s.packet_offset = vi - 7
+            } else if vi >= s.packet_offset + 14 {
+                s.packet_offset = if vi >= 13 { vi - 13 } else { 0 }
             }
             return
         }
@@ -326,30 +361,26 @@ priv fn ensure_selected_visible(mut s: AppState) {
 }
 
 priv fn proto_count(s: AppState, name: str) -> u64 {
-    let n: u64 = 0
-    for p in s.report.packets {
-        if p.transport_proto == name || p.app_proto == name || p.net_proto == name {
-            n = n + 1
-        }
-    }
-    n
+    s.caches.proto_counts.lookup(name) ?? 0
 }
 
-priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, mut v: ui.View<Msg>) {
+priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspector_w: f32, det_h: f32, mut v: ui.View<Msg>) {
     let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(6.0) })
     let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(6.0, 3.0) })
     let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_muted()), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.5 } })
     let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.5 } })
     let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 9.5 } })
     let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 9.0 } })
+    let narrow = inspector_w < 380.0
+    let show_ascii = inspector_w >= 430.0
 
-    v.col("inspector_split", ui.Box { w: .Fill, h: .Fixed { pt: 254.0 }, gap: 4.0 }) { mut v =>
-        v.col("det_col", ui.Box { w: .Fill, h: .Fixed { pt: 128.0 }, gap: 2.0, style: st_panel }) { mut v =>
+    v.col("inspector_split", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        v.col("det_col", ui.Box { w: .Fill, h: .Fixed { pt: det_h }, gap: 2.0, style: st_panel }) { mut v =>
             let total_rec_cnt = s.report.dns_transactions.len() + s.report.tls_sessions.len() + s.report.http_transactions.len() + s.report.ws_sessions.len() + s.report.dhcp_transactions.len() + s.report.quic_packets.len()
             v.row("det_tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
-                v.button_styled("dt_pkt", "Packet Details", if s.detail_tab == .PacketDetails { st_tab_on } else { st_tab }, .SelectDetailTab(.PacketDetails))
-                v.button_styled("dt_str", "Stream (TCP)", if s.detail_tab == .StreamTcp { st_tab_on } else { st_tab }, .SelectDetailTab(.StreamTcp))
-                v.button_styled("dt_rec", "Reconstructed ($total_rec_cnt)", if s.detail_tab == .Reconstructed { st_tab_on } else { st_tab }, .SelectDetailTab(.Reconstructed))
+                v.button_styled("dt_pkt", if narrow { "Details" } else { "Packet Details" }, if s.detail_tab == .PacketDetails { st_tab_on } else { st_tab }, .SelectDetailTab(.PacketDetails))
+                v.button_styled("dt_str", if narrow { "Stream" } else { "Stream (TCP)" }, if s.detail_tab == .StreamTcp { st_tab_on } else { st_tab }, .SelectDetailTab(.StreamTcp))
+                v.button_styled("dt_rec", if narrow { "Recon ($total_rec_cnt)" } else { "Reconstructed ($total_rec_cnt)" }, if s.detail_tab == .Reconstructed { st_tab_on } else { st_tab }, .SelectDetailTab(.Reconstructed))
             }
             v.scroll("det_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
                 match s.detail_tab {
@@ -438,36 +469,45 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, mut v
 
         v.col("hex_col", ui.Box { w: .Fill, h: .Fill, gap: 5.0, style: st_panel }) { mut v =>
             v.row("hex_tabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                v.button_styled("bt_hex", "Hex View", if s.byte_tab == .Hex { st_tab_on } else { st_tab }, .SelectByteTab(.Hex))
+                v.button_styled("bt_hex", "Hex", if s.byte_tab == .Hex { st_tab_on } else { st_tab }, .SelectByteTab(.Hex))
                 v.button_styled("bt_asc", "ASCII", if s.byte_tab == .Ascii { st_tab_on } else { st_tab }, .SelectByteTab(.Ascii))
                 v.button_styled("bt_fld", "Fields", if s.byte_tab == .Fields { st_tab_on } else { st_tab }, .SelectByteTab(.Fields))
-                v.text("hl_tag", if s.caches.has_hl { "Highlight: ${s.caches.hl_label} [${s.caches.hl_start}..${s.caches.hl_end})" } else { "No highlight" }, st_muted)
+                if inspector_w >= 420.0 {
+                    v.text("hl_tag", if s.caches.has_hl { "Highlight: ${s.caches.hl_label} [${s.caches.hl_start}..${s.caches.hl_end})" } else { "No highlight" }, st_muted)
+                }
             }
             if s.byte_tab == .Hex {
-                let lg_l2 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 9.5 } })
-                let lg_l3 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 9.5 } })
-                let lg_l4 = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: 9.5 } })
-                let lg_ev = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 9.5 } })
+                let lg_l2 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 9.0 } })
+                let lg_l3 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 9.0 } })
+                let lg_l4 = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: 9.0 } })
+                let lg_ev = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 9.0 } })
                 v.row("hex_legend", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
                     v.text("lg2", "■ L2", lg_l2)
                     v.text("lg3", "■ L3", lg_l3)
                     v.text("lg4", "■ L4", lg_l4)
-                    v.text("lgp", "■ Payload", st_muted)
-                    v.text("lge", "■ Evidence", lg_ev)
+                    if inspector_w >= 360.0 {
+                        v.text("lgp", "■ Payload", st_muted)
+                        v.text("lge", "■ Evidence", lg_ev)
+                    } else {
+                        v.text("lgp", "■ PL", st_muted)
+                        v.text("lge", "■ EV", lg_ev)
+                    }
                 }
             }
             v.scroll("hex_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
                 match s.byte_tab {
                     .Hex => {
-                        let st_b0 = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5) })
-                        let st_b1 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5) })
-                        let st_b2 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5) })
-                        let st_b3 = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5) })
-                        let st_b4 = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5) })
-                        let st_b5 = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.32)), color: .Some(c_text()), radius: 2.0, font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5) })
-                        let st_act = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.28)), border: .Some(c_amber().with_alpha(0.7)), border_w: 1.0, color: .Some(c_text()), radius: 2.0, font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5) })
-                        let st_h_off = v.style(ui.Style { color: .Some(c_muted()), pad: ui.Insets.xy(2.0, 0.5), font: ui.Font { size_pt: 8.0, tabular_digits: true } })
-                        let st_h_act = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.18)), border: .Some(c_amber().with_alpha(0.6)), border_w: 1.0, color: .Some(c_text()), radius: 2.0, pad: ui.Insets.xy(2.0, 0.5), font: ui.Font { size_pt: 8.0, tabular_digits: true } })
+                        let hex_pt = if narrow { 7.0 } else { 8.0 }
+                        let hex_px = if narrow { 0.25 } else { 1.0 }
+                        let st_b0 = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
+                        let st_b1 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
+                        let st_b2 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
+                        let st_b3 = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
+                        let st_b4 = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
+                        let st_b5 = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.32)), color: .Some(c_text()), radius: 2.0, font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
+                        let st_act = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.28)), border: .Some(c_amber().with_alpha(0.7)), border_w: 1.0, color: .Some(c_text()), radius: 2.0, font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
+                        let st_h_off = v.style(ui.Style { color: .Some(c_muted()), pad: ui.Insets.xy(2.0, 0.5), font: ui.Font { size_pt: hex_pt, tabular_digits: true } })
+                        let st_h_act = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.18)), border: .Some(c_amber().with_alpha(0.6)), border_w: 1.0, color: .Some(c_text()), radius: 2.0, pad: ui.Insets.xy(2.0, 0.5), font: ui.Font { size_pt: hex_pt, tabular_digits: true } })
                         for ri in 0..s.caches.hex_rows.len() {
                             let row = s.caches.hex_rows[ri]
                             v.row("hxr_$ri", ui.Box { w: .Fill, h: .Hug, gap: 0.0, align: .Center }) { mut v =>
@@ -494,9 +534,13 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, mut v
                                         st_b0
                                     }
                                     v.text("hxc_${ri}_$ci", cell.hex, cst)
-                                    asc_line.push(cell.asc)
+                                    if show_ascii {
+                                        asc_line.push(cell.asc)
+                                    }
                                 }
-                                v.text("hxa_$ri", " |$asc_line|", if row.has_active { st_h_act } else { st_h_off })
+                                if show_ascii {
+                                    v.text("hxa_$ri", " |$asc_line|", if row.has_active { st_h_act } else { st_h_off })
+                                }
                             }
                         }
                     }
@@ -523,15 +567,29 @@ priv fn draw_empty_state(s: AppState, mut v: ui.View<Msg>) {
     let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.22)), hover_bg: .Some(c_cyan().with_alpha(0.35)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 5.0, pad: ui.Insets.xy(14.0, 7.0), font: ui.Font { size_pt: 12.0 } })
     let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font { size_pt: 12.0 } })
 
+    let vw = v.width()
+    let avail_w = if vw - 56.0 > 300.0 { vw - 56.0 } else { 300.0 }
+    let card_w = if avail_w > 680.0 { 680.0 } else { avail_w }
     v.col("empty_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(28.0), justify: .Center, align: .Center }) { mut v =>
-        v.col("empty_card", ui.Box { w: .Fixed { pt: 680.0 }, h: .Hug, gap: 12.0, style: st_panel }) { mut v =>
+        v.col("empty_card", ui.Box { w: .Fixed { pt: card_w }, h: .Hug, gap: 12.0, style: st_panel }) { mut v =>
             v.text("em_t", "No Packet Capture Loaded", st_title)
             v.text("em_d", "Open any real .pcap/.pcapng file, or start a built-in Windows pktmon live capture (no Npcap required).", st_text)
-            v.row("em_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
-                v.field("em_in", "Capture path", s.open_path_input, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st_field }, { move p => .SetOpenPath(p) })
-                v.button_styled("em_load", "Load", st_btn, .LoadPathInput)
-                v.button_styled("em_browse", "Open Capture...", st_btn, .BrowseCapture)
-                v.button_styled("em_live", "Live Capture", st_btn, .SelectTab(.Capture))
+            if card_w >= 620.0 {
+                v.row("em_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.field("em_in", "Capture path", s.open_path_input, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st_field }, { move p => .SetOpenPath(p) })
+                    v.button_styled("em_load", "Load", st_btn, .LoadPathInput)
+                    v.button_styled("em_browse", "Open Capture...", st_btn, .BrowseCapture)
+                    v.button_styled("em_live", "Live Capture", st_btn, .SelectTab(.Capture))
+                }
+            } else {
+                v.row("em_row_a", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.field("em_in", "Capture path", s.open_path_input, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st_field }, { move p => .SetOpenPath(p) })
+                    v.button_styled("em_load", "Load", st_btn, .LoadPathInput)
+                }
+                v.row("em_row_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.button_styled("em_browse", "Open Capture...", st_btn, .BrowseCapture)
+                    v.button_styled("em_live", "Live Capture", st_btn, .SelectTab(.Capture))
+                }
             }
             v.text("em_pm", "Built-in pktmon: ${if s.pktmon_available { "ready" } else { "missing" }}  •  Admin elevated: ${s.is_elevated}  •  Npcap: ${if s.npcap_available { "available" } else { "not installed" }}", st_muted)
             if s.status_msg.len() > 0 {
@@ -546,250 +604,47 @@ priv fn draw_analysis_tab(s: AppState, mut v: ui.View<Msg>) {
         draw_empty_state(s, mut v)
         return
     }
-
-    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(6.0) })
-    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(5.0) })
-    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 9.5 } })
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.5 } })
-    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.0 } })
-    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.0 } })
-    let st_ev_row = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.14)), border: .Some(c_red().with_alpha(0.65)), border_w: 1.0, color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font { size_pt: 9.0, tabular_digits: true } })
-    let st_pkt_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font { size_pt: 9.0, tabular_digits: true } })
-    let st_nav_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(5.0, 1.5), font: ui.Font { size_pt: 8.5, tabular_digits: true } })
-    let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(6.0, 3.0), font: ui.Font { size_pt: 9.5 } })
-
-    let hosts = s.caches.hosts
-    let proto_stats = s.caches.protos
-    let health = s.caches.health
-    let total_p = if health.total_packets > 0 { health.total_packets.to_f32() } else { 1.0 }
-    let h_ok = (health.normal_packets.to_f32() * 100.0) / total_p
-    let h_wn = (health.warn_packets.to_f32() * 100.0) / total_p
-    let h_bd = (health.anomaly_packets.to_f32() * 100.0) / total_p
-    let filtered = s.caches.filtered
-    let sel_idx: u64 = 0
-    if s.selected_packet > 0 && s.selected_packet <= s.report.packets.len() {
-        sel_idx = s.selected_packet - 1
+    let vw = v.width()
+    let vh = v.height()
+    let lay = compute_cockpit_layout(vw, vh)
+    let sel_idx: u64 = if s.selected_packet > 0 && s.selected_packet <= s.report.packets.len() {
+        s.selected_packet - 1
+    } else {
+        0
     }
-    let topo = s.caches.topo_mini
-
-    v.grid("main", ui.Box { w: .Fill, h: .Fixed { pt: 524.0 }, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: 170.0 }, .Fixed { pt: 672.0 }, .Fixed { pt: 204.0 }]) { mut v =>
-        // LEFT NAVIGATION SIDEBAR (matches dossier mockup)
-        v.col("sidebar", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_panel }) { mut v =>
-            v.text("nav_hdr", "NAVIGATION", st_muted)
-            v.scroll("nav_p_scr", ui.Box { w: .Fill, h: .Fixed { pt: 120.0 }, gap: 2.0 }) { mut v =>
-                v.button_styled("pf_0", "All Packets    ${s.report.packets.len()}", if s.proto_filter == 0u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(0u8))
-                v.button_styled("pf_1", "TCP            ${proto_count(s, "TCP")}", if s.proto_filter == 1u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(1u8))
-                v.button_styled("pf_2", "UDP            ${proto_count(s, "UDP")}", if s.proto_filter == 2u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(2u8))
-                v.button_styled("pf_4", "TLS            ${proto_count(s, "TLS")}", if s.proto_filter == 4u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(4u8))
-                v.button_styled("pf_5", "HTTP           ${proto_count(s, "HTTP")}", if s.proto_filter == 5u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(5u8))
-                v.button_styled("pf_3", "DNS            ${proto_count(s, "DNS")}", if s.proto_filter == 3u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(3u8))
-                v.button_styled("pf_9", "QUIC           ${proto_count(s, "QUIC")}", if s.proto_filter == 9u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(9u8))
-                v.button_styled("pf_7", "WebSocket      ${s.report.ws_sessions.len()}s", if s.proto_filter == 7u8 { st_tab_on } else { st_nav_row }, .SelectDetailTab(.Reconstructed))
-                v.button_styled("pf_8", "DHCP           ${proto_count(s, "DHCP")}", if s.proto_filter == 8u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(8u8))
-                v.button_styled("pf_6", "ARP            ${proto_count(s, "ARP")}", if s.proto_filter == 6u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(6u8))
-            }
-
-            v.text("flw_hdr", "CONVERSATIONS (${s.report.flows.len()})", st_muted)
-            v.scroll("flw_scroll", ui.Box { w: .Fill, h: .Fixed { pt: 88.0 }, gap: 2.0 }) { mut v =>
-                for f in s.report.flows {
-                    v.button_styled("fl_${f.id}", "${f.protocol} ${f.endpoint_a} ↔ ${f.endpoint_b}", if s.flow_filter == f.id { st_tab_on } else { st_nav_row }, .SelectFlowFilter(f.id))
-                }
-            }
-
-            v.text("tt_hdr", "TOP TALKERS (${hosts.len()})", st_muted)
-            let tt_cap = if hosts.len() < 4 { hosts.len() } else { 4 }
-            let tt_max: f32 = if hosts.len() > 0 && hosts[0].total_bytes > 0 { hosts[0].total_bytes.to_f32() } else { 1.0 }
-            for ti in 0..tt_cap {
-                let h = hosts[ti]
-                let share = h.total_bytes.to_f32() / tt_max
-                v.col("tt_w_$ti", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                    v.button_styled("tt_$ti", "${h.ip} (${fmt_bytes(h.total_bytes)})", st_nav_row, .FilterByHost(h.ip.clone()))
-                    v.canvas_static("tt_b_$ti", ui.Size { w: 152.0, h: 4.0 }) { mut c =>
-                        c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(150.0, 2.0), ui.canvas.StrokeStyle { width: 3.0, ink: c_border() })
-                        let fw = 150.0 * share
-                        if fw > 1.0 {
-                            c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(fw, 2.0), ui.canvas.StrokeStyle { width: 3.0, ink: c_cyan() })
-                        }
-                    }
-                }
-            }
-
-            v.text("flt_hdr", "FILTERS", st_muted)
-            v.field("flt_input", "tcp && tls", s.filter_text, ui.FieldSpec { h: .Fixed { pt: 24.0 }, style: st_field }, { move txt => .SetFilterText(txt) })
-            v.text("sf_hdr", "SAVED FILTERS", st_muted)
-            v.scroll("sf_scr", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
-                v.button_styled("sf_anom", "★ Anomalies", st_nav_row, .SetFilterText("has_finding"))
-                v.button_styled("sf_tls", "☆ TLS Handshakes", st_nav_row, .SetFilterText("proto == tls"))
-                v.button_styled("sf_dns", "☆ DNS Queries", st_nav_row, .SetFilterText("proto == dns"))
-                v.button_styled("sf_quic", "☆ QUIC / HTTP3", st_nav_row, .SetFilterText("proto == quic"))
-                v.button_styled("sf_rst", "☆ TCP SYN / RST", st_nav_row, .SetFilterText("syn || rst"))
-                if s.proto_filter != 0u8 || s.flow_filter > 0 || s.filter_text.len() > 0 {
-                    v.button_styled("clr_flt", "Clear Filters", st_tab_on, .ClearFilters)
-                }
-            }
+    if lay.left_w > 0.0 && lay.right_w > 0.0 {
+        v.grid("main", ui.Box { w: .Fill, h: .Fill, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: lay.left_w }, .Fixed { pt: lay.center_w }, .Fixed { pt: lay.right_w }]) { mut v =>
+            draw_sidebar(s, lay, mut v)
+            draw_center_workspace(s, lay, sel_idx, mut v)
+            draw_right_sidebar(s, lay, mut v)
         }
-
-        // CENTER WORKSPACE (matches dossier mockup)
-        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
-            v.grid("topo_row", ui.Box { w: .Fill, h: .Fixed { pt: 186.0 }, gap: 5.0, style: st_panel }, [.Fixed { pt: 492.0 }, .Fixed { pt: 162.0 }]) { mut v =>
-                v.col("topo_wrap", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
-                    v.row("cv_sw_row", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                        v.button_styled("cv_topo", "Topology", if s.center_view == .Topology { st_tab_on } else { st_tab }, .SelectCenterView(.Topology))
-                        v.button_styled("cv_fg", "Flow Graph", if s.center_view == .FlowGraph { st_tab_on } else { st_tab }, .SelectCenterView(.FlowGraph))
-                        v.button_styled("cv_seq", "Seq (TCP)", if s.center_view == .SequenceTcp { st_tab_on } else { st_tab }, .SelectCenterView(.SequenceTcp))
-                        v.button_styled("cv_sm", "Service Map", if s.center_view == .ServiceMap { st_tab_on } else { st_tab }, .SelectCenterView(.ServiceMap))
-                        v.text("topo_lbl", "${hosts.len()}h • ${s.report.flows.len()}f", st_muted)
-                    }
-                    match s.center_view {
-                        .Topology => draw_topo_with_labels("top_mini", 492.0, 140.0, topo, mut v),
-                        .FlowGraph => draw_flow_graph_view(s, mut v),
-                        .SequenceTcp => draw_tcp_sequence_view(s, mut v),
-                        .ServiceMap => draw_service_map_view(s, mut v),
-                    }
-                }
-                v.col("hud_col", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
-                    // Top Host Traffic card (from mockup!)
-                    v.col("hud_traf", ui.Box { w: .Fill, h: .Hug, gap: 0.5, pad: ui.Insets.xy(5.0, 3.0), style: st_card }) { mut v =>
-                        if hosts.len() > 0 {
-                            let h0 = hosts[0]
-                            v.text("ht_t", "Traffic (${h0.ip})", st_text)
-                            v.text("ht_tx", "Tx ${fmt_bytes(h0.tx_bytes)} • Rx ${fmt_bytes(h0.rx_bytes)}", st_muted)
-                            v.text("ht_pk", "${h0.total_packets} pkts • ${s.report.flows.len()} flows", st_muted)
-                        } else {
-                            v.text("ht_t", "Traffic", st_text)
-                            v.text("ht_tx", "No hosts", st_muted)
-                        }
-                    }
-                    // Flow Health Donut + % legend (from mockup!)
-                    v.col("hud_health", ui.Box { w: .Fill, h: .Hug, gap: 0.5, pad: ui.Insets.xy(5.0, 3.0), style: st_card }) { mut v =>
-                        v.text("hh_t", "Flow Health", st_text)
-                        v.canvas_static("donut", ui.Size { w: 146.0, h: 30.0 }) { mut c =>
-                            let ct = ui.canvas.Pt.new(15.0, 15.0)
-                            let a_ok = (h_ok / 100.0) * 6.283185
-                            let a_wn = (h_wn / 100.0) * 6.283185
-                            let a_bd = (h_bd / 100.0) * 6.283185
-                            c.arc(ct, 12.0, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 4.0, ink: c_border() })
-                            if a_ok > 0.01 { c.arc(ct, 12.0, -1.57, -1.57 + a_ok, ui.canvas.StrokeStyle { width: 4.0, ink: c_green() }) }
-                            if a_wn > 0.01 { c.arc(ct, 12.0, -1.57 + a_ok, -1.57 + a_ok + a_wn, ui.canvas.StrokeStyle { width: 4.0, ink: c_amber() }) }
-                            if a_bd > 0.01 { c.arc(ct, 12.0, -1.57 + a_ok + a_wn, -1.57 + a_ok + a_wn + a_bd, ui.canvas.StrokeStyle { width: 4.0, ink: c_red() }) }
-                            let bx: f32 = 38.0
-                            let bw: f32 = 100.0
-                            c.line(ui.canvas.Pt.new(bx, 7.0), ui.canvas.Pt.new(bx + bw * (h_ok / 100.0), 7.0), ui.canvas.StrokeStyle { width: 3.5, ink: c_green() })
-                            c.line(ui.canvas.Pt.new(bx, 15.0), ui.canvas.Pt.new(bx + bw * (h_wn / 100.0), 15.0), ui.canvas.StrokeStyle { width: 3.5, ink: c_amber() })
-                            c.line(ui.canvas.Pt.new(bx, 23.0), ui.canvas.Pt.new(bx + bw * (h_bd / 100.0), 23.0), ui.canvas.StrokeStyle { width: 3.5, ink: c_red() })
-                        }
-                        v.text("hh_p", "OK ${h_ok.to_i64()}% • W ${h_wn.to_i64()}% • A ${h_bd.to_i64()}%", st_muted)
-                    }
-                    // Protocols by bytes w/ mini bars
-                    v.col("hud_proto", ui.Box { w: .Fill, h: .Fill, gap: 0.5, pad: ui.Insets.xy(5.0, 3.0), style: st_card }) { mut v =>
-                        v.text("hp_t", "Protocols (bytes)", st_text)
-                        let p_cap = if proto_stats.len() < 3 { proto_stats.len() } else { 3 }
-                        for pi in 0..p_cap {
-                            let ps = proto_stats[pi]
-                            let share = ps.pct_x10.to_f32() / 1000.0
-                            v.text("pb_$pi", "${ps.name} ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}%", st_muted)
-                            v.canvas_static("pbb_$pi", ui.Size { w: 142.0, h: 3.0 }) { mut c =>
-                                c.line(ui.canvas.Pt.new(0.0, 1.5), ui.canvas.Pt.new(138.0, 1.5), ui.canvas.StrokeStyle { width: 2.5, ink: c_border() })
-                                if share > 0.01 {
-                                    let pc = if pi == 0 { c_cyan() } else if pi == 1 { c_green() } else { c_amber() }
-                                    c.line(ui.canvas.Pt.new(0.0, 1.5), ui.canvas.Pt.new(138.0 * share, 1.5), ui.canvas.StrokeStyle { width: 2.5, ink: pc })
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Packet / Flow Timeline w/ 5 real protocol event lanes
-            v.col("tl_panel", ui.Box { w: .Fill, h: .Fixed { pt: 74.0 }, gap: 2.0, style: st_panel }) { mut v =>
-                draw_timeline_lanes(s, sel_idx, mut v)
-            }
-
-            // BOTTOM MOCKUP SPLIT: Packet List (LEFT) + Details/Hex stacked (RIGHT)
-            v.grid("bot_split", ui.Box { w: .Fill, h: .Fixed { pt: 254.0 }, gap: 5.0 }, [.Fixed { pt: 316.0 }, .Fixed { pt: 350.0 }]) { mut v =>
-                v.col("pkt_panel", ui.Box { w: .Fill, h: .Fill, gap: 3.0, style: st_panel }) { mut v =>
-                    v.row("pkt_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-                        v.text("pkt_hdr", "Packet List (${filtered.len()})", st_text)
-                        v.button_styled("pg_up", "Prev", st_tab, .ScrollPackets(-8))
-                        v.button_styled("pg_dn", "Next", st_tab, .ScrollPackets(8))
-                    }
-                    let total_rows = filtered.len()
-                    let first = if s.packet_offset < total_rows { s.packet_offset } else { 0 }
-                    let end = if first + 8 < total_rows { first + 8 } else { total_rows }
-                    let at = ui.ListAt { first: first, end: end, anchor: first, top: 0.0, sticky: .None, count: total_rows }
-                    v.list("pkt_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, at) { mut v =>
-                        for vi in first..end {
-                            let pidx = filtered[vi]
-                            let p = s.report.packets[pidx]
-                            let proto = packet_proto_label(p)
-                            let is_sel = p.id == s.selected_packet
-                            let is_ev = s.caches.finding_pkts.contains(p.id)
-                            let row_st = if is_sel { st_tab_on } else if is_ev { st_ev_row } else { st_pkt_row }
-                            let badge = if is_ev { "★" } else { "" }
-                            v.button_styled("pk_${p.id}", "$badge#${p.id} $proto ${p.src_ip}→${p.dst_ip} ${p.origlen}B", row_st, .SelectPacket(p.id))
-                        }
-                    }
-                }
-                if s.report.packets.len() > 0 {
-                    draw_inspector_pane(s, s.report.packets[sel_idx], mut v)
-                }
-            }
+    } else if lay.left_w > 0.0 {
+        v.grid("main", ui.Box { w: .Fill, h: .Fill, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: lay.left_w }, .Fixed { pt: lay.center_w }]) { mut v =>
+            draw_sidebar(s, lay, mut v)
+            draw_center_workspace(s, lay, sel_idx, mut v)
         }
-
-        // RIGHT SIDEBAR: Diagnostics | Insights switcher (matches dossier mockup!)
-        v.col("findings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_panel }) { mut v =>
-            v.row("rt_tabs", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-                v.button_styled("rt_dg", "Diagnostics (${s.report.findings.len()})", if s.right_tab == .Diagnostics { st_tab_on } else { st_tab }, .SelectRightTab(.Diagnostics))
-                v.button_styled("rt_in", "Insights", if s.right_tab == .Insights { st_tab_on } else { st_tab }, .SelectRightTab(.Insights))
-            }
-            if s.right_tab == .Diagnostics {
-                v.scroll("f_scroll", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
-                    for idx in 0..s.report.findings.len() {
-                        let f = s.report.findings[idx]
-                        let sev_col = if f.severity == "High" { c_red() } else if f.severity == "Medium" { c_amber() } else { c_cyan() }
-                        let st_sev = v.style(ui.Style { color: .Some(sev_col), font: ui.Font { size_pt: 9.0 } })
-                        let card_st = if idx == s.selected_finding { st_tab_on } else { st_card }
-                        v.col("fc_$idx", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: card_st }) { mut v =>
-                            v.text("fs_$idx", "${f.severity} • ${f.rule_id}", st_sev)
-                            v.text("ft_$idx", f.title, st_text)
-                            v.text("fm_$idx", f.summary, st_muted)
-                            v.text("fe_$idx", "Evidence: ${f.evidence.len()} (click)", st_muted)
-                            v.on_click(.SelectFinding(idx))
-                        }
-                    }
-                }
-            } else {
-                v.scroll("in_scroll", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
-                    v.button_styled("in_ai_btn", "Explain Capture (AI)", st_tab_on, .AiExplainCapture)
-                    v.button_styled("in_open_ai", "Open AI Analyze...", st_tab, .SelectTab(.AiAnalyze))
-                    if s.ai_md_blocks.len() > 0 {
-                        v.text("in_ai_hdr", "LATEST AI SUMMARY (non-auth)", st_muted)
-                        let cap: u64 = if s.ai_md_blocks.len() < 6 { s.ai_md_blocks.len() } else { 6 }
-                        for bi in 0..cap {
-                            v.text("in_md_$bi", s.ai_md_blocks[bi].text, st_text)
-                        }
-                    }
-                    v.text("in_cc_hdr", "CAUSAL CHAINS (${s.report.causal_chains.len()})", st_muted)
-                    for ci in 0..s.report.causal_chains.len() {
-                        let ch = s.report.causal_chains[ci]
-                        v.col("icc_$ci", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
-                            v.text("ict_$ci", "${ch.chain_id} [${ch.support_level}]", st_text)
-                            v.text("ics_$ci", ch.summary, st_muted)
-                        }
-                    }
-                }
-            }
+    } else if lay.right_w > 0.0 {
+        v.grid("main", ui.Box { w: .Fill, h: .Fill, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: lay.center_w }, .Fixed { pt: lay.right_w }]) { mut v =>
+            draw_center_workspace(s, lay, sel_idx, mut v)
+            draw_right_sidebar(s, lay, mut v)
+        }
+    } else {
+        v.col("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            draw_center_workspace(s, lay, sel_idx, mut v)
         }
     }
 }
 
 fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let vw = v.width()
+    let compact = vw < 1020.0
+    let tiny = vw < 840.0
     let st_root = v.style(ui.Style { bg: .Some(c_bg()), color: .Some(c_text()) })
     let st_bar = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, pad: ui.Insets.xy(10.0, 4.0) })
-    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 12.5 } })
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.0 } })
-    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(7.0, 3.0), font: ui.Font { size_pt: 10.0 } })
-    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(7.0, 3.0), font: ui.Font { size_pt: 10.0 } })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: if tiny { 10.5 } else { 12.5 } } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if tiny { 9.0 } else { 10.0 } }, text_trim: ui.TextTrim.Cap })
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(if compact { 4.5 } else { 7.0 }, if compact { 2.5 } else { 3.0 }), font: ui.Font { size_pt: if compact { 8.8 } else { 10.0 } } })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(if compact { 4.5 } else { 7.0 }, if compact { 2.5 } else { 3.0 }), font: ui.Font { size_pt: if compact { 8.8 } else { 10.0 } } })
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_root }) { mut v =>
         // Global keyboard navigation
@@ -801,29 +656,43 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.key(.Char { ch: 111u32 }, ui.Mods { ctrl: true }, .BrowseCapture)
 
         v.col("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, gap: 3.0, style: st_bar }) { mut v =>
-            v.row("tb_r1", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                v.text("brand", "ARGUS | FORENSICS", st_title)
+            v.row("tb_r1", ui.Box { w: .Fill, h: .Hug, gap: if compact { 2.0 } else { 4.0 }, align: .Center }) { mut v =>
+                v.text("brand", if compact { "ARGUS" } else { "ARGUS | FORENSICS" }, st_title)
                 v.button_styled("t_ana", "Analysis", if s.active_tab == .Analysis { st_tab_on } else { st_tab }, .SelectTab(.Analysis))
                 v.button_styled("t_cap", "Capture", if s.active_tab == .Capture { st_tab_on } else { st_tab }, .SelectTab(.Capture))
                 v.button_styled("t_flw", "Flows", if s.active_tab == .Flows { st_tab_on } else { st_tab }, .SelectTab(.Flows))
-                v.button_styled("t_pro", "Protocols", if s.active_tab == .Protocols { st_tab_on } else { st_tab }, .SelectTab(.Protocols))
-                v.button_styled("t_top", "Topology", if s.active_tab == .Topology { st_tab_on } else { st_tab }, .SelectTab(.Topology))
-                v.button_styled("t_dgn", "Diagnostics", if s.active_tab == .Diagnostics { st_tab_on } else { st_tab }, .SelectTab(.Diagnostics))
+                v.button_styled("t_pro", if compact { "Proto" } else { "Protocols" }, if s.active_tab == .Protocols { st_tab_on } else { st_tab }, .SelectTab(.Protocols))
+                v.button_styled("t_top", if compact { "Topo" } else { "Topology" }, if s.active_tab == .Topology { st_tab_on } else { st_tab }, .SelectTab(.Topology))
+                v.button_styled("t_dgn", if compact { "Diag" } else { "Diagnostics" }, if s.active_tab == .Diagnostics { st_tab_on } else { st_tab }, .SelectTab(.Diagnostics))
                 v.button_styled("t_dif", "Diff", if s.active_tab == .Diff { st_tab_on } else { st_tab }, .SelectTab(.Diff))
                 v.button_styled("t_rep", "Reports", if s.active_tab == .Reports { st_tab_on } else { st_tab }, .SelectTab(.Reports))
-                v.button_styled("t_ai", "AI Analyze", if s.active_tab == .AiAnalyze { st_tab_on } else { st_tab }, .SelectTab(.AiAnalyze))
+                v.button_styled("t_ai", if compact { "AI" } else { "AI Analyze" }, if s.active_tab == .AiAnalyze { st_tab_on } else { st_tab }, .SelectTab(.AiAnalyze))
                 v.button_styled("t_doc", "Docs", if s.active_tab == .Docs { st_tab_on } else { st_tab }, .SelectTab(.Docs))
-                v.button_styled("t_set", "Settings", if s.active_tab == .Settings { st_tab_on } else { st_tab }, .SelectTab(.Settings))
+                v.button_styled("t_set", if compact { "Setup" } else { "Settings" }, if s.active_tab == .Settings { st_tab_on } else { st_tab }, .SelectTab(.Settings))
             }
             v.row("tb_r2", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                 let st_ok_pill = v.style(ui.Style { bg: .Some(c_green().with_alpha(0.16)), border: .Some(c_green().with_alpha(0.65)), border_w: 1.0, color: .Some(c_green()), radius: 3.0, pad: ui.Insets.xy(6.0, 1.5), font: ui.Font { size_pt: 9.0 } })
                 let st_rec_pill = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.20)), border: .Some(c_red().with_alpha(0.75)), border_w: 1.0, color: .Some(c_red()), radius: 3.0, pad: ui.Insets.xy(6.0, 1.5), font: ui.Font { size_pt: 9.0 } })
-                v.button_styled("tb_open", "+ Open Capture", st_tab, .BrowseCapture)
-                v.text("src_meta", "Duration ${fmt_duration(s.report.capture.duration_ns)}  •  Packets ${s.report.capture.packet_count}  •  Flows ${s.report.flows.len()}  •  Protocols ${s.caches.protos.len()}  •  Size ${fmt_bytes(s.report.capture.total_bytes)}", st_muted)
+                v.button_styled("tb_open", if tiny { "+ Open" } else { "+ Open Capture" }, st_tab, .BrowseCapture)
+                let meta_txt = if vw >= 1240.0 {
+                    "Duration ${fmt_duration(s.report.capture.duration_ns)}  •  Packets ${s.report.capture.packet_count}  •  Flows ${s.report.flows.len()}  •  Protocols ${s.caches.protos.len()}  •  Size ${fmt_bytes(s.report.capture.total_bytes)}"
+                } else if vw >= 900.0 {
+                    "Dur ${fmt_duration(s.report.capture.duration_ns)} • ${s.report.capture.packet_count} pkts • ${s.report.flows.len()} flows • ${fmt_bytes(s.report.capture.total_bytes)}"
+                } else {
+                    "${s.report.capture.packet_count} pkts • ${s.report.flows.len()} flows • ${fmt_bytes(s.report.capture.total_bytes)}"
+                }
+                v.text_box("src_meta", meta_txt, .Fill, .Hug, st_muted)
                 if s.has_capture {
                     v.button_styled("replay", if s.replay_active { "Pause" } else { "Replay" }, if s.replay_active { st_tab_on } else { st_tab }, .ToggleReplay)
                 }
-                v.text("tb_state", if s.pktmon_recording { "● Recording" } else if s.has_capture { "● Analysis Complete" } else { "● Ready" }, if s.pktmon_recording { st_rec_pill } else { st_ok_pill })
+                let state_txt = if s.pktmon_recording {
+                    if tiny { "● REC" } else { "● Recording" }
+                } else if s.has_capture {
+                    if tiny { "● Done" } else { "● Analysis Complete" }
+                } else {
+                    "● Ready"
+                }
+                v.text("tb_state", state_txt, if s.pktmon_recording { st_rec_pill } else { st_ok_pill })
             }
         }
 
@@ -842,10 +711,19 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
         }
 
         v.row("status", ui.Box { w: .Fill, h: .Hug, gap: 16.0, style: st_bar }) { mut v =>
-            v.text("sb_ok", "Engine ${s.report.engine_version}  •  Rule Set ${s.report.rule_set_version}", st_muted)
-            v.text("sb_fmt", if s.has_capture { "Format: ${s.report.capture.format}  •  Packet #${s.selected_packet}/${s.report.packets.len()}  •  Findings: ${s.report.findings.len()}" } else { if s.pktmon_recording { "RECORDING (pktmon active)" } else { "No capture loaded" } }, st_muted)
-            if s.status_msg.len() > 0 {
-                v.text("sb_msg", s.status_msg, st_muted)
+            if vw >= 980.0 {
+                v.text("sb_ok", "Engine ${s.report.engine_version}  •  Rule Set ${s.report.rule_set_version}", st_muted)
+                v.text_box("sb_fmt", if s.has_capture { "Format: ${s.report.capture.format}  •  Packet #${s.selected_packet}/${s.report.packets.len()}  •  Findings: ${s.report.findings.len()}" } else { if s.pktmon_recording { "RECORDING (pktmon active)" } else { "No capture loaded" } }, .Fill, .Hug, st_muted)
+                if s.status_msg.len() > 0 {
+                    v.text_box("sb_msg", s.status_msg, .Fill, .Hug, st_muted)
+                }
+            } else {
+                let sb_txt = if s.has_capture {
+                    "${s.report.capture.format} • pkt #${s.selected_packet}/${s.report.packets.len()} • ${s.report.findings.len()} findings • ${s.status_msg}"
+                } else {
+                    "No capture loaded • ${s.status_msg}"
+                }
+                v.text_box("sb_all", sb_txt, .Fill, .Hug, st_muted)
             }
         }
     }
@@ -867,8 +745,8 @@ pub fn main() -> u8 {
         provide { ui.WindowHost } {
             ui.app.run(
                 "ARGUS — Network Forensics & Intelligence",
-                1600.0,
-                960.0,
+                1440.0,
+                900.0,
                 move state,
                 draw,
                 { (mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> () =>
@@ -900,7 +778,7 @@ pub fn main() -> u8 {
                             rebuild_filter_cache(mut s)
                         }
                         .FilterByHost(ip) => {
-                            s.filter_text = ip
+                            s.filter_text = "ip == $ip"
                             s.packet_offset = 0
                             s.active_tab = .Analysis
                             rebuild_filter_cache(mut s)
@@ -1320,16 +1198,28 @@ pub fn main() -> u8 {
                             }
                         }
                         .ReplayTick => {
-                            if s.replay_active && s.report.packets.len() > 0 {
-                                let next = s.selected_packet + 1
-                                if next <= s.report.packets.len() {
-                                    s.selected_packet = next
+                            if s.replay_active && s.caches.filtered.len() > 0 {
+                                let total = s.caches.filtered.len()
+                                let cur_vi = total - 1
+                                for vi in 0..total {
+                                    if s.report.packets[s.caches.filtered[vi]].id == s.selected_packet {
+                                        cur_vi = vi
+                                        break
+                                    }
+                                }
+                                let next_vi = cur_vi + 1
+                                if cur_vi + 1 < total {
+                                    s.selected_packet = s.report.packets[s.caches.filtered[next_vi]].id
+                                    s.has_evidence_hl = false
+                                    if s.hl_layer == .Evidence { s.hl_layer = .L4 }
                                     ensure_selected_visible(mut s)
                                     rebuild_inspector_cache(mut s)
                                     cmds.after(std.time.millis(250), .ReplayTick)
                                 } else {
                                     s.replay_active = false
                                 }
+                            } else {
+                                s.replay_active = false
                             }
                         }
                         .ScrollPackets(delta) => {

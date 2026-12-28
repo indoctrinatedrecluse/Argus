@@ -39,7 +39,7 @@ pub fn analyze_capture_with_keylog(data: [u8], keylog_text: str) -> AnalysisRepo
         []
     }
     let http_txns = analyze_http_transactions(data, packets, tracked.packet_flow_ids)
-    let ws_sessions = analyze_websocket_sessions(data, packets, tracked.packet_flow_ids)
+    let ws_sessions = analyze_websocket_sessions(data, mut packets, tracked.packet_flow_ids)
     let dhcp_txns = analyze_dhcp_transactions(data, packets, tracked.packet_flow_ids)
     let quic_packets = analyze_quic_packets(data, mut packets, tracked.packet_flow_ids)
     let tcp_streams = reassemble_tcp_streams(data, packets, tracked.flows, tracked.packet_flow_ids)

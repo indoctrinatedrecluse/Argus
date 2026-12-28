@@ -16,6 +16,9 @@ pub struct UiCaches {
     pub topo_full: TopoLayout = TopoLayout { nodes: [], edges: [], node_ips: [], node_roles: [] }
     pub filtered: Vec<u64> = []
     pub finding_pkts: Set<u64> = Set.new()
+    pub anomaly_pkts: Set<u64> = Set.new()
+    pub proto_counts: Map<str, u64> = Map.new()
+    pub filter_error: str = ""
     pub has_hl: bool = false
     pub hl_start: u64 = 0
     pub hl_end: u64 = 0
@@ -42,6 +45,44 @@ priv fn compute_filtered(s: AppState) -> Vec<u64> {
 pub fn rebuild_filter_cache(mut s: AppState) {
     let f = compute_filtered(s)
     s.caches.filtered = f
+    let q = s.filter_text.trim()
+    let err = ""
+    if q.len() > 0 && s.report.packets.len() > 0 {
+        let (ok, _m) = argus_core.eval_display_filter(q, s.report.packets[0], false)
+        if !ok { err = "Invalid filter syntax" }
+    }
+    s.caches.filter_error = err
+}
+
+/// Recompute global anomaly packet-ID set (all findings' evidence + malformed/truncated packets).
+pub fn rebuild_anomaly_cache(mut s: AppState) {
+    let pkts: Set<u64> = Set.new()
+    for f in s.report.findings {
+        for ev in f.evidence {
+            if ev.packet_id > 0 { pkts.insert(ev.packet_id) }
+        }
+    }
+    for p in s.report.packets {
+        if p.is_malformed || p.is_truncated { pkts.insert(p.id) }
+    }
+    s.caches.anomaly_pkts = pkts
+}
+
+/// Precompute per-protocol packet counts (transport OR app OR net match) once per capture.
+priv fn compute_proto_counts(report: argus_core.AnalysisReport) -> Map<str, u64> {
+    let counts: Map<str, u64> = Map.new()
+    for p in report.packets {
+        if p.transport_proto.len() > 0 {
+            counts.insert(p.transport_proto.clone(), (counts.lookup(p.transport_proto) ?? 0) + 1)
+        }
+        if p.app_proto.len() > 0 && p.app_proto != p.transport_proto && p.app_proto != p.net_proto {
+            counts.insert(p.app_proto.clone(), (counts.lookup(p.app_proto) ?? 0) + 1)
+        }
+        if p.net_proto.len() > 0 && p.net_proto != p.transport_proto {
+            counts.insert(p.net_proto.clone(), (counts.lookup(p.net_proto) ?? 0) + 1)
+        }
+    }
+    counts
 }
 
 /// Recompute active finding packet-ID set for O(1) row highlighting.
@@ -112,7 +153,8 @@ pub fn rebuild_capture_caches(mut s: AppState) {
     s.caches.timeline_max = tmax
     s.caches.topo_mini = topo_mini
     s.caches.topo_full = topo_full
-
+    s.caches.proto_counts = compute_proto_counts(s.report)
+    rebuild_anomaly_cache(mut s)
     rebuild_filter_cache(mut s)
     rebuild_finding_cache(mut s)
     rebuild_inspector_cache(mut s)

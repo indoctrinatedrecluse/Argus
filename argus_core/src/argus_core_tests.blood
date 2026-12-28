@@ -191,14 +191,22 @@ test "analyze synthetic tcp capture with retransmission and stream reassembly" {
     assert report.tcp_streams[0].gap_count == 0
 
     let saw_retrans = false
+    let saw_syn_no_ack = false
     for f in report.findings {
         if f.rule_id == "RULE-TCP-RETRANS" {
             saw_retrans = true
             assert f.evidence.len() == 1
             assert f.evidence[0].packet_id == 3
         }
+        if f.rule_id == "RULE-TCP-SYN-NO-ACK" {
+            saw_syn_no_ack = true
+            assert f.evidence.len() == 1
+            assert f.evidence[0].packet_id == 1
+            assert f.evidence[0].span.end > f.evidence[0].span.start
+        }
     }
     assert saw_retrans
+    assert saw_syn_no_ack
 
     let json1 = report_to_json(report)?
     let report2 = analyze_capture(b.view_of())?
@@ -292,9 +300,16 @@ test "tcp stream detects sequence gap" {
     let report = analyze_capture(b.view_of())?
     assert report.tcp_streams.len() == 1
     assert report.tcp_streams[0].gap_count == 1
+    assert report.tcp_streams[0].gap_segments.len() == 1
+    assert report.tcp_streams[0].gap_segments[0].packet_id == 2
     let saw_gap = false
     for f in report.findings {
-        if f.rule_id == "RULE-TCP-STREAM-GAP" { saw_gap = true }
+        if f.rule_id == "RULE-TCP-STREAM-GAP" {
+            saw_gap = true
+            assert f.evidence.len() == 1
+            assert f.evidence[0].packet_id == 2
+            assert f.evidence[0].span.end > f.evidence[0].span.start
+        }
     }
     assert saw_gap
 }

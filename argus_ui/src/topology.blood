@@ -138,6 +138,67 @@ pub fn build_topology_layout(
     TopoLayout { nodes: nodes, edges: edges, node_ips: node_ips, node_roles: node_roles }
 }
 
+priv fn approx_sqrt(v: f32) -> f32 {
+    if v <= 0.0 { return 0.0 }
+    let x = v
+    x = 0.5 * (x + v / x)
+    x = 0.5 * (x + v / x)
+    x = 0.5 * (x + v / x)
+    x = 0.5 * (x + v / x)
+    x
+}
+
+priv fn paint_role_glyph(mut c: ui.canvas.Ctx, cx: f32, cy: f32, s: f32, role: str, col: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.5, ink: col.with_alpha(0.95) }
+    let p = ui.canvas.Pt.new(cx, cy)
+    if role == "DNS" {
+        c.ring(p, s * 0.58, 0.0, 6.2831853, 1.0, st)
+        c.line(ui.canvas.Pt.new(cx, cy - s * 0.58), ui.canvas.Pt.new(cx, cy + s * 0.58), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.58, cy), ui.canvas.Pt.new(cx + s * 0.58, cy), st)
+        c.arc(p, s * 0.28, 0.0, 6.2831853, st)
+    } else if role == "TLS/HTTPS" {
+        c.line(ui.canvas.Pt.new(cx - s * 0.42, cy - s * 0.05), ui.canvas.Pt.new(cx - s * 0.42, cy + s * 0.52), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.42, cy + s * 0.52), ui.canvas.Pt.new(cx + s * 0.42, cy + s * 0.52), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.42, cy + s * 0.52), ui.canvas.Pt.new(cx + s * 0.42, cy - s * 0.05), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.42, cy - s * 0.05), ui.canvas.Pt.new(cx + s * 0.42, cy - s * 0.05), st)
+        c.arc(ui.canvas.Pt.new(cx, cy - s * 0.05), s * 0.27, -3.1415927, 0.0, st)
+    } else if role == "HTTP" {
+        c.line(ui.canvas.Pt.new(cx - s * 0.36, cy - s * 0.50), ui.canvas.Pt.new(cx + s * 0.36, cy - s * 0.50), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.36, cy - s * 0.50), ui.canvas.Pt.new(cx + s * 0.36, cy + s * 0.50), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.36, cy + s * 0.50), ui.canvas.Pt.new(cx - s * 0.36, cy + s * 0.50), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.36, cy + s * 0.50), ui.canvas.Pt.new(cx - s * 0.36, cy - s * 0.50), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.20, cy - s * 0.18), ui.canvas.Pt.new(cx + s * 0.20, cy - s * 0.18), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.20, cy + s * 0.10), ui.canvas.Pt.new(cx + s * 0.20, cy + s * 0.10), st)
+    } else if role == "QUIC" {
+        c.line(ui.canvas.Pt.new(cx + s * 0.08, cy - s * 0.56), ui.canvas.Pt.new(cx - s * 0.36, cy + s * 0.04), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.36, cy + s * 0.04), ui.canvas.Pt.new(cx + s * 0.02, cy + s * 0.04), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.02, cy + s * 0.04), ui.canvas.Pt.new(cx - s * 0.08, cy + s * 0.56), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.08, cy + s * 0.56), ui.canvas.Pt.new(cx + s * 0.34, cy + s * 0.04), st)
+    } else if role == "DHCP" {
+        c.line(ui.canvas.Pt.new(cx - s * 0.46, cy), ui.canvas.Pt.new(cx, cy - s * 0.42), st)
+        c.line(ui.canvas.Pt.new(cx, cy - s * 0.42), ui.canvas.Pt.new(cx + s * 0.46, cy), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.46, cy), ui.canvas.Pt.new(cx, cy + s * 0.42), st)
+        c.line(ui.canvas.Pt.new(cx, cy + s * 0.42), ui.canvas.Pt.new(cx - s * 0.46, cy), st)
+        c.ring(p, s * 0.14, 0.0, 6.2831853, 1.0, st)
+    } else if role == "Client" || role.len() == 0 {
+        c.line(ui.canvas.Pt.new(cx - s * 0.48, cy - s * 0.34), ui.canvas.Pt.new(cx + s * 0.48, cy - s * 0.34), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.48, cy - s * 0.34), ui.canvas.Pt.new(cx + s * 0.48, cy + s * 0.22), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.48, cy + s * 0.22), ui.canvas.Pt.new(cx - s * 0.48, cy + s * 0.22), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.48, cy + s * 0.22), ui.canvas.Pt.new(cx - s * 0.48, cy - s * 0.34), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.20, cy + s * 0.48), ui.canvas.Pt.new(cx + s * 0.20, cy + s * 0.48), st)
+        c.line(ui.canvas.Pt.new(cx, cy + s * 0.22), ui.canvas.Pt.new(cx, cy + s * 0.48), st)
+    } else {
+        c.line(ui.canvas.Pt.new(cx - s * 0.44, cy - s * 0.34), ui.canvas.Pt.new(cx + s * 0.44, cy - s * 0.34), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.44, cy - s * 0.34), ui.canvas.Pt.new(cx + s * 0.44, cy - s * 0.10), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.44, cy - s * 0.10), ui.canvas.Pt.new(cx - s * 0.44, cy - s * 0.10), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.44, cy - s * 0.10), ui.canvas.Pt.new(cx - s * 0.44, cy - s * 0.34), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.44, cy + s * 0.10), ui.canvas.Pt.new(cx + s * 0.44, cy + s * 0.10), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.44, cy + s * 0.10), ui.canvas.Pt.new(cx + s * 0.44, cy + s * 0.34), st)
+        c.line(ui.canvas.Pt.new(cx + s * 0.44, cy + s * 0.34), ui.canvas.Pt.new(cx - s * 0.44, cy + s * 0.34), st)
+        c.line(ui.canvas.Pt.new(cx - s * 0.44, cy + s * 0.34), ui.canvas.Pt.new(cx - s * 0.44, cy + s * 0.10), st)
+    }
+}
+
 /// Paint a real dynamic topology layout onto a `ui.canvas.Ctx`.
 pub fn paint_topology_layout(mut c: ui.canvas.Ctx, layout: TopoLayout) {
     let w = c.bounds.w
@@ -166,6 +227,17 @@ pub fn paint_topology_layout(mut c: ui.canvas.Ctx, layout: TopoLayout) {
     let c_amber = ui.Color.from_rgb(0xf5b942u32, 1.0)
     let c_red = ui.Color.from_rgb(0xff5b6bu32, 1.0)
 
+    // Radar rings and crosshair centered on the primary talker
+    let hub = layout.nodes[0]
+    let hub_pt = ui.canvas.Pt.new(hub.x, hub.y)
+    let short_side = if w < h { w } else { h }
+    let radar_r = short_side * 0.40
+    let radar_st = ui.canvas.StrokeStyle { width: 1.0, ink: grid_col.with_alpha(0.55), dash_period: 6.0, dash_duty: 0.45 }
+    c.arc(hub_pt, radar_r, 0.0, 6.2831853, radar_st)
+    c.arc(hub_pt, radar_r * 0.58, 0.0, 6.2831853, radar_st)
+    c.line(ui.canvas.Pt.new(0.0, hub.y), ui.canvas.Pt.new(w, hub.y), ui.canvas.StrokeStyle.plain(grid_col.with_alpha(0.35)))
+    c.line(ui.canvas.Pt.new(hub.x, 0.0), ui.canvas.Pt.new(hub.x, h), ui.canvas.StrokeStyle.plain(grid_col.with_alpha(0.35)))
+
     // Draw real edges colored by worst finding severity
     for e in layout.edges {
         let a = layout.nodes[e.from_idx]
@@ -188,9 +260,24 @@ pub fn paint_topology_layout(mut c: ui.canvas.Ctx, layout: TopoLayout) {
             ink: col,
             dash_period: if e.severity >= 2u8 { 0.0 } else { 11.0 },
             dash_duty: 0.58,
-            drift: ui.canvas.Drift.Slide { period_ns: if e.severity >= 2u8 { 1400000000 } else { 2400000000 } },
         }
         c.quad_bezier(pa, ctrl, pb, st)
+
+        // Directional arrowhead approaching the destination node
+        let dx = b.x - a.x
+        let dy = b.y - a.y
+        let dist = approx_sqrt(dx * dx + dy * dy)
+        if dist > 1.0 {
+            let ux = dx / dist
+            let uy = dy / dist
+            let tip_d = if b.radius + 4.0 < dist * 0.7 { b.radius + 4.0 } else { dist * 0.55 }
+            let tip = ui.canvas.Pt.new(b.x - ux * tip_d, b.y - uy * tip_d)
+            let bx = tip.x - ux * 7.0
+            let by = tip.y - uy * 7.0
+            let px = (0.0 - uy) * 3.2
+            let py = ux * 3.2
+            c.tri_solid(tip, ui.canvas.Pt.new(bx + px, by + py), ui.canvas.Pt.new(bx - px, by - py), col.with_alpha(0.95), 0u32)
+        }
 
         if e.weight > 0.25 || e.severity > 0u8 {
             c.pulse(
@@ -209,8 +296,10 @@ pub fn paint_topology_layout(mut c: ui.canvas.Ctx, layout: TopoLayout) {
         }
     }
 
-    // Draw real nodes as glowing rings scaled by traffic share
-    for nd in layout.nodes {
+    // Draw real nodes as glowing rings scaled by traffic share + role glyphs
+    for ni in 0..layout.nodes.len() {
+        let nd = layout.nodes[ni]
+        let role = layout.node_roles[ni]
         let p = ui.canvas.Pt.new(nd.x, nd.y)
         let col = if nd.severity >= 2u8 {
             c_red
@@ -221,7 +310,13 @@ pub fn paint_topology_layout(mut c: ui.canvas.Ctx, layout: TopoLayout) {
         } else {
             c_green
         }
-        c.ring(p, nd.radius, 0.0, 6.2831853, 0.45 + nd.share * 0.55, ui.canvas.StrokeStyle { width: 2.6, ink: col })
-        c.arc(p, nd.radius * 0.45, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.0, ink: col.with_alpha(0.55) })
+        // Outer halo + main orbit ring
+        c.arc(p, nd.radius + 4.5, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 1.0, ink: col.with_alpha(0.24) })
+        c.ring(p, nd.radius, 0.0, 6.2831853, 0.45 + nd.share * 0.55, ui.canvas.StrokeStyle { width: 2.4, ink: col })
+        if ni == 0u64 {
+            c.arc(p, nd.radius + 8.5, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 1.0, ink: col.with_alpha(0.38), dash_period: 5.0, dash_duty: 0.5 })
+        }
+        let glyph_s = if nd.radius * 0.52 > 5.5 { nd.radius * 0.52 } else { 5.5 }
+        paint_role_glyph(mut c, nd.x, nd.y, glyph_s, role, col)
     }
 }

@@ -171,4 +171,10 @@ test "quic long header dissector decodes v1 initial, version neg, and malformed"
     }
     assert saw_vneg
     assert saw_mal
+    let hosts = compute_host_stats(rep)
+    let saw_quic_role = false
+    for h in hosts {
+        if h.role_hint == "QUIC" { saw_quic_role = true }
+    }
+    assert saw_quic_role
 }

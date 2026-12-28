@@ -174,6 +174,23 @@ pub fn run_rules(
     // 5. TCP SYN without observed SYN-ACK
     for flow in tracked.flows {
         if flow.protocol == "TCP" && flow.syn_count > 0 && flow.syn_ack_count == 0 {
+            let syn_ev: Vec<EvidenceRef> = []
+            for idx in 0..packets.len() {
+                let pkt = packets[idx]
+                if tracked.packet_flow_ids[idx] == flow.id
+                    && pkt.transport_proto == "TCP"
+                    && !pkt.is_malformed
+                    && pkt.has_l4_span
+                    && (pkt.tcp_flags & 0x02u8) != 0u8
+                    && (pkt.tcp_flags & 0x10u8) == 0u8 {
+                    syn_ev.push(EvidenceRef {
+                        packet_id: pkt.id,
+                        field_path: "tcp.flags",
+                        span: pkt.l4_span,
+                        note: "SYN seq ${pkt.tcp_seq} without observed SYN-ACK",
+                    })
+                }
+            }
             findings.push(Finding {
                 rule_id: "RULE-TCP-SYN-NO-ACK",
                 rule_version: rv.clone(),
@@ -182,7 +199,7 @@ pub fn run_rules(
                 summary: "Flow ${flow.endpoint_a} <-> ${flow.endpoint_b} saw ${flow.syn_count} SYN packet(s) and 0 SYN-ACK replies.",
                 limitation: "Capture may be unidirectional, asymmetric, or truncated before the reply arrived.",
                 flow_id: flow.id,
-                evidence: [],
+                evidence: syn_ev,
             })
         }
     }
@@ -190,6 +207,17 @@ pub fn run_rules(
     // 6. TCP stream reassembly: resolved out-of-order vs unresolved gaps
     for st in tcp_streams {
         if st.reordered_segments > 0 && st.unresolved_gap_count == 0 {
+            let re_ev: Vec<EvidenceRef> = []
+            for seg in st.segments {
+                if seg.was_reordered {
+                    re_ev.push(EvidenceRef {
+                        packet_id: seg.packet_id,
+                        field_path: "tcp.seq",
+                        span: seg.span,
+                        note: "reordered ${seg.direction} seq ${seg.seq} reassembled at offset ${seg.stream_offset}",
+                    })
+                }
+            }
             findings.push(Finding {
                 rule_id: "RULE-TCP-REORDERED",
                 rule_version: rv.clone(),
@@ -198,10 +226,19 @@ pub fn run_rules(
                 summary: "Flow ${st.endpoint_a} <-> ${st.endpoint_b} had ${st.reordered_segments} segment(s) arrive out of order and cleanly reassembled.",
                 limitation: "Reordering can result from ECMP/multipath routing or NIC offloading without indicating packet loss.",
                 flow_id: st.flow_id,
-                evidence: [],
+                evidence: re_ev,
             })
         }
         if st.unresolved_gap_count > 0 {
+            let gap_ev: Vec<EvidenceRef> = []
+            for seg in st.gap_segments {
+                gap_ev.push(EvidenceRef {
+                    packet_id: seg.packet_id,
+                    field_path: "tcp.seq",
+                    span: seg.span,
+                    note: "unresolved out-of-order ${seg.direction} seq ${seg.seq} (${seg.length}B) awaiting gap",
+                })
+            }
             findings.push(Finding {
                 rule_id: "RULE-TCP-STREAM-GAP",
                 rule_version: rv.clone(),
@@ -210,7 +247,7 @@ pub fn run_rules(
                 summary: "Flow ${st.endpoint_a} <-> ${st.endpoint_b} still has ${st.unresolved_gap_count} missing sequence gap(s) at end of capture.",
                 limitation: "Unresolved gaps may indicate capture-point drops, asymmetric routing, or capture cut-off before retransmissions arrived.",
                 flow_id: st.flow_id,
-                evidence: [],
+                evidence: gap_ev,
             })
         }
     }
@@ -276,6 +313,23 @@ pub fn run_rules(
     // 8. TLS handshake, X.509 cert & alert invariants
     for ts in tls_sessions {
         if ts.downgrade_observed {
+            let dg_ev: Vec<EvidenceRef> = []
+            if ts.client_hello_packet_id > 0 && ts.client_hello_packet_id <= packets.len() {
+                dg_ev.push(EvidenceRef {
+                    packet_id: ts.client_hello_packet_id,
+                    field_path: "tls.supported_versions",
+                    span: packets[ts.client_hello_packet_id - 1].payload_span,
+                    note: "offered ${ts.client_max_version}",
+                })
+            }
+            if ts.server_hello_packet_id > 0 && ts.server_hello_packet_id <= packets.len() {
+                dg_ev.push(EvidenceRef {
+                    packet_id: ts.server_hello_packet_id,
+                    field_path: "tls.negotiated_version",
+                    span: packets[ts.server_hello_packet_id - 1].payload_span,
+                    note: "selected ${ts.negotiated_version}",
+                })
+            }
             findings.push(Finding {
                 rule_id: "RULE-TLS-DOWNGRADE",
                 rule_version: rv.clone(),
@@ -284,10 +338,7 @@ pub fn run_rules(
                 summary: "Flow #${ts.flow_id} (${ts.sni}) offered ${ts.client_max_version} but negotiated ${ts.negotiated_version} (${ts.cipher_suite}).",
                 limitation: "Negotiating TLS 1.2 may reflect intentional server configuration rather than an attack.",
                 flow_id: ts.flow_id,
-                evidence: [
-                    EvidenceRef { packet_id: ts.client_hello_packet_id, field_path: "tls.supported_versions", span: packets[ts.client_hello_packet_id - 1].payload_span, note: "offered ${ts.client_max_version}" },
-                    EvidenceRef { packet_id: ts.server_hello_packet_id, field_path: "tls.negotiated_version", span: packets[ts.server_hello_packet_id - 1].payload_span, note: "selected ${ts.negotiated_version}" },
-                ],
+                evidence: dg_ev,
             })
         }
         if ts.alert_count > 0 {
@@ -427,7 +478,7 @@ pub fn run_rules(
                 summary: "DHCP transaction xid=${dt.xid} (${dt.message_types}) observed no OFFER/ACK/NAK reply.",
                 limitation: "Broadcast/unicast replies may not be visible on every switched capture port.",
                 flow_id: dt.flow_id,
-                evidence: [EvidenceRef { packet_id: dt.first_packet_id, field_path: "dhcp.xid", span: dt.last_span, note: dt.message_types.clone() }],
+                evidence: [EvidenceRef { packet_id: dt.last_packet_id, field_path: "dhcp.xid", span: dt.last_span, note: dt.message_types.clone() }],
             })
         }
     }
@@ -435,6 +486,17 @@ pub fn run_rules(
     // 11. RFC 6455 WebSocket invariants
     for ws in ws_sessions {
         if ws.unmasked_client_frames > 0 {
+            let ev: Vec<EvidenceRef> = []
+            for fr in ws.frames {
+                if fr.direction == "C->S" && !fr.masked {
+                    ev.push(EvidenceRef {
+                        packet_id: fr.packet_id,
+                        field_path: "ws.masked",
+                        span: fr.span,
+                        note: "client frame opcode=${fr.opcode_name} lacks MASK bit",
+                    })
+                }
+            }
             findings.push(Finding {
                 rule_id: "RULE-WS-UNMASKED-CLIENT",
                 rule_version: rv.clone(),
@@ -443,10 +505,21 @@ pub fn run_rules(
                 summary: "WebSocket flow #${ws.flow_id} observed ${ws.unmasked_client_frames} unmasked client→server frame(s).",
                 limitation: "RFC 6455 §5.1 requires client frames to be masked; intermediate proxies or non-compliant clients may strip masking.",
                 flow_id: ws.flow_id,
-                evidence: [],
+                evidence: ev,
             })
         }
         if ws.rsv_violation_frames > 0 {
+            let ev: Vec<EvidenceRef> = []
+            for fr in ws.frames {
+                if fr.rsv_bits != 0u8 {
+                    ev.push(EvidenceRef {
+                        packet_id: fr.packet_id,
+                        field_path: "ws.rsv",
+                        span: fr.span,
+                        note: "RSV bits set (0x${fr.rsv_bits}) on opcode=${fr.opcode_name}",
+                    })
+                }
+            }
             findings.push(Finding {
                 rule_id: "RULE-WS-RSV-BITS",
                 rule_version: rv.clone(),
@@ -455,10 +528,21 @@ pub fn run_rules(
                 summary: "WebSocket flow #${ws.flow_id} had ${ws.rsv_violation_frames} frame(s) with non-zero RSV1-3 bits.",
                 limitation: "RSV1 is legitimately used when permessage-deflate compression extension was negotiated.",
                 flow_id: ws.flow_id,
-                evidence: [],
+                evidence: ev,
             })
         }
         if ws.malformed_frames > 0 {
+            let ev: Vec<EvidenceRef> = []
+            for fr in ws.frames {
+                if fr.is_malformed {
+                    ev.push(EvidenceRef {
+                        packet_id: fr.packet_id,
+                        field_path: "ws.frame",
+                        span: fr.span,
+                        note: if fr.error_note.len() > 0 { fr.error_note.clone() } else { "malformed WebSocket frame" },
+                    })
+                }
+            }
             findings.push(Finding {
                 rule_id: "RULE-WS-MALFORMED",
                 rule_version: rv.clone(),
@@ -467,10 +551,21 @@ pub fn run_rules(
                 summary: "WebSocket flow #${ws.flow_id} contained ${ws.malformed_frames} malformed frame(s) (truncated, reserved opcode, or invalid control frame).",
                 limitation: "Coalesced or segmented TCP frames may appear truncated without full byte-stream framing.",
                 flow_id: ws.flow_id,
-                evidence: [],
+                evidence: ev,
             })
         }
         if ws.close_frames > 0 && ws.last_close_code >= 1002u16 {
+            let ev: Vec<EvidenceRef> = []
+            for fr in ws.frames {
+                if fr.opcode == 8u8 && fr.close_code >= 1002u16 {
+                    ev.push(EvidenceRef {
+                        packet_id: fr.packet_id,
+                        field_path: "ws.close_code",
+                        span: fr.span,
+                        note: "close ${fr.close_code} '${fr.close_reason}' (${fr.direction})",
+                    })
+                }
+            }
             findings.push(Finding {
                 rule_id: "RULE-WS-CLOSE-ERROR",
                 rule_version: rv.clone(),
@@ -479,7 +574,7 @@ pub fn run_rules(
                 summary: "WebSocket flow #${ws.flow_id} closed with status ${ws.last_close_code} ('${ws.last_close_reason}').",
                 limitation: "Close reason reflects the closing peer's self-reported status code.",
                 flow_id: ws.flow_id,
-                evidence: [],
+                evidence: ev,
             })
         }
     }
