@@ -129,9 +129,10 @@ test "tls 1.3 keylog decrypts aes-128-gcm and rejects wrong key" {
     let b = std.bytes.Bytes.new()
     push_pcapng_shb_le(mut b)
     push_pcapng_idb_le(mut b, 6u8)
+    let ch_len = ch.len().to_u32()
     push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51000u16, 443u16, 10u32, 0u32, 0x18u8, ch))
-    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51000u16, 20u32, 10u32, 0x18u8, sh))
-    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 51000u16, 443u16, 50u32, 20u32, 0x18u8, enc))
+    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51000u16, 20u32, 10u32 + ch_len, 0x18u8, sh))
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 51000u16, 443u16, 10u32 + ch_len, 20u32, 0x18u8, enc))
 
     let cr_hex = bytes_to_hex(cr)
     let sec_hex = bytes_to_hex(secret)
@@ -165,9 +166,10 @@ test "tls 1.3 keylog decrypts chacha20-poly1305 encrypted alert" {
     let b = std.bytes.Bytes.new()
     push_pcapng_shb_le(mut b)
     push_pcapng_idb_le(mut b, 6u8)
+    let sh_len = sh.len().to_u32()
     push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51001u16, 443u16, 10u32, 0u32, 0x18u8, ch))
     push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51001u16, 20u32, 10u32, 0x18u8, sh))
-    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51001u16, 50u32, 10u32, 0x18u8, enc_alert))
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51001u16, 20u32 + sh_len, 10u32, 0x18u8, enc_alert))
 
     let keylog = "SERVER_TRAFFIC_SECRET_0 ${bytes_to_hex(cr)} ${bytes_to_hex(secret)}\n"
     let r = analyze_capture_with_keylog(b.view_of(), keylog)?
@@ -180,4 +182,187 @@ test "tls 1.3 keylog decrypts chacha20-poly1305 encrypted alert" {
 test "malformed keylog lines ignored safely" {
     let entries = parse_keylog("# comment\nbad line\nCLIENT_TRAFFIC_SECRET_0 ZZZZ 1234\nCLIENT_TRAFFIC_SECRET_0 aa bb\n")
     assert entries.len() == 0
+}
+
+test "tls 1.3 handshake and app key epochs with coalesced records" {
+    let cr: [u8; 32] = [0xcc; 32]
+    let cli_hs_sec: [u8; 32] = [0x51; 32]
+    let cli_app_sec: [u8; 32] = [0x52; 32]
+    let srv_hs_sec: [u8; 32] = [0x53; 32]
+    let srv_app_sec: [u8; 32] = [0x54; 32]
+
+    let ch = build_tls13_client_hello_with_random("epochs.example", cr, 0x1301u16)
+    let sh = build_tls13_server_hello(0x1301u16)
+
+    // Client packet: CCS + encrypted Finished (handshake key seq 0) + encrypted app data (app key seq 0).
+    let cli_payload = std.bytes.Bytes.new()
+    cli_payload.push_bytes([20u8, 3u8, 3u8, 0u8, 1u8, 1u8])
+    cli_payload.push_bytes(seal_tls13_record(cli_hs_sec, false, 16, false, 0, 22u8, b"finished")?)
+    cli_payload.push_bytes(seal_tls13_record(cli_app_sec, false, 16, false, 0, 23u8, b"GET /coalesced HTTP/1.1\r\n")?)
+
+    // Server packet: CCS + encrypted handshake (handshake key seq 0) + encrypted app data (app key seq 0).
+    let srv_payload = std.bytes.Bytes.new()
+    srv_payload.push_bytes([20u8, 3u8, 3u8, 0u8, 1u8, 1u8])
+    srv_payload.push_bytes(seal_tls13_record(srv_hs_sec, false, 16, false, 0, 22u8, b"server-finished")?)
+    srv_payload.push_bytes(seal_tls13_record(srv_app_sec, false, 16, false, 0, 23u8, b"HTTP/1.1 200 OK\r\n")?)
+
+    let cli: [u8; 4] = [10, 0, 1, 24]
+    let srv: [u8; 4] = [198, 51, 100, 29]
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    let ch_len = ch.len().to_u32()
+    let sh_len = sh.len().to_u32()
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51002u16, 443u16, 10u32, 0u32, 0x18u8, ch))
+    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51002u16, 20u32, 10u32 + ch_len, 0x18u8, sh))
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 51002u16, 443u16, 10u32 + ch_len, 20u32 + sh_len, 0x18u8, cli_payload.into_vec()))
+    push_pcapng_epb_le(mut b, 0u32, 1030000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51002u16, 20u32 + sh_len, 10u32 + ch_len, 0x18u8, srv_payload.into_vec()))
+
+    let cr_hex = bytes_to_hex(cr)
+    let keylog = "CLIENT_HANDSHAKE_TRAFFIC_SECRET $cr_hex ${bytes_to_hex(cli_hs_sec)}\n"
+    keylog.push("CLIENT_TRAFFIC_SECRET_0 $cr_hex ${bytes_to_hex(cli_app_sec)}\n")
+    keylog.push("SERVER_HANDSHAKE_TRAFFIC_SECRET $cr_hex ${bytes_to_hex(srv_hs_sec)}\n")
+    keylog.push("SERVER_TRAFFIC_SECRET_0 $cr_hex ${bytes_to_hex(srv_app_sec)}\n")
+    let r = analyze_capture_with_keylog(b.view_of(), keylog)?
+    assert r.decrypted_tls_records.len() == 4
+    assert r.decrypted_tls_records[0].direction == "C->S"
+    assert r.decrypted_tls_records[0].inner_content_type == "Handshake"
+    assert r.decrypted_tls_records[1].direction == "C->S"
+    assert r.decrypted_tls_records[1].inner_content_type == "ApplicationData"
+    assert r.decrypted_tls_records[1].plaintext_preview.starts_with("GET /coalesced HTTP/1.1")
+    assert r.decrypted_tls_records[2].direction == "S->C"
+    assert r.decrypted_tls_records[2].inner_content_type == "Handshake"
+    assert r.decrypted_tls_records[3].direction == "S->C"
+    assert r.decrypted_tls_records[3].inner_content_type == "ApplicationData"
+    assert r.decrypted_tls_records[3].plaintext_preview.starts_with("HTTP/1.1 200 OK")
+    let had_encrypted_gap = false
+    for g in r.manifest.coverage_gaps {
+        if g.contains("remain encrypted") || g.contains("could not be decrypted") {
+            had_encrypted_gap = true
+        }
+    }
+    assert !had_encrypted_gap
+
+    // With app secrets only, encrypted handshake records must not offset the app-data sequence.
+    let app_keylog = "CLIENT_TRAFFIC_SECRET_0 $cr_hex ${bytes_to_hex(cli_app_sec)}\n"
+    app_keylog.push("SERVER_TRAFFIC_SECRET_0 $cr_hex ${bytes_to_hex(srv_app_sec)}\n")
+    let r2 = analyze_capture_with_keylog(b.view_of(), app_keylog)?
+    assert r2.decrypted_tls_records.len() == 2
+    assert r2.decrypted_tls_records[0].plaintext_preview.starts_with("GET /coalesced HTTP/1.1")
+    assert r2.decrypted_tls_records[1].plaintext_preview.starts_with("HTTP/1.1 200 OK")
+}
+
+test "tls 1.3 decrypt handles retransmitted duplicate and out-of-order segments" {
+    let cr: [u8; 32] = [0xdd; 32]
+    let cli_app_sec: [u8; 32] = [0x61; 32]
+    let ch = build_tls13_client_hello_with_random("ooo.example", cr, 0x1301u16)
+    let sh = build_tls13_server_hello(0x1301u16)
+
+    let rec0 = seal_tls13_record(cli_app_sec, false, 16, false, 0, 23u8, b"GET /first HTTP/1.1\r\n")?
+    let rec1 = seal_tls13_record(cli_app_sec, false, 16, false, 1, 23u8, b"GET /second HTTP/1.1\r\n")?
+
+    let cli: [u8; 4] = [10, 0, 1, 30]
+    let srv: [u8; 4] = [198, 51, 100, 40]
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    let ch_len = ch.len().to_u32()
+    let r0_len = rec0.len().to_u32()
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51010u16, 443u16, 10u32, 0u32, 0x18u8, ch))
+    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51010u16, 20u32, 10u32 + ch_len, 0x18u8, sh))
+    // Send rec0, then duplicate retransmission of rec0, then rec1 split into two segments arriving out of order.
+    let mid = rec1.len() / 2
+    let r1_a = rec1[0..mid]
+    let r1_b = rec1[mid..rec1.len()]
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 51010u16, 443u16, 10u32 + ch_len, 20u32, 0x18u8, rec0.clone()))
+    push_pcapng_epb_le(mut b, 0u32, 1025000, build_eth_ipv4_tcp_ips(cli, srv, 51010u16, 443u16, 10u32 + ch_len, 20u32, 0x18u8, rec0))
+    push_pcapng_epb_le(mut b, 0u32, 1030000, build_eth_ipv4_tcp_ips(cli, srv, 51010u16, 443u16, 10u32 + ch_len + r0_len + mid.to_u32(), 20u32, 0x18u8, r1_b))
+    push_pcapng_epb_le(mut b, 0u32, 1035000, build_eth_ipv4_tcp_ips(cli, srv, 51010u16, 443u16, 10u32 + ch_len + r0_len, 20u32, 0x18u8, r1_a))
+
+    let keylog = "CLIENT_TRAFFIC_SECRET_0 ${bytes_to_hex(cr)} ${bytes_to_hex(cli_app_sec)}\n"
+    let r = analyze_capture_with_keylog(b.view_of(), keylog)?
+    assert r.decrypted_tls_records.len() == 2
+    assert r.decrypted_tls_records[0].plaintext_preview.starts_with("GET /first HTTP/1.1")
+    assert r.decrypted_tls_records[1].plaintext_preview.starts_with("GET /second HTTP/1.1")
+}
+
+test "coverage gaps count unique decrypted packets not coalesced records" {
+    let cr: [u8; 32] = [0xee; 32]
+    let cli_hs_sec: [u8; 32] = [0x71; 32]
+    let cli_app_sec: [u8; 32] = [0x72; 32]
+    let srv_app_sec: [u8; 32] = [0x73; 32]
+    let ch = build_tls13_client_hello_with_random("gaps.example", cr, 0x1301u16)
+    let sh = build_tls13_server_hello(0x1301u16)
+
+    // Packet 1 (client): 2 coalesced decryptable records (hs + app) -> 2 records in 1 packet.
+    let cli_payload = std.bytes.Bytes.new()
+    cli_payload.push_bytes(seal_tls13_record(cli_hs_sec, false, 16, false, 0, 22u8, b"fin")?)
+    cli_payload.push_bytes(seal_tls13_record(cli_app_sec, false, 16, false, 0, 23u8, b"GET /ok\r\n")?)
+    // Packet 2 (server): 1 undecryptable record (server secret omitted from keylog).
+    let srv_payload = seal_tls13_record(srv_app_sec, false, 16, false, 0, 23u8, b"SECRET")?
+
+    let cli: [u8; 4] = [10, 0, 1, 31]
+    let srv: [u8; 4] = [198, 51, 100, 41]
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    let ch_len = ch.len().to_u32()
+    let sh_len = sh.len().to_u32()
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51011u16, 443u16, 10u32, 0u32, 0x18u8, ch))
+    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51011u16, 20u32, 10u32 + ch_len, 0x18u8, sh))
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 51011u16, 443u16, 10u32 + ch_len, 20u32 + sh_len, 0x18u8, cli_payload.into_vec()))
+    push_pcapng_epb_le(mut b, 0u32, 1030000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51011u16, 20u32 + sh_len, 10u32 + ch_len, 0x18u8, srv_payload))
+
+    let cr_hex = bytes_to_hex(cr)
+    let keylog = "CLIENT_HANDSHAKE_TRAFFIC_SECRET $cr_hex ${bytes_to_hex(cli_hs_sec)}\n"
+    keylog.push("CLIENT_TRAFFIC_SECRET_0 $cr_hex ${bytes_to_hex(cli_app_sec)}\n")
+    let r = analyze_capture_with_keylog(b.view_of(), keylog)?
+    assert r.decrypted_tls_records.len() == 2
+    let saw_gap = false
+    for g in r.manifest.coverage_gaps {
+        if g.contains("1 TLS application-data packet(s) may remain encrypted") {
+            saw_gap = true
+        }
+    }
+    assert saw_gap
+}
+
+test "dhcp role hint excludes client port 68 and broadcast addresses" {
+    assert service_role_for_port("0.0.0.0", 68u16, "UDP") == ""
+    assert service_role_for_port("255.255.255.255", 67u16, "UDP") == ""
+    assert service_role_for_port("10.20.0.10", 68u16, "UDP") == ""
+    assert service_role_for_port("10.20.0.1", 67u16, "UDP") == "DHCP"
+    assert service_role_for_port("10.20.0.53", 53u16, "UDP") == "DNS"
+}
+
+test "flow tracker handles >64 out-of-order segments safely" {
+    let pkts: Vec<PacketRecord> = []
+    let empty = ByteSpan { start: 0, end: 0 }
+    // Anchor at seq 100
+    pkts.push(PacketRecord {
+        id: 1, ts_sec: 1, ts_subsec: 0, ts_ns: 1000, caplen: 64, origlen: 64, data_span: empty,
+        link_proto: "ETH", net_proto: "IPv4", transport_proto: "TCP", app_proto: "",
+        src_ip: "10.0.0.1", dst_ip: "10.0.0.2", src_port: 40000u16, dst_port: 80u16,
+        ip_id: 1u16, ip_frag_offset: 0u16, ip_more_fragments: false, is_fragment: false,
+        tcp_seq: 100u32, tcp_ack: 0u32, tcp_flags: 0x10u8, tcp_window: 1024u16, payload_len: 10,
+        has_l2_span: true, l2_span: empty, has_l3_span: true, l3_span: empty,
+        has_l4_span: true, l4_span: empty, has_payload_span: true, payload_span: empty,
+        is_truncated: false, is_malformed: false, info: "", error_note: "",
+    })
+    for i in 0..100u32 {
+        pkts.push(PacketRecord {
+            id: i.to_u64() + 2, ts_sec: 1, ts_subsec: 0, ts_ns: 2000 + i.to_u64(), caplen: 64, origlen: 64, data_span: empty,
+            link_proto: "ETH", net_proto: "IPv4", transport_proto: "TCP", app_proto: "",
+            src_ip: "10.0.0.1", dst_ip: "10.0.0.2", src_port: 40000u16, dst_port: 80u16,
+            ip_id: 1u16, ip_frag_offset: 0u16, ip_more_fragments: false, is_fragment: false,
+            tcp_seq: 500u32 + i * 20u32, tcp_ack: 0u32, tcp_flags: 0x10u8, tcp_window: 1024u16, payload_len: 10,
+            has_l2_span: true, l2_span: empty, has_l3_span: true, l3_span: empty,
+            has_l4_span: true, l4_span: empty, has_payload_span: true, payload_span: empty,
+            is_truncated: false, is_malformed: false, info: "", error_note: "",
+        })
+    }
+    let res = track_flows(pkts)
+    assert res.flows.len() == 1
+    assert res.flows[0].packets == 101
+    assert res.flows[0].retransmissions == 0
 }

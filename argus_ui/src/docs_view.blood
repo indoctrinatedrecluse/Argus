@@ -93,8 +93,8 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_heading("dc_h2c", "SSLKEYLOGFILE Lab Decryption (Experimental)", st_h2, mut v)
                         v.text("dc_w1", "WARNING: TLS decryption uses Blood's experimental, unaudited std.crypto primitives. Use strictly for lab/forensic inspection with keylogs you control.", st_warn)
                         doc_para("dc_p5", "• Provide a path to an NSS SSLKEYLOGFILE in the Capture tab and click 'Apply Keylog'.", st_body, mut v)
-                        doc_para("dc_p6", "• Supports TLS 1.3 traffic secrets (AES-128-GCM-SHA256, AES-256-GCM-SHA384, ChaCha20-Poly1305-SHA256, including inner encrypted alerts) and TLS 1.2 CLIENT_RANDOM (RFC 5246 HMAC-SHA256/384 PRF + AES-128/256-GCM).", st_body, mut v)
-                        doc_para("dc_p7", "• Decrypted plaintext previews appear under Inspector -> Reconstructed as [TLS-DEC ...].", st_body, mut v)
+                        doc_para("dc_p6", "• Supports TLS 1.3 handshake and application traffic secrets (AES-128-GCM-SHA256, AES-256-GCM-SHA384, ChaCha20-Poly1305-SHA256) with independent key epochs, plus TLS 1.2 CLIENT_RANDOM (RFC 5246 HMAC-SHA256/384 PRF + AES-128/256-GCM). Reassembles sequence-ordered, retransmission-deduplicated TCP streams (bounded 256 KiB/dir, 32 OOO segments), decrypts coalesced records per segment, and exposes encrypted handshake, certificate, alert, and application payloads.", st_body, mut v)
+                        doc_para("dc_p7", "• Decrypted plaintext previews appear under Inspector -> Reconstructed as [TLS-DEC ...]. CoverageGaps count unique decrypted packet IDs so coalesced records cannot mask undecryptable packets.", st_body, mut v)
                     }
                     .AnalysisViews => {
                         doc_heading("da_h1", "Analysis Tabs & Visualizers", st_h1, mut v)
@@ -158,8 +158,8 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_heading("dar_h1", "Architecture & Known Limits", st_h1, mut v)
                         doc_code("dar_c1", "argus_core     caps: [] — pure parser, flow/stream, TLS/X.509/HTTP/WS/DNS/DHCP, rules, diff\nargus_capture  Win32 C FFI — optional wpcap.dll loader, safe pktmon wrapper, file dialogs\nargus_ai       Win32 C FFI — WinHTTP/Schannel async POST, DPAPI secrets, Markdown parser\nargus_cli      Headless CLI & stdio MCP server -> target/argus.exe\nargus_ui       Native GPU Windows UI (pkg/ui + ui.canvas) -> target/argus_ui.exe", st_code, mut v)
                         doc_heading("dar_h2", "Known Limits", st_h2, mut v)
-                        doc_para("dar_l1", "• TCP stream reassembly is bounded to 64 KiB per direction and 32 out-of-order segments per flow direction to prevent memory exhaustion on hostile captures.", st_body, mut v)
-                        doc_para("dar_l2", "• Lab TLS decryption relies on Blood's unaudited std.crypto implementation and requires a matching NSS SSLKEYLOGFILE.", st_body, mut v)
+                        doc_para("dar_l1", "• TCP stream reassembly is bounded to 64 KiB per direction and 32 out-of-order segments per flow direction (and flow-tracking OOO state to 64 entries/dir) to prevent memory exhaustion on hostile captures.", st_body, mut v)
+                        doc_para("dar_l2", "• Lab TLS decryption relies on Blood's unaudited std.crypto implementation and requires a matching NSS SSLKEYLOGFILE; only flows with matching TLS 1.3 handshake/application or TLS 1.2 CLIENT_RANDOM secrets can be decrypted.", st_body, mut v)
                         doc_para("dar_l3", "• Npcap free edition and Wireshark/tshark are intentionally not bundled due to licensing; use built-in Windows pktmon (elevated) for live capture.", st_body, mut v)
                         doc_para("dar_l4", "• AI responses are non-authoritative summaries; verify every claim against exact packet numbers and byte spans.", st_body, mut v)
                         doc_para("dar_l5", "• License: Apache License 2.0 (see LICENSE and NOTICE). Made with Blood (toolchain 0.0.25, MIT License).", st_muted, mut v)

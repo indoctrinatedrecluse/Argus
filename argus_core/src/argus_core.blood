@@ -43,11 +43,15 @@ pub fn analyze_capture_with_keylog(data: [u8], keylog_text: str) -> AnalysisRepo
     let dhcp_txns = analyze_dhcp_transactions(data, packets, tracked.packet_flow_ids)
     let quic_packets = analyze_quic_packets(data, mut packets, tracked.packet_flow_ids)
     let tcp_streams = reassemble_tcp_streams(data, packets, tracked.flows, tracked.packet_flow_ids)
-    let manifest = build_replay_manifest(data, packets, tracked.flows, tls_sessions, tcp_streams)
-    if keylog_text.len() > 0 {
-        manifest.keylog_loaded = true
-        manifest.crypto_disclaimer = tls_crypto_disclaimer()
-    }
+    let manifest = build_replay_manifest(
+        data,
+        packets,
+        tracked.flows,
+        tls_sessions,
+        tcp_streams,
+        keylog_text.len() > 0,
+        decrypted,
+    )
     let findings = run_rules(packets, tracked, dns_txns, tls_sessions, http_txns, ws_sessions, dhcp_txns, quic_packets, tcp_streams)
     let chains = build_causal_chains(packets, tracked.flows, dns_txns, tls_sessions, http_txns, tcp_streams)
     AnalysisReport {

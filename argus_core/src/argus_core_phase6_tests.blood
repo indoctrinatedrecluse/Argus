@@ -190,9 +190,12 @@ test "tls 1.2 client_random prf decrypts aes-128-gcm record" {
     let b = std.bytes.Bytes.new()
     push_pcapng_shb_le(mut b)
     push_pcapng_idb_le(mut b, 6u8)
-    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51300u16, 443u16, 10u32, 0u32, 0x18u8, build_tls12_client_hello(cr, cipher)))
-    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51300u16, 20u32, 10u32, 0x18u8, build_tls12_server_hello(sr, cipher)))
-    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 51300u16, 443u16, 50u32, 20u32, 0x18u8, rec.into_vec()))
+    let ch = build_tls12_client_hello(cr, cipher)
+    let sh = build_tls12_server_hello(sr, cipher)
+    let ch_len = ch.len().to_u32()
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51300u16, 443u16, 10u32, 0u32, 0x18u8, ch))
+    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51300u16, 20u32, 10u32 + ch_len, 0x18u8, sh))
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 51300u16, 443u16, 10u32 + ch_len, 20u32, 0x18u8, rec.into_vec()))
 
     let keylog = "CLIENT_RANDOM ${bytes_to_hex(cr)} ${bytes_to_hex(master)}\n"
     let r = analyze_capture_with_keylog(b.view_of(), keylog)?

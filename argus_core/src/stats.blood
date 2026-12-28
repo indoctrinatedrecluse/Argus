@@ -207,9 +207,10 @@ priv fn strip_ep_port(ep: str) -> str {
     if parts.len() == 2 { parts[0].clone() } else { ep.clone() }
 }
 
-priv fn service_role_for_port(port: u16, transport: str) -> str {
+priv fn service_role_for_port(ip: str, port: u16, transport: str) -> str {
+    if ip == "0.0.0.0" || ip == "255.255.255.255" { return "" }
     if port == 53u16 { return "DNS" }
-    if transport == "UDP" && (port == 67u16 || port == 68u16) { return "DHCP" }
+    if transport == "UDP" && port == 67u16 { return "DHCP" }
     if transport == "UDP" && port == 443u16 { return "QUIC" }
     if transport == "TCP" && port == 443u16 { return "TLS/HTTPS" }
     if transport == "TCP" && port == 80u16 { return "HTTP" }
@@ -239,9 +240,9 @@ pub fn compute_host_stats(report: AnalysisReport) -> Vec<HostStat> {
                 let ix = hosts.len()
                 idx_map.insert(ip.clone(), ix)
                 hosts.push(HostStat {
-                    ip: ip, tx_bytes: sz, rx_bytes: 0, tx_packets: 1, rx_packets: 0,
+                    ip: ip.clone(), tx_bytes: sz, rx_bytes: 0, tx_packets: 1, rx_packets: 0,
                     total_bytes: sz, total_packets: 1, finding_count: 0, severity_level: lv,
-                    role_hint: service_role_for_port(p.src_port, p.transport_proto),
+                    role_hint: service_role_for_port(ip, p.src_port, p.transport_proto),
                 })
             }
         }
@@ -254,15 +255,15 @@ pub fn compute_host_stats(report: AnalysisReport) -> Vec<HostStat> {
                 hosts[ix].total_packets = hosts[ix].total_packets + 1
                 if lv > hosts[ix].severity_level { hosts[ix].severity_level = lv }
                 if hosts[ix].role_hint.len() == 0 {
-                    hosts[ix].role_hint = service_role_for_port(p.dst_port, p.transport_proto)
+                    hosts[ix].role_hint = service_role_for_port(ip, p.dst_port, p.transport_proto)
                 }
             } else {
                 let ix = hosts.len()
                 idx_map.insert(ip.clone(), ix)
                 hosts.push(HostStat {
-                    ip: ip, tx_bytes: 0, rx_bytes: sz, tx_packets: 0, rx_packets: 1,
+                    ip: ip.clone(), tx_bytes: 0, rx_bytes: sz, tx_packets: 0, rx_packets: 1,
                     total_bytes: sz, total_packets: 1, finding_count: 0, severity_level: lv,
-                    role_hint: service_role_for_port(p.dst_port, p.transport_proto),
+                    role_hint: service_role_for_port(ip, p.dst_port, p.transport_proto),
                 })
             }
         }

@@ -305,11 +305,11 @@ priv fn tls12_gcm_params(cipher_name: str) -> Option<(bool, u64)> {
     }
 }
 
-/// Decrypt a single TLS 1.2 AES-GCM Application Data record.
-pub fn decrypt_tls12_gcm_record(
+priv fn decrypt_tls12_gcm_record_with_type(
     key: [u8],
     implicit_iv: [u8],
     seq: u64,
+    content_type: u8,
     rec_body: [u8],
 ) -> Option<Vec<u8>> {
     // TLS 1.2 GCM body: explicit_nonce(8) || ciphertext || tag(16)
@@ -323,7 +323,7 @@ pub fn decrypt_tls12_gcm_record(
     let plain_len = sealed.len() - 16
     let aad = std.bytes.Bytes.new()
     aad.push_u64_be(seq)
-    aad.push_byte(23u8) // ApplicationData
+    aad.push_byte(content_type)
     aad.push_u16_be(0x0303u16) // TLS 1.2
     aad.push_u16_be(plain_len.to_u16())
     let out = std.bytes.Bytes.new()
@@ -333,6 +333,336 @@ pub fn decrypt_tls12_gcm_record(
     } catch {
         std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => .None
     }
+}
+
+/// Decrypt a single TLS 1.2 AES-GCM Application Data record.
+pub fn decrypt_tls12_gcm_record(
+    key: [u8],
+    implicit_iv: [u8],
+    seq: u64,
+    rec_body: [u8],
+) -> Option<Vec<u8>> {
+    decrypt_tls12_gcm_record_with_type(key, implicit_iv, seq, 23u8, rec_body)
+}
+
+@derive(Copy)
+priv struct TlsChunk {
+    packet_id: u64
+    span: ByteSpan
+    offset: u64
+    len: u64
+}
+
+@derive(Copy)
+priv struct TlsRawRecord {
+    content_type: u8
+    record_start: u64
+    body_start: u64
+    body_end: u64
+    packet_id: u64
+    span: ByteSpan
+}
+
+@derive(Copy)
+priv struct TlsOooSeg {
+    packet_id: u64
+    seq: u32
+    p_start: u64
+    p_end: u64
+    span: ByteSpan
+}
+
+priv fn append_tls_slice(
+    mut buf: std.bytes.Bytes,
+    mut chunks: Vec<TlsChunk>,
+    data: [u8],
+    packet_id: u64,
+    span: ByteSpan,
+    p_start: u64,
+    p_end: u64,
+    max_bytes: u64,
+) {
+    if p_end <= p_start || p_end > data.len() || buf.len() >= max_bytes {
+        return
+    }
+    let avail = max_bytes - buf.len()
+    let take = if p_end - p_start <= avail { p_end - p_start } else { avail }
+    let off = buf.len()
+    let clipped_span = ByteSpan { start: span.start, end: span.start + take }
+    chunks.push(TlsChunk {
+        packet_id: packet_id,
+        span: clipped_span,
+        offset: off,
+        len: take,
+    })
+    buf.push_bytes(data[p_start..p_start + take])
+}
+
+/// Collect a sequence-ordered, retransmission-deduplicated TCP byte stream for one TLS direction.
+priv fn collect_ordered_tls_stream(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+    flow_id: u64,
+    client_ep: str,
+    want_client: bool,
+) -> (Vec<u8>, Vec<TlsChunk>) {
+    let max_bytes: u64 = 262144
+    let max_ooo: u64 = 32
+    let buf = std.bytes.Bytes.new()
+    let chunks: Vec<TlsChunk> = []
+    let ooo: Vec<TlsOooSeg> = []
+    let has_seq = false
+    let next_seq: u32 = 0
+
+    for idx in 0..packets.len() {
+        if packet_flow_ids[idx] != flow_id {
+            continue
+        }
+        let pkt = packets[idx]
+        if pkt.transport_proto != "TCP" || !pkt.has_payload_span {
+            continue
+        }
+        let is_cli = fmt_endpoint(pkt.src_ip, pkt.src_port) == client_ep
+        if is_cli != want_client {
+            continue
+        }
+        let p_start = pkt.payload_span.start
+        let p_end = pkt.payload_span.end
+        if p_end <= p_start || p_end > data.len() {
+            continue
+        }
+        let seg_len = p_end - p_start
+        let need_drain = false
+
+        if !has_seq {
+            has_seq = true
+            append_tls_slice(mut buf, mut chunks, data, pkt.id, pkt.payload_span, p_start, p_end, max_bytes)
+            next_seq = wrap_add_u32(pkt.tcp_seq, seg_len.to_u32())
+            need_drain = true
+        } else {
+            let d0 = seq_diff_u32(pkt.tcp_seq, next_seq)
+            let d1 = d0 + seg_len.to_i64()
+            if d1 <= 0 {
+                // Pure retransmission / already-consumed duplicate bytes: ignore.
+                continue
+            } else if d0 < 0 {
+                // Partial overlap: trim already-consumed prefix, append only unseen tail.
+                let skip = (0 - d0).to_u64()
+                if skip < seg_len {
+                    let tail_span = ByteSpan { start: pkt.payload_span.start + skip, end: pkt.payload_span.end }
+                    append_tls_slice(mut buf, mut chunks, data, pkt.id, tail_span, p_start + skip, p_end, max_bytes)
+                    next_seq = wrap_add_u32(pkt.tcp_seq, seg_len.to_u32())
+                    need_drain = true
+                }
+            } else if d0 == 0 {
+                append_tls_slice(mut buf, mut chunks, data, pkt.id, pkt.payload_span, p_start, p_end, max_bytes)
+                next_seq = wrap_add_u32(pkt.tcp_seq, seg_len.to_u32())
+                need_drain = true
+            } else if ooo.len() < max_ooo {
+                ooo.push(TlsOooSeg {
+                    packet_id: pkt.id,
+                    seq: pkt.tcp_seq,
+                    p_start: p_start,
+                    p_end: p_end,
+                    span: pkt.payload_span,
+                })
+            }
+        }
+
+        if need_drain {
+            let progressed = true
+            while progressed && ooo.len() > 0 {
+                progressed = false
+                let found: u64 = for oi in 0..ooo.len() {
+                    let e = ooo[oi]
+                    let elen = (e.p_end - e.p_start).to_i64()
+                    let od0 = seq_diff_u32(e.seq, next_seq)
+                    if od0 <= 0 {
+                        let od1 = od0 + elen
+                        if od1 <= 0 {
+                            break oi + 1
+                        }
+                        let skip: u64 = if od0 < 0 { (0 - od0).to_u64() } else { 0 }
+                        if skip < (e.p_end - e.p_start) {
+                            let tspan = ByteSpan { start: e.span.start + skip, end: e.span.end }
+                            append_tls_slice(mut buf, mut chunks, data, e.packet_id, tspan, e.p_start + skip, e.p_end, max_bytes)
+                            next_seq = wrap_add_u32(e.seq, (e.p_end - e.p_start).to_u32())
+                        }
+                        break oi + 1
+                    }
+                } else {
+                    0
+                }
+                if found > 0 {
+                    let hit = found - 1
+                    let last = ooo.len() - 1
+                    if hit != last {
+                        ooo[hit] = ooo[last]
+                    }
+                    let _ = try { ooo.pop()? } catch { std.NotFound { .. } => TlsOooSeg { packet_id: 0, seq: 0, p_start: 0, p_end: 0, span: ByteSpan { start: 0, end: 0 } } }
+                    progressed = true
+                }
+            }
+        }
+    }
+    (buf.into_vec(), chunks)
+}
+
+priv fn parse_tls_stream_records(stream: [u8], chunks: [TlsChunk]) -> Vec<TlsRawRecord> {
+    let out: Vec<TlsRawRecord> = []
+    let pos: u64 = 0
+    while pos + 5 <= stream.len() {
+        let ct = stream[pos]
+        let ver_major = stream[pos + 1]
+        if ct < 20u8 || ct > 23u8 || ver_major != 3u8 {
+            break
+        }
+        let rec_len = read_u16_be(stream, pos + 3).to_u64()
+        if rec_len > 18432u64 {
+            break
+        }
+        let end = pos + 5 + rec_len
+        if end > stream.len() {
+            break
+        }
+        let pkt_id: u64 = 0
+        let span = ByteSpan { start: 0, end: 0 }
+        for c in chunks {
+            if pos >= c.offset && pos < c.offset + c.len {
+                let delta = pos - c.offset
+                let abs_start = c.span.start + delta
+                let available = (c.offset + c.len) - pos
+                let rec_total = end - pos
+                let take = if rec_total <= available { rec_total } else { available }
+                pkt_id = c.packet_id
+                span = ByteSpan { start: abs_start, end: abs_start + take }
+                break
+            }
+        }
+        out.push(TlsRawRecord {
+            content_type: ct,
+            record_start: pos,
+            body_start: pos + 5,
+            body_end: end,
+            packet_id: pkt_id,
+            span: span,
+        })
+        pos = end
+    }
+    out
+}
+
+priv fn decrypt_tls13_stream(
+    stream: [u8],
+    chunks: [TlsChunk],
+    flow_id: u64,
+    direction: str,
+    hs_keys: Option<(Vec<u8>, [u8; 12])>,
+    app_keys: Option<(Vec<u8>, [u8; 12])>,
+    is_chacha: bool,
+) -> Vec<DecryptedTlsRecord> {
+    let out: Vec<DecryptedTlsRecord> = []
+    if hs_keys is .None && app_keys is .None {
+        return out
+    }
+    let records = parse_tls_stream_records(stream, chunks)
+    let hs_seq: u64 = 0
+    let app_seq: u64 = 0
+    for rec in records {
+        if rec.content_type != 23u8 {
+            continue
+        }
+        let body = stream[rec.body_start..rec.body_end]
+        if body.len() < 17u64 {
+            continue
+        }
+        let hdr = stream[rec.record_start..rec.record_start + 5]
+        let done = false
+        if hs_keys is .Some((hk, hiv)) {
+            if decrypt_tls13_record(hk, hiv, is_chacha, hs_seq, hdr, body) is .Some((ict, plain)) {
+                let note = if ict == 21u8 && plain.len() >= 2 {
+                    "decrypted alert: ${tls_alert_desc(plain[1])}"
+                } else {
+                    "decrypted via std.crypto (experimental/unaudited)"
+                }
+                out.push(DecryptedTlsRecord {
+                    packet_id: rec.packet_id,
+                    flow_id: flow_id,
+                    direction: direction.clone(),
+                    seq_num: hs_seq,
+                    inner_content_type: inner_type_name(ict),
+                    plaintext_len: plain.len(),
+                    plaintext_preview: make_plain_preview(plain),
+                    span: rec.span,
+                    note: note,
+                })
+                hs_seq = hs_seq + 1
+                done = true
+            }
+        }
+        if !done {
+            if app_keys is .Some((ak, aiv)) {
+                if decrypt_tls13_record(ak, aiv, is_chacha, app_seq, hdr, body) is .Some((ict, plain)) {
+                    let note = if ict == 21u8 && plain.len() >= 2 {
+                        "decrypted alert: ${tls_alert_desc(plain[1])}"
+                    } else {
+                        "decrypted via std.crypto (experimental/unaudited)"
+                    }
+                    out.push(DecryptedTlsRecord {
+                        packet_id: rec.packet_id,
+                        flow_id: flow_id,
+                        direction: direction.clone(),
+                        seq_num: app_seq,
+                        inner_content_type: inner_type_name(ict),
+                        plaintext_len: plain.len(),
+                        plaintext_preview: make_plain_preview(plain),
+                        span: rec.span,
+                        note: note,
+                    })
+                    app_seq = app_seq + 1
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn decrypt_tls12_stream(
+    stream: [u8],
+    chunks: [TlsChunk],
+    flow_id: u64,
+    direction: str,
+    key: [u8],
+    implicit_iv: [u8],
+) -> Vec<DecryptedTlsRecord> {
+    let out: Vec<DecryptedTlsRecord> = []
+    let records = parse_tls_stream_records(stream, chunks)
+    let seq: u64 = 0
+    for rec in records {
+        if rec.content_type != 21u8 && rec.content_type != 22u8 && rec.content_type != 23u8 {
+            continue
+        }
+        let body = stream[rec.body_start..rec.body_end]
+        if body.len() < 24u64 {
+            continue
+        }
+        if decrypt_tls12_gcm_record_with_type(key, implicit_iv, seq, rec.content_type, body) is .Some(plain) {
+            out.push(DecryptedTlsRecord {
+                packet_id: rec.packet_id,
+                flow_id: flow_id,
+                direction: direction.clone(),
+                seq_num: seq,
+                inner_content_type: inner_type_name(rec.content_type),
+                plaintext_len: plain.len(),
+                plaintext_preview: make_plain_preview(plain),
+                span: rec.span,
+                note: "TLS 1.2 decrypted via std.crypto (experimental/unaudited)",
+            })
+            seq = seq + 1
+        }
+    }
+    out
 }
 
 /// Decrypt captured TLS 1.3 and TLS 1.2 Application Data records matching `keylog_text`.
@@ -353,6 +683,9 @@ pub fn decrypt_tls_sessions(
         if ts.client_random_hex.len() != 64 {
             continue
         }
+        let (cli_stream, cli_chunks) = collect_ordered_tls_stream(data, packets, packet_flow_ids, ts.flow_id, ts.client, true)
+        let (srv_stream, srv_chunks) = collect_ordered_tls_stream(data, packets, packet_flow_ids, ts.flow_id, ts.client, false)
+
         // Path A: TLS 1.2 CLIENT_RANDOM master_secret -> key expansion PRF -> AES-GCM
         if ts.negotiated_version == "TLS 1.2" && ts.server_random_hex.len() == 64 {
             if tls12_gcm_params(ts.cipher_suite) is .Some((use_sha384, key_len)) {
@@ -368,55 +701,37 @@ pub fn decrypt_tls_sessions(
                     let skey = kb[key_len..key_len * 2]
                     let civ = kb[key_len * 2..key_len * 2 + 4]
                     let siv = kb[key_len * 2 + 4..key_len * 2 + 8]
-                    let cseq: u64 = 0
-                    let sseq: u64 = 0
-                    for idx in 0..packets.len() {
-                        if packet_flow_ids[idx] != ts.flow_id { continue }
-                        let pkt = packets[idx]
-                        if pkt.transport_proto != "TCP" || !pkt.has_payload_span { continue }
-                        let start = pkt.payload_span.start
-                        let end = pkt.payload_span.end
-                        if end - start < 29 || data[start] != 23u8 || data[start + 1] != 3u8 || data[start + 2] != 3u8 { continue }
-                        let rec_len = read_u16_be(data, start + 3).to_u64()
-                        if start + 5 + rec_len > end || rec_len < 24 { continue }
-                        let body = data[start + 5..start + 5 + rec_len]
-                        let is_cli = fmt_endpoint(pkt.src_ip, pkt.src_port) == ts.client
-                        if is_cli {
-                            if decrypt_tls12_gcm_record(ckey, civ, cseq, body) is .Some(plain) {
-                                out.push(DecryptedTlsRecord {
-                                    packet_id: pkt.id, flow_id: ts.flow_id, direction: "C->S", seq_num: cseq,
-                                    inner_content_type: "ApplicationData", plaintext_len: plain.len(),
-                                    plaintext_preview: make_plain_preview(plain), span: pkt.payload_span,
-                                    note: "TLS 1.2 decrypted via std.crypto (experimental/unaudited)",
-                                })
-                            }
-                            cseq = cseq + 1
-                        } else {
-                            if decrypt_tls12_gcm_record(skey, siv, sseq, body) is .Some(plain) {
-                                out.push(DecryptedTlsRecord {
-                                    packet_id: pkt.id, flow_id: ts.flow_id, direction: "S->C", seq_num: sseq,
-                                    inner_content_type: "ApplicationData", plaintext_len: plain.len(),
-                                    plaintext_preview: make_plain_preview(plain), span: pkt.payload_span,
-                                    note: "TLS 1.2 decrypted via std.crypto (experimental/unaudited)",
-                                })
-                            }
-                            sseq = sseq + 1
-                        }
+                    for rec in decrypt_tls12_stream(cli_stream, cli_chunks, ts.flow_id, "C->S", ckey, civ) {
+                        out.push(rec.clone())
+                    }
+                    for rec in decrypt_tls12_stream(srv_stream, srv_chunks, ts.flow_id, "S->C", skey, siv) {
+                        out.push(rec.clone())
                     }
                     continue
                 }
             }
         }
-        // Path B: TLS 1.3 TRAFFIC_SECRET_0
+
+        // Path B: TLS 1.3 handshake + application traffic secrets
         let .Some((use_sha384, key_len, is_chacha)) = cipher_params(ts.cipher_suite) else {
             continue
         }
+        let cli_hs_sec_opt = find_secret(entries, ts.client_random_hex, "CLIENT_HANDSHAKE_TRAFFIC_SECRET")
+        let srv_hs_sec_opt = find_secret(entries, ts.client_random_hex, "SERVER_HANDSHAKE_TRAFFIC_SECRET")
         let cli_sec_opt = find_secret(entries, ts.client_random_hex, "CLIENT_TRAFFIC_SECRET_0")
         let srv_sec_opt = find_secret(entries, ts.client_random_hex, "SERVER_TRAFFIC_SECRET_0")
-        if cli_sec_opt is .None && srv_sec_opt is .None {
+        if cli_sec_opt is .None && srv_sec_opt is .None && cli_hs_sec_opt is .None && srv_hs_sec_opt is .None {
             continue
         }
 
+        let cli_hs_keys: Option<(Vec<u8>, [u8; 12])> = match cli_hs_sec_opt {
+            .Some(sec) => derive_tls13_key_iv(sec, use_sha384, key_len),
+            .None => .None,
+        }
+        let srv_hs_keys: Option<(Vec<u8>, [u8; 12])> = match srv_hs_sec_opt {
+            .Some(sec) => derive_tls13_key_iv(sec, use_sha384, key_len),
+            .None => .None,
+        }
         let cli_keys: Option<(Vec<u8>, [u8; 12])> = match cli_sec_opt {
             .Some(sec) => derive_tls13_key_iv(sec, use_sha384, key_len),
             .None => .None,
@@ -425,76 +740,12 @@ pub fn decrypt_tls_sessions(
             .Some(sec) => derive_tls13_key_iv(sec, use_sha384, key_len),
             .None => .None,
         }
-        let cli_seq: u64 = 0
-        let srv_seq: u64 = 0
 
-        for idx in 0..packets.len() {
-            if packet_flow_ids[idx] != ts.flow_id {
-                continue
-            }
-            let pkt = packets[idx]
-            if pkt.transport_proto != "TCP" || !pkt.has_payload_span {
-                continue
-            }
-            let start = pkt.payload_span.start
-            let end = pkt.payload_span.end
-            if end - start < 22 || data[start] != 23u8 || data[start + 1] != 3u8 || data[start + 2] != 3u8 {
-                continue
-            }
-            let rec_len = read_u16_be(data, start + 3).to_u64()
-            if start + 5 + rec_len > end || rec_len < 17 {
-                continue
-            }
-            let hdr = data[start..start + 5]
-            let ct = data[start + 5..start + 5 + rec_len]
-            let ep = fmt_endpoint(pkt.src_ip, pkt.src_port)
-            let is_cli = ep == ts.client
-
-            if is_cli {
-                if cli_keys is .Some((ck, civ)) {
-                    if decrypt_tls13_record(ck, civ, is_chacha, cli_seq, hdr, ct) is .Some((ict, plain)) {
-                        let note = if ict == 21u8 && plain.len() >= 2 {
-                            "decrypted alert: ${tls_alert_desc(plain[1])}"
-                        } else {
-                            "decrypted via std.crypto (experimental/unaudited)"
-                        }
-                        out.push(DecryptedTlsRecord {
-                            packet_id: pkt.id,
-                            flow_id: ts.flow_id,
-                            direction: "C->S",
-                            seq_num: cli_seq,
-                            inner_content_type: inner_type_name(ict),
-                            plaintext_len: plain.len(),
-                            plaintext_preview: make_plain_preview(plain),
-                            span: pkt.payload_span,
-                            note: note,
-                        })
-                    }
-                    cli_seq = cli_seq + 1
-                }
-            } else {
-                if srv_keys is .Some((sk, siv)) {
-                    if decrypt_tls13_record(sk, siv, is_chacha, srv_seq, hdr, ct) is .Some((ict, plain)) {
-                        let note = if ict == 21u8 && plain.len() >= 2 {
-                            "decrypted alert: ${tls_alert_desc(plain[1])}"
-                        } else {
-                            "decrypted via std.crypto (experimental/unaudited)"
-                        }
-                        out.push(DecryptedTlsRecord {
-                            packet_id: pkt.id,
-                            flow_id: ts.flow_id,
-                            direction: "S->C",
-                            seq_num: srv_seq,
-                            inner_content_type: inner_type_name(ict),
-                            plaintext_len: plain.len(),
-                            plaintext_preview: make_plain_preview(plain),
-                            span: pkt.payload_span,
-                            note: note,
-                        })
-                    }
-                    srv_seq = srv_seq + 1
-                }
-            }
+        for rec in decrypt_tls13_stream(cli_stream, cli_chunks, ts.flow_id, "C->S", cli_hs_keys, cli_keys, is_chacha) {
+            out.push(rec.clone())
+        }
+        for rec in decrypt_tls13_stream(srv_stream, srv_chunks, ts.flow_id, "S->C", srv_hs_keys, srv_keys, is_chacha) {
+            out.push(rec.clone())
         }
     }
     out

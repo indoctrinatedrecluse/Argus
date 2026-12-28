@@ -149,8 +149,8 @@ pub fn track_flows(packets: [PacketRecord]) -> FlowTrackResult {
                     } else if d0 == 0 {
                         st.next_seq = wrap_add_u32(pkt.tcp_seq, seg_len.to_u32())
                         need_drain = true
-                    } else {
-                        // Future sequence range (out-of-order): queue without anchoring contiguous point.
+                    } else if st.ooo.len() < 64 {
+                        // Future sequence range (out-of-order): bounded queue prevents DoS / O(n^2) growth.
                         st.ooo.push((pkt.tcp_seq, seg_len.to_u32()))
                     }
                 } else {

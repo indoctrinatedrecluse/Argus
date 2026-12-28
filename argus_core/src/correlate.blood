@@ -38,6 +38,8 @@ pub fn compute_coverage_gaps(
     flows: [FlowSummary],
     tls_sessions: [TlsSession],
     tcp_streams: [TcpStreamSummary],
+    keylog_loaded: bool,
+    decrypted_records: [DecryptedTlsRecord],
 ) -> Vec<str> {
     let gaps: Vec<str> = []
     let truncated_count: u64 = 0
@@ -62,7 +64,23 @@ pub fn compute_coverage_gaps(
         encrypted_pkts = encrypted_pkts + ts.app_data_packets
     }
     if encrypted_pkts > 0 {
-        gaps.push("$encrypted_pkts TLS application-data packet(s) remain encrypted (no key log supplied; payload contents unobservable).")
+        // Count unique packets containing at least one decrypted record so coalesced records
+        // in one packet cannot falsely mask another undecryptable packet.
+        let dec_pkts: Set<u64> = Set.new()
+        for dr in decrypted_records {
+            if dr.packet_id > 0 {
+                dec_pkts.insert(dr.packet_id)
+            }
+        }
+        let dec_pkt_count = dec_pkts.len()
+        if !keylog_loaded {
+            gaps.push("$encrypted_pkts TLS application-data packet(s) remain encrypted (no key log supplied; payload contents unobservable).")
+        } else if dec_pkt_count == 0 {
+            gaps.push("$encrypted_pkts TLS application-data packet(s) remain encrypted (supplied key log did not match decryptable records; payload contents unobservable).")
+        } else if dec_pkt_count < encrypted_pkts {
+            let remaining = encrypted_pkts - dec_pkt_count
+            gaps.push("$remaining TLS application-data packet(s) may remain encrypted or could not be decrypted with the supplied key log; payload contents may be unobservable.")
+        }
     }
     let uni_tcp: u64 = 0
     for fl in flows {
@@ -90,6 +108,8 @@ pub fn build_replay_manifest(
     flows: [FlowSummary],
     tls_sessions: [TlsSession],
     tcp_streams: [TcpStreamSummary],
+    keylog_loaded: bool,
+    decrypted_records: [DecryptedTlsRecord],
 ) -> ReplayManifest {
     ReplayManifest {
         engine_version: engine_version(),
@@ -99,9 +119,9 @@ pub fn build_replay_manifest(
         dns_latency_threshold_us: 200000,
         http_latency_threshold_us: 500000,
         tcp_stream_cap_bytes: 65536,
-        keylog_loaded: false,
-        crypto_disclaimer: "",
-        coverage_gaps: compute_coverage_gaps(packets, flows, tls_sessions, tcp_streams),
+        keylog_loaded: keylog_loaded,
+        crypto_disclaimer: if keylog_loaded { tls_crypto_disclaimer() } else { "" },
+        coverage_gaps: compute_coverage_gaps(packets, flows, tls_sessions, tcp_streams, keylog_loaded, decrypted_records),
         determinism_note: "Pure deterministic analysis: no wall-clock reads, RNG, external enrichment, or LLM calls affect findings.",
     }
 }

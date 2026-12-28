@@ -462,6 +462,28 @@ int64_t argus_save_file_dialog(uint8_t *buf, uint64_t cap) {
     return wide_to_utf8_buf(file_buf, buf, cap);
 }
 
+int32_t argus_system_dpi(void) {
+    typedef UINT (WINAPI *pfn_GetDpiForSystem)(void);
+    HMODULE u32 = GetModuleHandleA("user32.dll");
+    if (u32) {
+        pfn_GetDpiForSystem fn = (pfn_GetDpiForSystem)(void *)GetProcAddress(u32, "GetDpiForSystem");
+        if (fn) {
+            UINT d = fn();
+            if (d > 96) {
+                return (int32_t)d;
+            }
+        }
+    }
+    DWORD val = 96;
+    DWORD sz = sizeof(val);
+    if (RegGetValueA(HKEY_CURRENT_USER, "Control Panel\\Desktop\\WindowMetrics", "AppliedDPI", RRF_RT_REG_DWORD, NULL, &val, &sz) == ERROR_SUCCESS) {
+        if (val >= 96 && val <= 384) {
+            return (int32_t)val;
+        }
+    }
+    return 96;
+}
+
 #else
 
 int32_t argus_pcap_available(void) { return 0; }
@@ -476,5 +498,6 @@ int32_t argus_pktmon_stop(void) { return -10; }
 int32_t argus_pktmon_etl2pcap(const uint8_t *etl_path, uint64_t etl_len, const uint8_t *out_path, uint64_t out_len) { (void)etl_path; (void)etl_len; (void)out_path; (void)out_len; return -10; }
 int64_t argus_open_file_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
 int64_t argus_save_file_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
+int32_t argus_system_dpi(void) { return 96; }
 
 #endif

@@ -24,8 +24,8 @@ priv struct CockpitLayout {
 priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
     let left_w = if vw >= 1320.0 {
         176.0
-    } else if vw >= 1080.0 {
-        164.0
+    } else if vw >= 1040.0 {
+        162.0
     } else if vw >= 820.0 {
         148.0
     } else {
@@ -33,8 +33,10 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
     }
     let right_w = if vw >= 1280.0 {
         224.0
-    } else if vw >= 1080.0 {
-        200.0
+    } else if vw >= 1040.0 {
+        196.0
+    } else if vw >= 940.0 {
+        178.0
     } else {
         0.0
     }
@@ -48,8 +50,8 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
     let center_raw = vw - 12.0 - left_w - right_w - side_gaps
     let center_w = if center_raw > 360.0 { center_raw } else { 360.0 }
     let inner_cw = if center_w - 12.0 > 240.0 { center_w - 12.0 } else { 240.0 }
-    let show_hud = inner_cw >= 600.0
-    let hud_w = if inner_cw >= 800.0 { 178.0 } else if inner_cw >= 680.0 { 164.0 } else { 150.0 }
+    let show_hud = inner_cw >= 560.0
+    let hud_w = if inner_cw >= 800.0 { 178.0 } else if inner_cw >= 640.0 { 162.0 } else { 148.0 }
     let graph_w = if show_hud {
         let g = inner_cw - hud_w - 5.0
         if g > 280.0 { g } else { 280.0 }
@@ -57,11 +59,11 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
         inner_cw
     }
 
-    let main_h = if vh - 104.0 > 240.0 { vh - 104.0 } else { 240.0 }
+    let main_h = if vh - 92.0 > 240.0 { vh - 92.0 } else { 240.0 }
     let topo_h = if main_h >= 740.0 {
         200.0
-    } else if main_h >= 560.0 {
-        184.0
+    } else if main_h >= 540.0 {
+        182.0
     } else if main_h >= 430.0 {
         156.0
     } else {
@@ -70,10 +72,10 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
     let graph_h = if topo_h - 48.0 > 76.0 { topo_h - 48.0 } else { 76.0 }
     let tl_h = if main_h >= 740.0 {
         110.0
-    } else if main_h >= 560.0 {
-        98.0
+    } else if main_h >= 540.0 {
+        88.0
     } else if main_h >= 430.0 {
-        78.0
+        76.0
     } else {
         64.0
     }
@@ -87,26 +89,26 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
     } else if bot_h >= 330.0 {
         112.0
     } else if bot_h >= 240.0 {
-        96.0
+        106.0
     } else if bot_h >= 190.0 {
-        82.0
+        88.0
     } else {
         52.0
     }
     let list_w0 = if center_w >= 900.0 {
         center_w * 0.40
     } else if center_w >= 640.0 {
-        center_w * 0.54
+        center_w * 0.48
     } else {
         center_w * 0.42
     }
     let list_w = if center_w - 5.0 - list_w0 >= 170.0 { list_w0 } else if center_w - 175.0 > 100.0 { center_w - 175.0 } else { 100.0 }
     let inspector_w = if center_w - 5.0 - list_w >= 100.0 { center_w - 5.0 - list_w } else { 100.0 }
 
-    let nav_h = if main_h >= 740.0 { 174.0 } else if main_h >= 560.0 { 142.0 } else { 92.0 }
-    let conv_h = if main_h >= 740.0 { 128.0 } else if main_h >= 560.0 { 96.0 } else { 54.0 }
-    let tt_cap: u64 = if main_h >= 740.0 { 4 } else if main_h >= 560.0 { 3 } else { 2 }
-    let proto_cap: u64 = if topo_h >= 196.0 { 4 } else if topo_h >= 184.0 { 3 } else if topo_h >= 150.0 { 2 } else { 1 }
+    let nav_h = if main_h >= 740.0 { 174.0 } else if main_h >= 540.0 { 122.0 } else { 88.0 }
+    let conv_h = if main_h >= 740.0 { 128.0 } else if main_h >= 540.0 { 76.0 } else { 52.0 }
+    let tt_cap: u64 = if main_h >= 740.0 { 4 } else if main_h >= 540.0 { 3 } else { 2 }
+    let proto_cap: u64 = if topo_h >= 196.0 { 4 } else if topo_h >= 180.0 { 3 } else if topo_h >= 150.0 { 2 } else { 1 }
 
     CockpitLayout {
         left_w: left_w,

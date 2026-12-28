@@ -9,6 +9,7 @@ Package {
             "argus_pcap_open_live_smoke",
             "argus_open_file_dialog",
             "argus_save_file_dialog",
+            "argus_system_dpi",
             "argus_is_elevated",
             "argus_pktmon_available",
             "argus_pktmon_status",
