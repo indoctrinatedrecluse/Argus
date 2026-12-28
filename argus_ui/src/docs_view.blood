@@ -1,0 +1,161 @@
+namespace argus_ui
+
+@derive(Copy, Eq)
+pub enum DocSection {
+    Overview
+    QuickStart
+    CaptureKeylog
+    AnalysisViews
+    RulesRef
+    AiByok
+    CliMcp
+    Architecture
+}
+
+priv fn doc_nav_btn(s: AppState, sec: DocSection, id: str, label: str, st_on: ui.StyleId, st_off: ui.StyleId, mut v: ui.View<Msg>) {
+    v.button_styled(id, label, if s.doc_section == sec { st_on } else { st_off }, .SelectDocSection(sec))
+}
+
+priv fn doc_heading(id: str, text: str, st: ui.StyleId, mut v: ui.View<Msg>) {
+    v.text(id, text, st)
+}
+
+priv fn doc_para(id: str, text: str, st: ui.StyleId, mut v: ui.View<Msg>) {
+    v.text(id, text, st)
+}
+
+priv fn doc_code(id: str, text: str, st: ui.StyleId, mut v: ui.View<Msg>) {
+    v.text(id, text, st)
+}
+
+/// Render the in-app `Docs` tab documenting all ARGUS capabilities, workflows, CLI, MCP, and limits.
+pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(10.0) })
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
+    let st_h1 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 15.0 } })
+    let st_h2 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 12.5 } })
+    let st_body = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 } })
+    let st_code = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
+    let st_warn = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.14)), border: .Some(c_amber().with_alpha(0.6)), border_w: 1.0, color: .Some(c_amber()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
+
+    v.row("docs_root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.col("docs_nav", ui.Box { w: .Fixed { pt: 220.0 }, h: .Fill, gap: 5.0, style: st_panel }) { mut v =>
+            v.text("dn_hdr", "DOCUMENTATION", st_muted)
+            doc_nav_btn(s, .Overview, "ds_ov", "1. Overview", st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .QuickStart, "ds_qs", "2. Quick Start", st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .CaptureKeylog, "ds_ck", "3. Capture & Keylog", st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .AnalysisViews, "ds_av", "4. Analysis & Views", st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .RulesRef, "ds_rr", "5. Rules Reference", st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .AiByok, "ds_ai", "6. AI Analyze & BYOK", st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .CliMcp, "ds_cm", "7. CLI & MCP Server", st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .Architecture, "ds_ar", "8. Architecture & Limits", st_tab_on, st_tab, mut v)
+            v.text("dn_ver", "Engine ${s.report.engine_version}\nRules ${s.report.rule_set_version}\nMade with Blood 0.0.25", st_muted)
+        }
+
+        v.col("docs_body_panel", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: st_panel }) { mut v =>
+            v.scroll("docs_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: st_card }) { mut v =>
+                match s.doc_section {
+                    .Overview => {
+                        doc_heading("do_h1", "ARGUS — Network Forensics & Intelligence", st_h1, mut v)
+                        doc_para("do_p1", "ARGUS is a deterministic, Blood-first packet forensics workbench built for analyzing, explaining, and diagnosing network captures (.pcap and .pcapng). Made with Blood (toolchain 0.0.25).", st_body, mut v)
+                        doc_heading("do_h2", "Core Principles", st_h2, mut v)
+                        doc_para("do_b1", "• Deterministic first: the analysis engine (argus_core) has zero OS capabilities (caps: []), zero FFI, and zero network access. Given identical capture bytes and keylog, it produces the same FNV-1a64 fingerprint, findings, and byte spans.", st_body, mut v)
+                        doc_para("do_b2", "• Evidence-linked diagnostics: every finding attaches packet IDs and exact ByteSpans that highlight directly inside the Hex viewer.", st_body, mut v)
+                        doc_para("do_b3", "• Explainable causality: CausalChains separate observed facts from candidate explanations, alternative causes, and CoverageGaps.", st_body, mut v)
+                        doc_para("do_b4", "• Non-authoritative AI: optional BYOK AI analysis runs in the background strictly over structured Evidence Bundles and never replaces deterministic parsing.", st_body, mut v)
+                        doc_para("do_b5", "• Built-in Windows capture: integrates Windows pktmon without bundling Npcap free edition or GPL tshark.", st_body, mut v)
+                    }
+                    .QuickStart => {
+                        doc_heading("dq_h1", "Quick Start & Keyboard Shortcuts", st_h1, mut v)
+                        doc_para("dq_p1", "1. Open a capture via the top-bar 'Open...' button (Ctrl+O), the empty-state path input, or launch argus_ui.exe <path-to-capture.pcapng>.", st_body, mut v)
+                        doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, DNS, TLS, HTTP, ARP), free-text search (IP, port, protocol, info), Top Talkers, or Conversations.", st_body, mut v)
+                        doc_para("dq_p3", "3. Click any packet row to inspect L2/L3/L4/Payload byte spans, TCP stream reassembly, and reconstructed DNS/TLS/HTTP/WebSocket/DHCP transactions.", st_body, mut v)
+                        doc_para("dq_p4", "4. Click any finding card on the right (or inside Diagnostics) to jump straight to its packet and highlight its exact Evidence byte span in red.", st_body, mut v)
+                        doc_para("dq_p5", "5. Use 'Replay' in the top bar to step through packets at 250 ms intervals, or export the full deterministic report from the Reports tab.", st_body, mut v)
+                        doc_heading("dq_h2", "Keyboard Shortcuts", st_h2, mut v)
+                        doc_code("dq_k1", "Up / Down     Step previous / next visible packet\nPageUp / Dn   Scroll packet list by 10 rows\nEscape        Clear all active protocol/flow/text filters\nCtrl + O      Open Windows file picker for .pcap / .pcapng", st_code, mut v)
+                    }
+                    .CaptureKeylog => {
+                        doc_heading("dc_h1", "Live Capture & TLS Keylog Decryption", st_h1, mut v)
+                        doc_heading("dc_h2", "Built-in Windows pktmon (No Npcap Required)", st_h2, mut v)
+                        doc_para("dc_p1", "• Open the Capture tab to check pktmon availability, Administrator elevation status, and current driver state.", st_body, mut v)
+                        doc_para("dc_p2", "• Live capture requires an elevated (Administrator) ARGUS process. Click 'Start pktmon' to record to %TEMP%\\argus_live.etl, then 'Stop & Load' to convert ETL -> PCAPNG and open it immediately.", st_body, mut v)
+                        doc_para("dc_p3", "• You can also convert an existing ETL file from the CLI with: argus.exe --etl2pcap in.etl out.pcapng.", st_body, mut v)
+                        doc_heading("dc_h2", "Optional Npcap Adapter Listing", st_h2, mut v)
+                        doc_para("dc_p4", "If you install Npcap yourself, ARGUS dynamically loads wpcap.dll at runtime to list available network adapters. ARGUS does not bundle Npcap.", st_body, mut v)
+                        doc_heading("dc_h2", "SSLKEYLOGFILE Lab Decryption (Experimental)", st_h2, mut v)
+                        v.text("dc_w1", "WARNING: TLS decryption uses Blood's experimental, unaudited std.crypto primitives. Use strictly for lab/forensic inspection with keylogs you control.", st_warn)
+                        doc_para("dc_p5", "• Provide a path to an NSS SSLKEYLOGFILE in the Capture tab and click 'Apply Keylog'.", st_body, mut v)
+                        doc_para("dc_p6", "• Supports TLS 1.3 traffic secrets (AES-128-GCM-SHA256, AES-256-GCM-SHA384, ChaCha20-Poly1305-SHA256, including inner encrypted alerts) and TLS 1.2 CLIENT_RANDOM (RFC 5246 HMAC-SHA256/384 PRF + AES-128/256-GCM).", st_body, mut v)
+                        doc_para("dc_p7", "• Decrypted plaintext previews appear under Inspector -> Reconstructed as [TLS-DEC ...].", st_body, mut v)
+                    }
+                    .AnalysisViews => {
+                        doc_heading("da_h1", "Analysis Tabs & Visualizers", st_h1, mut v)
+                        doc_para("da_p1", "• Analysis: Main triage workspace with protocol/flow/text filters, mini Topology & TCP Seq/ACK Ladder switcher, Flow Health donut, Protocol byte share, severity-coded Timeline, virtualized Packet List, Inspector (Packet Details / Stream TCP / Reconstructed), color-coded Hex/ASCII/Fields byte viewer, and Findings sidebar.", st_body, mut v)
+                        doc_para("da_p2", "• Flows: Full bidirectional conversation table showing packet/byte counts, retransmissions, dup-ACKs, and one-click jump into filtered Analysis.", st_body, mut v)
+                        doc_para("da_p3", "• Protocols: Protocol distribution breakdown by packet count and byte share.", st_body, mut v)
+                        doc_para("da_p4", "• Topology: Expanded interactive host-to-host communication graph; click a host to filter traffic.", st_body, mut v)
+                        doc_para("da_p5", "• Diagnostics: ReplayManifest (FNV-1a64 fingerprint, keylog status, CoverageGaps, crypto disclaimer), CausalChains (steps, support level, alternative explanations), and full EvidenceRef jump links.", st_body, mut v)
+                        doc_para("da_p6", "• Diff: Load a comparison capture (B) against the active baseline (A) to inspect host changes, rule deltas, TLS changes, and DNS latency shifts.", st_body, mut v)
+                        doc_para("da_p7", "• Reports: Preview and export the complete deterministic JSON report (never contains API keys).", st_body, mut v)
+                    }
+                    .RulesRef => {
+                        doc_heading("dr_h1", "Deterministic Diagnostic Rules (11 Families)", st_h1, mut v)
+                        doc_para("dr_r1", "1. Header Malformed — truncated or invalid L2 Ethernet/VLAN, ARP, IPv4/IPv6, ICMP/v6, TCP, or UDP headers.", st_body, mut v)
+                        doc_para("dr_r2", "2. IPv4 / IPv6 Fragmentation & Overlap — fragmented packets (incl. IPv6 Fragment Header 44) and overlapping fragment ranges.", st_body, mut v)
+                        doc_para("dr_r3", "3. TCP Retransmission — wrap-safe sequence regression within a flow direction.", st_body, mut v)
+                        doc_para("dr_r4", "4. TCP Duplicate ACK — repeated ACK number with unchanged window size.", st_body, mut v)
+                        doc_para("dr_r5", "5. TCP SYN No-ACK — unidirectional SYN without observed SYN-ACK reply.", st_body, mut v)
+                        doc_para("dr_r6", "6. TCP Out-of-Order & Stream Gaps — reordered segments recovered by the 32-segment buffer and unresolved forward sequence gaps.", st_body, mut v)
+                        doc_para("dr_r7", "7. DNS — malformed labels / compression-pointer loops, latency > 200 ms, non-NOERROR failure (NXDOMAIN/SERVFAIL), and unanswered queries.", st_body, mut v)
+                        doc_para("dr_r8", "8. TLS & X.509 — protocol downgrade, TLS alerts, legacy cipher suites, self-signed leaf certificates (ASN.1 DER), and incomplete handshakes.", st_body, mut v)
+                        doc_para("dr_r9", "9. HTTP/1.x — Content-Length + Transfer-Encoding smuggling conflicts, 4xx/5xx error responses, high latency, and missing responses.", st_body, mut v)
+                        doc_para("dr_r10", "10. DHCP — DHCP NAK responses and unanswered DHCP requests.", st_body, mut v)
+                        doc_para("dr_r11", "11. WebSocket (RFC 6455) — HTTP Upgrade detection, unmasked client frames, non-zero RSV bits, malformed frame lengths, and close error codes.", st_body, mut v)
+                    }
+                    .AiByok => {
+                        doc_heading("dai_h1", "AI Analyze (Option A — In-App BYOK)", st_h1, mut v)
+                        doc_para("dai_p1", "ARGUS builds a compact, citation-ready Markdown Evidence Bundle from the deterministic report and sends it to your chosen OpenAI-compatible provider on a background worker thread so the UI stays responsive.", st_body, mut v)
+                        doc_heading("dai_h2", "Supported Providers & Defaults", st_h2, mut v)
+                        doc_code("dai_c1", "OpenAI        https://api.openai.com/v1/chat/completions            (gpt-4o-mini, OPENAI_API_KEY)\nOpenRouter    https://openrouter.ai/api/v1/chat/completions       (openai/gpt-4o-mini, OPENROUTER_API_KEY)\nDeepSeek      https://api.deepseek.com/chat/completions           (deepseek-chat, DEEPSEEK_API_KEY)\nGemini        https://generativelanguage.googleapis.com/v1beta/openai/chat/completions (gemini-2.5-flash, GEMINI_API_KEY)\nOllama Local  http://localhost:11434/v1/chat/completions          (llama3.2, key optional)", st_code, mut v)
+                        doc_heading("dai_h2", "Security & Privacy", st_h2, mut v)
+                        doc_para("dai_s1", "• API keys are encrypted at rest with Windows DPAPI (bound to your Windows user) at %APPDATA%\\Argus\\secrets.dpapi.", st_body, mut v)
+                        doc_para("dai_s2", "• Keys are masked by default in Settings with a Show / Edit / Hide toggle beside each provider, wiped with SecureZeroMemory after HTTP dispatch, and never written to JSON reports or logs.", st_body, mut v)
+                        doc_para("dai_s3", "• All HTTP/HTTPS calls use OS WinHTTP with Schannel TLS and system root CAs (not Blood's unaudited TLS package).", st_body, mut v)
+                        doc_para("dai_s4", "• Redaction is ON by default for cloud providers (masks IPs, domains, SNIs, and local paths before sending). Local Ollama skips redaction automatically.", st_body, mut v)
+                        doc_heading("dai_h2", "Background Execution & Markdown Output", st_h2, mut v)
+                        doc_para("dai_b1", "• Explain Capture, Explain Selected Finding, and Ask AI dispatch to a Win32 worker thread and poll cleanly without blocking UI navigation or packet inspection. Use 'Cancel Request' to discard an in-flight call.", st_body, mut v)
+                        doc_para("dai_b2", "• All prompts request standard Markdown responses, parsed and rendered natively in an adaptive scrolling view.", st_body, mut v)
+                    }
+                    .CliMcp => {
+                        doc_heading("dm_h1", "Headless CLI & MCP Server (Option C)", st_h1, mut v)
+                        doc_code("dm_c1", "argus [--keylog <sslkeylog.txt>] <capture.pcap|pcapng>  Analyze & emit JSON\nargus --diff <baseline.pcap|ng> <compare.pcap|ng>       Diff two captures\nargus --mcp                                             Stdio JSON-RPC 2.0 MCP server\nargus --devices                                         List optional Npcap devices\nargus --pktmon-status                                   Show Windows pktmon status\nargus --etl2pcap <in.etl> <out.pcapng>                  Convert ETL trace to PCAPNG\nargus --version                                         Print version", st_code, mut v)
+                        doc_heading("dm_h2", "MCP Tools (stdio JSON-RPC 2.0)", st_h2, mut v)
+                        doc_para("dm_t1", "• argus_analyze_capture(path, keylog_path?) — full deterministic JSON report", st_body, mut v)
+                        doc_para("dm_t2", "• argus_summarize_evidence(path, redact?) — compact Markdown Evidence Bundle", st_body, mut v)
+                        doc_para("dm_t3", "• argus_diff_captures(baseline_path, compare_path) — host/rule/TLS/DNS diff JSON", st_body, mut v)
+                        doc_para("dm_t4", "• argus_list_devices() — optional Npcap adapter inventory", st_body, mut v)
+                        doc_para("dm_t5", "• argus_pktmon_status() — pktmon availability, elevation, and driver state", st_body, mut v)
+                        doc_heading("dm_h2", "Sample MCP Client Configuration", st_h2, mut v)
+                        doc_code("dm_cfg", "{\n  \"mcpServers\": {\n    \"argus\": {\n      \"command\": \"D:\\\\Projects\\\\Argus\\\\target\\\\argus.exe\",\n      \"args\": [\"--mcp\"]\n    }\n  }\n}", st_code, mut v)
+                        doc_heading("dm_h2", "Build Scripts", st_h2, mut v)
+                        doc_code("dm_bld", ".\\scripts\\build.ps1 [-run] [-SkipTests]     PowerShell check, lint, test, build\n./scripts/build.sh [--run] [--skip-tests]   Cygwin-compatible Bash (LF, igncr-safe)", st_code, mut v)
+                    }
+                    .Architecture => {
+                        doc_heading("dar_h1", "Architecture & Known Limits", st_h1, mut v)
+                        doc_code("dar_c1", "argus_core     caps: [] — pure parser, flow/stream, TLS/X.509/HTTP/WS/DNS/DHCP, rules, diff\nargus_capture  Win32 C FFI — optional wpcap.dll loader, safe pktmon wrapper, file dialogs\nargus_ai       Win32 C FFI — WinHTTP/Schannel async POST, DPAPI secrets, Markdown parser\nargus_cli      Headless CLI & stdio MCP server -> target/argus.exe\nargus_ui       Native GPU Windows UI (pkg/ui + ui.canvas) -> target/argus_ui.exe", st_code, mut v)
+                        doc_heading("dar_h2", "Known Limits", st_h2, mut v)
+                        doc_para("dar_l1", "• TCP stream reassembly is bounded to 64 KiB per direction and 32 out-of-order segments per flow direction to prevent memory exhaustion on hostile captures.", st_body, mut v)
+                        doc_para("dar_l2", "• Lab TLS decryption relies on Blood's unaudited std.crypto implementation and requires a matching NSS SSLKEYLOGFILE.", st_body, mut v)
+                        doc_para("dar_l3", "• Npcap free edition and Wireshark/tshark are intentionally not bundled due to licensing; use built-in Windows pktmon (elevated) for live capture.", st_body, mut v)
+                        doc_para("dar_l4", "• AI responses are non-authoritative summaries; verify every claim against exact packet numbers and byte spans.", st_body, mut v)
+                        doc_para("dar_l5", "• Made with Blood (toolchain 0.0.25).", st_muted, mut v)
+                    }
+                }
+            }
+        }
+    }
+}

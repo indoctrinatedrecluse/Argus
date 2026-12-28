@@ -1,0 +1,165 @@
+namespace argus_core
+
+/// Raw packet slice extracted from an offline PCAP or PCAPNG buffer with original file offsets.
+@derive(Copy, Eq)
+pub struct RawPacket {
+    pub id: u64
+    pub linktype: u32
+    pub ts_sec: u64
+    pub ts_subsec: u64
+    pub ts_ns: u64
+    pub caplen: u32
+    pub origlen: u32
+    pub data_start: u64
+    pub data_end: u64
+    pub truncated_in_file: bool
+}
+
+/// Result of parsing a PCAP or PCAPNG file and indexing its packet records.
+@derive(Eq)
+pub struct CaptureIndex {
+    pub meta: CaptureMeta
+    pub packets: Vec<RawPacket>
+}
+
+priv fn read_u16_end(data: [u8], pos: u64, big_endian: bool) -> u16 {
+    let b0 = data[pos].to_u16()
+    let b1 = data[pos + 1].to_u16()
+    if big_endian { (b0 << 8) | b1 } else { b0 | (b1 << 8) }
+}
+
+priv fn read_u32_end(data: [u8], pos: u64, big_endian: bool) -> u32 {
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1].to_u32()
+    let b2 = data[pos + 2].to_u32()
+    let b3 = data[pos + 3].to_u32()
+    if big_endian {
+        (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    } else {
+        b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    }
+}
+
+priv fn read_u64_end(data: [u8], pos: u64, big_endian: bool) -> u64 {
+    let a = read_u32_end(data, pos, big_endian).to_u64()
+    let b = read_u32_end(data, pos + 4, big_endian).to_u64()
+    if big_endian { (a << 32) | b } else { a | (b << 32) }
+}
+
+/// Auto-detect classic PCAP vs PCAPNG by magic number and index all packets.
+pub fn read_capture(data: [u8]) -> CaptureIndex fails { std.Malformed } {
+    if data.len() < 4 {
+        fail std.Malformed { at: 0 }
+    }
+    let m0 = data[0].to_u32()
+    let m1 = data[1].to_u32()
+    let m2 = data[2].to_u32()
+    let m3 = data[3].to_u32()
+    let magic_be = (m0 << 24) | (m1 << 16) | (m2 << 8) | m3
+    if magic_be == 0x0a0d0d0au32 {
+        read_pcapng(data)?
+    } else {
+        read_pcap(data)?
+    }
+}
+
+/// Parse a classic PCAP file (LE/BE, microsecond/nanosecond timestamps).
+/// Preserves exact `[data_start, data_end)` offsets into `data` without copying frame payloads.
+pub fn read_pcap(data: [u8]) -> CaptureIndex fails { std.Malformed } {
+    if data.len() < 24 {
+        fail std.Malformed { at: 0 }
+    }
+
+    let m0 = data[0].to_u32()
+    let m1 = data[1].to_u32()
+    let m2 = data[2].to_u32()
+    let m3 = data[3].to_u32()
+    let magic_be = (m0 << 24) | (m1 << 16) | (m2 << 8) | m3
+
+    let big_endian = false
+    let nano = false
+    if magic_be == 0xa1b2c3d4u32 {
+        big_endian = true
+        nano = false
+    } else if magic_be == 0xd4c3b2a1u32 {
+        big_endian = false
+        nano = false
+    } else if magic_be == 0xa1b23c4du32 {
+        big_endian = true
+        nano = true
+    } else if magic_be == 0x4d3cb2a1u32 {
+        big_endian = false
+        nano = true
+    } else {
+        fail std.Malformed { at: 0 }
+    }
+
+    let version_major = read_u16_end(data, 4, big_endian)
+    let version_minor = read_u16_end(data, 6, big_endian)
+    let snaplen = read_u32_end(data, 16, big_endian)
+    let linktype = read_u32_end(data, 20, big_endian)
+
+    let packets: Vec<RawPacket> = []
+    let pos: u64 = 24
+    let warnings: u64 = 0
+    let pkt_id: u64 = 1
+
+    while pos < data.len() {
+        if data.len() - pos < 16 {
+            warnings = warnings + 1
+            break
+        }
+        let ts_sec = read_u32_end(data, pos, big_endian).to_u64()
+        let ts_subsec = read_u32_end(data, pos + 4, big_endian).to_u64()
+        let caplen = read_u32_end(data, pos + 8, big_endian)
+        let origlen = read_u32_end(data, pos + 12, big_endian)
+        let data_start = pos + 16
+        let remaining = data.len() - data_start
+        let caplen_u64 = caplen.to_u64()
+        let truncated = caplen_u64 > remaining
+        let actual_len = if truncated { remaining } else { caplen_u64 }
+        let data_end = data_start + actual_len
+
+        if truncated {
+            warnings = warnings + 1
+        }
+
+        let sub_ns = if nano { ts_subsec } else { ts_subsec * 1000 }
+        let ts_ns = sat_mul_add_ns(ts_sec, sub_ns)
+
+        packets.push(RawPacket {
+            id: pkt_id,
+            linktype: linktype,
+            ts_sec: ts_sec,
+            ts_subsec: ts_subsec,
+            ts_ns: ts_ns,
+            caplen: caplen,
+            origlen: origlen,
+            data_start: data_start,
+            data_end: data_end,
+            truncated_in_file: truncated,
+        })
+
+        pkt_id = pkt_id + 1
+        pos = data_end
+        if truncated {
+            break
+        }
+    }
+
+    let meta = CaptureMeta {
+        format: "pcap",
+        byte_order: if big_endian { "big" } else { "little" },
+        ts_resolution: if nano { "ns" } else { "us" },
+        version_major: version_major,
+        version_minor: version_minor,
+        snaplen: snaplen,
+        linktype: linktype,
+        total_bytes: data.len(),
+        packet_count: packets.len(),
+        duration_ns: 0,
+        parse_warnings: warnings,
+    }
+
+    CaptureIndex { meta: meta, packets: packets }
+}

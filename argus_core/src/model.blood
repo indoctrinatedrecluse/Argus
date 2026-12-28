@@ -1,0 +1,319 @@
+namespace argus_core
+
+pub fn engine_version() -> str { "0.3.0-poc" }
+pub fn rule_set_version() -> str { "0.3.0-poc" }
+
+/// Byte range within the original capture file (`[start, end)`).
+@derive(Copy, Eq, std.Json)
+pub struct ByteSpan {
+    pub start: u64
+    pub end: u64
+}
+
+/// Capture-level metadata extracted from the PCAP or PCAPNG header.
+@derive(Eq, std.Json)
+pub struct CaptureMeta {
+    pub format: str
+    pub byte_order: str
+    pub ts_resolution: str
+    pub version_major: u16
+    pub version_minor: u16
+    pub snaplen: u32
+    pub linktype: u32
+    pub total_bytes: u64
+    pub packet_count: u64
+    pub duration_ns: u64
+    pub parse_warnings: u64
+}
+
+/// Deterministic replay manifest pinning inputs, parser/rule versions, and capture fingerprint.
+@derive(Eq, std.Json)
+pub struct ReplayManifest {
+    pub engine_version: str
+    pub rule_set_version: str
+    pub capture_fingerprint_fnv1a64: str
+    pub capture_bytes: u64
+    pub dns_latency_threshold_us: u64
+    pub http_latency_threshold_us: u64
+    pub tcp_stream_cap_bytes: u64
+    pub keylog_loaded: bool
+    pub crypto_disclaimer: str
+    pub coverage_gaps: Vec<str>
+    pub determinism_note: str
+}
+
+/// Normalized summary of one decoded packet with preserved header byte spans.
+@derive(Eq, std.Json)
+pub struct PacketRecord {
+    pub id: u64
+    pub ts_sec: u64
+    pub ts_subsec: u64
+    pub ts_ns: u64
+    pub caplen: u32
+    pub origlen: u32
+    pub data_span: ByteSpan
+    pub link_proto: str
+    pub net_proto: str
+    pub transport_proto: str
+    pub app_proto: str
+    pub src_ip: str
+    pub dst_ip: str
+    pub src_port: u16
+    pub dst_port: u16
+    pub ip_id: u16
+    pub ip_frag_offset: u16
+    pub ip_more_fragments: bool
+    pub is_fragment: bool
+    pub tcp_seq: u32
+    pub tcp_ack: u32
+    pub tcp_flags: u8
+    pub tcp_window: u16
+    pub payload_len: u64
+    pub has_l2_span: bool
+    pub l2_span: ByteSpan
+    pub has_l3_span: bool
+    pub l3_span: ByteSpan
+    pub has_l4_span: bool
+    pub l4_span: ByteSpan
+    pub has_payload_span: bool
+    pub payload_span: ByteSpan
+    pub is_truncated: bool
+    pub is_malformed: bool
+    pub info: str
+    pub error_note: str
+}
+
+/// Aggregated bidirectional flow metrics.
+@derive(Eq, std.Json)
+pub struct FlowSummary {
+    pub id: u64
+    pub protocol: str
+    pub endpoint_a: str
+    pub endpoint_b: str
+    pub packets: u64
+    pub bytes: u64
+    pub first_ts_ns: u64
+    pub last_ts_ns: u64
+    pub syn_count: u64
+    pub syn_ack_count: u64
+    pub fin_count: u64
+    pub rst_count: u64
+    pub retransmissions: u64
+    pub dup_acks: u64
+}
+
+/// Correlated DNS query/response transaction with deterministic latency measurement.
+@derive(Eq, std.Json)
+pub struct DnsTransaction {
+    pub id: u64
+    pub tx_id: u16
+    pub flow_id: u64
+    pub client: str
+    pub server: str
+    pub qname: str
+    pub qtype: str
+    pub has_response: bool
+    pub rcode: str
+    pub answer_count: u16
+    pub query_packet_id: u64
+    pub response_packet_id: u64
+    pub query_span: ByteSpan
+    pub response_span: ByteSpan
+    pub latency_us: u64
+    pub latency_known: bool
+    pub is_malformed: bool
+    pub parse_note: str
+}
+
+/// Read-only TLS handshake & alert summary per TCP flow (no decryption performed).
+@derive(Eq, std.Json)
+pub struct TlsSession {
+    pub id: u64
+    pub flow_id: u64
+    pub client: str
+    pub server: str
+    pub client_random_hex: str
+    pub server_random_hex: str
+    pub sni: str
+    pub has_cert: bool
+    pub cert_chain_len: u64
+    pub cert_subject_cn: str
+    pub cert_issuer_cn: str
+    pub cert_not_before: str
+    pub cert_not_after: str
+    pub cert_san_dns: str
+    pub cert_self_signed: bool
+    pub cert_packet_id: u64
+    pub client_alpn: str
+    pub server_alpn: str
+    pub client_max_version: str
+    pub negotiated_version: str
+    pub cipher_suite: str
+    pub legacy_cipher_offered: bool
+    pub downgrade_observed: bool
+    pub hello_retry_request: bool
+    pub has_client_hello: bool
+    pub has_server_hello: bool
+    pub client_hello_packet_id: u64
+    pub server_hello_packet_id: u64
+    pub handshake_latency_us: u64
+    pub latency_known: bool
+    pub alert_count: u64
+    pub last_alert_level: str
+    pub last_alert_desc: str
+    pub last_alert_packet_id: u64
+    pub last_alert_span: ByteSpan
+    pub app_data_packets: u64
+    pub parse_warning: str
+}
+
+/// Decrypted TLS 1.3 record produced when an NSS `SSLKEYLOGFILE` is supplied.
+@derive(Eq, std.Json)
+pub struct DecryptedTlsRecord {
+    pub packet_id: u64
+    pub flow_id: u64
+    pub direction: str
+    pub seq_num: u64
+    pub inner_content_type: str
+    pub plaintext_len: u64
+    pub plaintext_preview: str
+    pub span: ByteSpan
+    pub note: str
+}
+
+/// Correlated HTTP/1.x request/response transaction with framing invariant checks.
+@derive(Eq, std.Json)
+pub struct HttpTransaction {
+    pub id: u64
+    pub flow_id: u64
+    pub client: str
+    pub server: str
+    pub method: str
+    pub target: str
+    pub host: str
+    pub req_version: str
+    pub has_response: bool
+    pub status_code: u16
+    pub reason: str
+    pub content_type: str
+    pub req_packet_id: u64
+    pub resp_packet_id: u64
+    pub req_span: ByteSpan
+    pub resp_span: ByteSpan
+    pub latency_us: u64
+    pub latency_known: bool
+    pub has_cl_te_conflict: bool
+}
+
+/// Correlated DHCP transaction (UDP 67/68).
+@derive(Eq, std.Json)
+pub struct DhcpTransaction {
+    pub id: u64
+    pub xid: u32
+    pub flow_id: u64
+    pub message_types: str
+    pub hostname: str
+    pub offered_ip: str
+    pub lease_time_sec: u32
+    pub saw_nak: bool
+    pub saw_reply: bool
+    pub first_packet_id: u64
+    pub last_packet_id: u64
+    pub last_span: ByteSpan
+}
+
+/// Provenance entry mapping a reassembled TCP stream slice back to its source packet.
+@derive(Eq, std.Json)
+pub struct StreamSegment {
+    pub packet_id: u64
+    pub direction: str
+    pub seq: u32
+    pub stream_offset: u64
+    pub length: u64
+    pub span: ByteSpan
+    pub is_overlap: bool
+    pub was_reordered: bool
+}
+
+/// Ordered TCP stream reconstruction summary per flow.
+@derive(Eq, std.Json)
+pub struct TcpStreamSummary {
+    pub flow_id: u64
+    pub endpoint_a: str
+    pub endpoint_b: str
+    pub a_to_b_bytes: u64
+    pub b_to_a_bytes: u64
+    pub gap_count: u64
+    pub unresolved_gap_count: u64
+    pub reordered_segments: u64
+    pub overlap_bytes: u64
+    pub truncated_by_cap: bool
+    pub a_to_b_preview: str
+    pub b_to_a_preview: str
+    pub segments: Vec<StreamSegment>
+}
+
+/// Packet-level evidence link attached to every diagnostic finding.
+@derive(Eq, std.Json)
+pub struct EvidenceRef {
+    pub packet_id: u64
+    pub field_path: str
+    pub span: ByteSpan
+    pub note: str
+}
+
+/// Deterministic diagnostic finding produced by a rule over normalized evidence.
+@derive(Eq, std.Json)
+pub struct Finding {
+    pub rule_id: str
+    pub rule_version: str
+    pub severity: str
+    pub title: str
+    pub summary: str
+    pub limitation: str
+    pub flow_id: u64
+    pub evidence: Vec<EvidenceRef>
+}
+
+/// One ordered observation step inside a candidate causal explanation chain.
+@derive(Eq, std.Json)
+pub struct CausalStep {
+    pub order: u64
+    pub packet_id: u64
+    pub ts_ns: u64
+    pub layer: str
+    pub observation: str
+    pub span: ByteSpan
+}
+
+/// Time-ordered causal hypothesis correlating multiple deterministic symptoms.
+@derive(Eq, std.Json)
+pub struct CausalChain {
+    pub chain_id: str
+    pub title: str
+    pub support_level: str
+    pub summary: str
+    pub steps: Vec<CausalStep>
+    pub related_rule_ids: Vec<str>
+    pub alternative_explanations: Vec<str>
+}
+
+/// Deterministic, versioned analysis report emitted by `analyze_capture`.
+@derive(Eq, std.Json)
+pub struct AnalysisReport {
+    pub engine_version: str
+    pub rule_set_version: str
+    pub manifest: ReplayManifest
+    pub capture: CaptureMeta
+    pub packets: Vec<PacketRecord>
+    pub flows: Vec<FlowSummary>
+    pub dns_transactions: Vec<DnsTransaction>
+    pub tls_sessions: Vec<TlsSession>
+    pub decrypted_tls_records: Vec<DecryptedTlsRecord>
+    pub http_transactions: Vec<HttpTransaction>
+    pub ws_sessions: Vec<WsSession>
+    pub dhcp_transactions: Vec<DhcpTransaction>
+    pub tcp_streams: Vec<TcpStreamSummary>
+    pub findings: Vec<Finding>
+    pub causal_chains: Vec<CausalChain>
+}

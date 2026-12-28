@@ -1,0 +1,191 @@
+namespace argus_ai
+
+@derive(Copy, Eq)
+pub enum ProviderId {
+    OpenAI
+    OpenRouter
+    DeepSeek
+    Gemini
+    Ollama
+}
+
+pub fn provider_display_name(p: ProviderId) -> str {
+    match p {
+        .OpenAI => "OpenAI (& compatible)",
+        .OpenRouter => "OpenRouter (& compatible)",
+        .DeepSeek => "DeepSeek",
+        .Gemini => "Gemini / Google AI Studio",
+        .Ollama => "Ollama / Local",
+    }
+}
+
+pub fn provider_short_name(p: ProviderId) -> str {
+    match p {
+        .OpenAI => "OpenAI",
+        .OpenRouter => "OpenRouter",
+        .DeepSeek => "DeepSeek",
+        .Gemini => "Gemini",
+        .Ollama => "Ollama",
+    }
+}
+
+pub fn provider_default_endpoint(p: ProviderId) -> str {
+    match p {
+        .OpenAI => "https://api.openai.com/v1/chat/completions",
+        .OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
+        .DeepSeek => "https://api.deepseek.com/chat/completions",
+        .Gemini => "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        .Ollama => "http://localhost:11434/v1/chat/completions",
+    }
+}
+
+pub fn provider_default_model(p: ProviderId) -> str {
+    match p {
+        .OpenAI => "gpt-4o-mini",
+        .OpenRouter => "openai/gpt-4o-mini",
+        .DeepSeek => "deepseek-chat",
+        .Gemini => "gemini-2.5-flash",
+        .Ollama => "llama3.2",
+    }
+}
+
+pub fn provider_env_var(p: ProviderId) -> str {
+    match p {
+        .OpenAI => "OPENAI_API_KEY",
+        .OpenRouter => "OPENROUTER_API_KEY",
+        .DeepSeek => "DEEPSEEK_API_KEY",
+        .Gemini => "GEMINI_API_KEY",
+        .Ollama => "",
+    }
+}
+
+pub fn provider_is_local(p: ProviderId) -> bool {
+    p is .Ollama
+}
+
+/// Non-secret provider configuration persisted separately from DPAPI-encrypted API keys.
+@derive(Eq, std.Json)
+pub struct ProviderConfig {
+    pub endpoint: str
+    pub model: str
+}
+
+/// Full BYOK configuration across all supported providers (never written with raw keys to reports).
+@derive(Eq, std.Json)
+pub struct AiConfigFile {
+    pub active_provider: str = "ollama"
+    pub redact_cloud: bool = true
+    pub openai: ProviderConfig
+    pub openrouter: ProviderConfig
+    pub deepseek: ProviderConfig
+    pub gemini: ProviderConfig
+    pub ollama: ProviderConfig
+}
+
+/// In-memory API keys (loaded from DPAPI blob or env vars; never placed in `AnalysisReport`).
+pub struct AiSecrets {
+    pub openai_key: str = ""
+    pub openrouter_key: str = ""
+    pub deepseek_key: str = ""
+    pub gemini_key: str = ""
+    pub ollama_key: str = ""
+}
+
+pub fn default_config() -> AiConfigFile {
+    AiConfigFile {
+        active_provider: "ollama",
+        redact_cloud: true,
+        openai: ProviderConfig { endpoint: provider_default_endpoint(.OpenAI), model: provider_default_model(.OpenAI) },
+        openrouter: ProviderConfig { endpoint: provider_default_endpoint(.OpenRouter), model: provider_default_model(.OpenRouter) },
+        deepseek: ProviderConfig { endpoint: provider_default_endpoint(.DeepSeek), model: provider_default_model(.DeepSeek) },
+        gemini: ProviderConfig { endpoint: provider_default_endpoint(.Gemini), model: provider_default_model(.Gemini) },
+        ollama: ProviderConfig { endpoint: provider_default_endpoint(.Ollama), model: provider_default_model(.Ollama) },
+    }
+}
+
+pub fn empty_secrets() -> AiSecrets {
+    AiSecrets {}
+}
+
+pub fn provider_from_slug(slug: str) -> ProviderId {
+    match slug {
+        "openai" => .OpenAI,
+        "openrouter" => .OpenRouter,
+        "deepseek" => .DeepSeek,
+        "gemini" => .Gemini,
+        _ => .Ollama,
+    }
+}
+
+pub fn provider_to_slug(p: ProviderId) -> str {
+    match p {
+        .OpenAI => "openai",
+        .OpenRouter => "openrouter",
+        .DeepSeek => "deepseek",
+        .Gemini => "gemini",
+        .Ollama => "ollama",
+    }
+}
+
+pub fn get_provider_config(cfg: AiConfigFile, p: ProviderId) -> ProviderConfig {
+    match p {
+        .OpenAI => cfg.openai.clone(),
+        .OpenRouter => cfg.openrouter.clone(),
+        .DeepSeek => cfg.deepseek.clone(),
+        .Gemini => cfg.gemini.clone(),
+        .Ollama => cfg.ollama.clone(),
+    }
+}
+
+pub fn set_provider_endpoint(mut cfg: AiConfigFile, p: ProviderId, val: str) {
+    match p {
+        .OpenAI => cfg.openai.endpoint = val.clone(),
+        .OpenRouter => cfg.openrouter.endpoint = val.clone(),
+        .DeepSeek => cfg.deepseek.endpoint = val.clone(),
+        .Gemini => cfg.gemini.endpoint = val.clone(),
+        .Ollama => cfg.ollama.endpoint = val.clone(),
+    }
+}
+
+pub fn set_provider_model(mut cfg: AiConfigFile, p: ProviderId, val: str) {
+    match p {
+        .OpenAI => cfg.openai.model = val.clone(),
+        .OpenRouter => cfg.openrouter.model = val.clone(),
+        .DeepSeek => cfg.deepseek.model = val.clone(),
+        .Gemini => cfg.gemini.model = val.clone(),
+        .Ollama => cfg.ollama.model = val.clone(),
+    }
+}
+
+pub fn get_provider_key(sec: AiSecrets, p: ProviderId) -> str {
+    match p {
+        .OpenAI => sec.openai_key.clone(),
+        .OpenRouter => sec.openrouter_key.clone(),
+        .DeepSeek => sec.deepseek_key.clone(),
+        .Gemini => sec.gemini_key.clone(),
+        .Ollama => sec.ollama_key.clone(),
+    }
+}
+
+pub fn set_provider_key(mut sec: AiSecrets, p: ProviderId, val: str) {
+    match p {
+        .OpenAI => sec.openai_key = val.clone(),
+        .OpenRouter => sec.openrouter_key = val.clone(),
+        .DeepSeek => sec.deepseek_key = val.clone(),
+        .Gemini => sec.gemini_key = val.clone(),
+        .Ollama => sec.ollama_key = val.clone(),
+    }
+}
+
+/// Mask an API key safely for UI display when hidden.
+pub fn mask_api_key(key: str) -> str {
+    if key.len() == 0 {
+        return "(not set)"
+    }
+    if key.len() <= 8 {
+        return "••••••••"
+    }
+    let tail_start = key.floor_char_boundary(key.len() - 4)
+    let tail = key[tail_start..key.len()]
+    "••••••••••••$tail"
+}

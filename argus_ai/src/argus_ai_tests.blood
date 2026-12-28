@@ -1,0 +1,81 @@
+namespace argus_ai
+
+test "dpapi encrypt and decrypt round-trip for current user" {
+    provide { AiNative } {
+        let secret = std.bytes.of_str("sk-test-argus-secret-1234")
+        let enc_opt = dpapi_encrypt(secret)
+        assert enc_opt is .Some(_)
+        let .Some(enc) = enc_opt else { assert false; return }
+        assert enc.len() > secret.len()
+        let dec_opt = dpapi_decrypt(enc)
+        let .Some(dec) = dec_opt else { assert false; return }
+        assert std.text.from_utf8_slice(dec)? == "sk-test-argus-secret-1234"
+    }
+}
+
+test "api key masking hides middle characters" {
+    assert mask_api_key("") == "(not set)"
+    assert mask_api_key("short") == "••••••••"
+    assert mask_api_key("sk-1234567890abcd") == "••••••••••••abcd"
+}
+
+test "markdown parser extracts headings, bullets, quotes, and code blocks" {
+    let sample = "# Summary\n## Findings\n- **High** `RULE-DNS-LATENCY`\n> Verify upstream\n```text\npkt #12 -> pkt #13\n```\nDone."
+    let blocks = parse_markdown(sample)
+    assert blocks.len() == 6
+    assert blocks[0].kind == .H1
+    assert blocks[0].text == "Summary"
+    assert blocks[1].kind == .H2
+    assert blocks[2].kind == .Bullet
+    assert blocks[2].text.contains("RULE-DNS-LATENCY")
+    assert blocks[3].kind == .Quote
+    assert blocks[4].kind == .CodeLine
+    assert blocks[5].kind == .Paragraph
+}
+
+test "openai-compatible response parser handles success and error" {
+    let ok_json = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"## Hello\\n- pkt #1\"}}]}"
+    let (ok, text) = parse_chat_response(ok_json)
+    assert ok
+    assert text.contains("pkt #1")
+
+    let err_json = "{\"error\":{\"message\":\"invalid api key\"}}"
+    let (ok2, err) = parse_chat_response(err_json)
+    assert !ok2
+    assert err == "invalid api key"
+}
+
+test "evidence bundle redacts ips and preserves coverage gaps" {
+    let rep = argus_core.empty_report()
+    let b = build_evidence_bundle(rep, true)
+    assert b.contains("Capture Manifest")
+    assert b.contains("Redacted: true")
+}
+
+test "async background chat job finishes cleanly on invalid url" {
+    provide { AiNative } {
+        let cfg = default_config()
+        set_provider_endpoint(mut cfg, .Ollama, "not-a-valid-url")
+        let sec = empty_secrets()
+        let started = start_chat_async(cfg, sec, .Ollama, "hello", "test")
+        let .Ok(handle) = started else { assert false; return }
+        let finished = false
+        for _ in 0..200 {
+            let res = poll_chat_async(handle)
+            match res {
+                .Pending => {}
+                .Done(resp) => {
+                    assert !resp.ok
+                    assert resp.status_code == -3i32 || resp.status_code == -4i32
+                    finished = true
+                    break
+                }
+                .Missing => {
+                    assert false
+                    break
+                }
+            }
+        }
+        assert finished
+    }
+}

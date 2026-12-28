@@ -1,0 +1,109 @@
+namespace argus_core
+
+priv fn dhcp_msg_type_name(code: u8) -> str {
+    match code {
+        1 => "DISCOVER",
+        2 => "OFFER",
+        3 => "REQUEST",
+        4 => "DECLINE",
+        5 => "ACK",
+        6 => "NAK",
+        7 => "RELEASE",
+        8 => "INFORM",
+        _ => "TYPE_$code",
+    }
+}
+
+/// Extract and correlate DHCP transactions (UDP ports 67/68) by transaction ID `xid`.
+pub fn analyze_dhcp_transactions(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<DhcpTransaction> {
+    let txns: Vec<DhcpTransaction> = []
+    let xid_to_idx: Map<u32, u64> = Map.new()
+
+    for idx in 0..packets.len() {
+        let pkt = packets[idx]
+        if pkt.app_proto != "DHCP" || !pkt.has_payload_span {
+            continue
+        }
+        let s = pkt.payload_span.start
+        let e = pkt.payload_span.end
+        if e - s < 240 {
+            continue
+        }
+        // Check DHCP magic cookie 0x63825363 at offset 236.
+        let cookie = read_u32_be(data, s + 236)
+        if cookie != 0x63825363u32 {
+            continue
+        }
+        let xid = read_u32_be(data, s + 4)
+        let yiaddr = fmt_ipv4(data, s + 16)
+        let msg_type = ""
+        let is_nak = false
+        let is_reply = false
+        let hostname = ""
+        let lease: u32 = 0
+
+        let pos = s + 240
+        while pos < e {
+            let opt = data[pos]
+            pos = pos + 1
+            if opt == 255u8 { break }
+            if opt == 0u8 { continue }
+            if pos >= e { break }
+            let olen = data[pos].to_u64()
+            pos = pos + 1
+            if pos + olen > e { break }
+            if opt == 53u8 && olen >= 1 {
+                let code = data[pos]
+                msg_type = dhcp_msg_type_name(code)
+                if code == 6u8 { is_nak = true }
+                if code == 2u8 || code == 5u8 || code == 6u8 { is_reply = true }
+            } else if opt == 12u8 && olen > 0 {
+                hostname = std.text.from_utf8_lossy(data[pos..pos + olen])
+            } else if opt == 51u8 && olen == 4 {
+                lease = read_u32_be(data, pos)
+            }
+            pos = pos + olen
+        }
+
+        let fid = packet_flow_ids[idx]
+        if xid_to_idx.lookup(xid) is .Some(tidx) {
+            if msg_type.len() > 0 {
+                if txns[tidx].message_types.len() > 0 {
+                    txns[tidx].message_types.push("→$msg_type")
+                } else {
+                    txns[tidx].message_types = msg_type
+                }
+            }
+            if hostname.len() > 0 { txns[tidx].hostname = hostname }
+            if yiaddr != "0.0.0.0" { txns[tidx].offered_ip = yiaddr }
+            if lease > 0u32 { txns[tidx].lease_time_sec = lease }
+            if is_nak { txns[tidx].saw_nak = true }
+            if is_reply { txns[tidx].saw_reply = true }
+            txns[tidx].last_packet_id = pkt.id
+            txns[tidx].last_span = pkt.payload_span
+        } else {
+            let tidx = txns.len()
+            xid_to_idx.insert(xid, tidx)
+            txns.push(DhcpTransaction {
+                id: tidx + 1,
+                xid: xid,
+                flow_id: fid,
+                message_types: msg_type,
+                hostname: hostname,
+                offered_ip: if yiaddr != "0.0.0.0" { yiaddr } else { "" },
+                lease_time_sec: lease,
+                saw_nak: is_nak,
+                saw_reply: is_reply,
+                first_packet_id: pkt.id,
+                last_packet_id: pkt.id,
+                last_span: pkt.payload_span,
+            })
+        }
+    }
+
+    txns
+}

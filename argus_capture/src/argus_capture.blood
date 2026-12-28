@@ -1,0 +1,146 @@
+namespace argus_capture
+
+extern service NativePcap {
+    fn available() -> i32 = "argus_pcap_available"
+    fn lib_version(@ptr mut buf: [u8], cap: u64) -> u64 = "argus_pcap_lib_version"
+    fn list_devices(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_pcap_list_devices"
+    fn open_live_smoke(@ptr dev: [u8], dev_len: u64, snaplen: i32, timeout_ms: i32) -> i32 = "argus_pcap_open_live_smoke"
+    fn open_file_dialog(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_open_file_dialog"
+    fn save_file_dialog(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_save_file_dialog"
+    fn is_elevated() -> i32 = "argus_is_elevated"
+    fn pktmon_available() -> i32 = "argus_pktmon_available"
+    fn pktmon_status(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_pktmon_status"
+    fn pktmon_start(@ptr etl_path: [u8], etl_len: u64, pkt_size: i32) -> i32 = "argus_pktmon_start"
+    fn pktmon_stop() -> i32 = "argus_pktmon_stop"
+    fn pktmon_etl2pcap(@ptr etl_path: [u8], etl_len: u64, @ptr out_path: [u8], out_len: u64) -> i32 = "argus_pktmon_etl2pcap"
+}
+
+@derive(Eq)
+pub struct CaptureDevice {
+    pub name: str
+    pub description: str
+}
+
+/// Returns `true` when Npcap (`wpcap.dll`) is installed and exports required symbols.
+pub fn is_available() -> bool needs { NativePcap } {
+    NativePcap.available() != 0i32
+}
+
+/// Returns `true` when the current Windows process holds elevated Administrator privileges.
+pub fn is_elevated() -> bool needs { NativePcap } {
+    NativePcap.is_elevated() != 0i32
+}
+
+/// Returns `true` when Windows' built-in `pktmon.exe` is present.
+pub fn pktmon_available() -> bool needs { NativePcap } {
+    NativePcap.pktmon_available() != 0i32
+}
+
+/// Query real `pktmon status` output (reports access denied cleanly when not elevated).
+pub fn pktmon_status() -> str needs { NativePcap } {
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+    let n = NativePcap.pktmon_status(mut buf.items.slice_mut(0, 8192), 8192)
+    if n < 0 {
+        return "pktmon status error (code $n)"
+    }
+    let len = n.to_u64()
+    let clamped = if len < 8192 { len } else { 8192 }
+    std.text.from_utf8_lossy(buf[0..clamped]).trim()
+}
+
+/// Start built-in Windows `pktmon` capture writing to `etl_path`.
+/// `pkt_size = 0` captures full packets. Returns `0` on success, negative/nonzero on error.
+pub fn pktmon_start(etl_path: str, pkt_size: i32) -> i32 needs { NativePcap } {
+    let raw = std.bytes.of_str(etl_path)
+    NativePcap.pktmon_start(raw, raw.len(), pkt_size)
+}
+
+/// Stop an active Windows `pktmon` capture session. Returns `0` on success.
+pub fn pktmon_stop() -> i32 needs { NativePcap } {
+    NativePcap.pktmon_stop()
+}
+
+/// Convert a `pktmon` `.etl` trace into standard `.pcapng` format. Returns `0` on success.
+pub fn pktmon_etl2pcap(etl_path: str, out_pcapng_path: str) -> i32 needs { NativePcap } {
+    let etl = std.bytes.of_str(etl_path)
+    let out = std.bytes.of_str(out_pcapng_path)
+    NativePcap.pktmon_etl2pcap(etl, etl.len(), out, out.len())
+}
+
+/// Convert negative `pktmon_*` error codes into human-readable diagnostics.
+pub fn pktmon_error_text(code: i32) -> str {
+    match code {
+        0 => "ok",
+        -1 => "invalid or unsafe path argument",
+        -2 => "path exceeds maximum command-line length",
+        -10 => "pktmon.exe not available on this OS",
+        -13 => "Administrator privileges required — restart ARGUS as Administrator for live capture",
+        -20 => "failed to create stdout pipe",
+        -21 => "failed to launch pktmon.exe",
+        _ => "pktmon exited with code $code",
+    }
+}
+
+/// Returns the detected Npcap/libpcap version string, or a descriptive unavailable marker.
+pub fn version_string() -> str needs { NativePcap } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = NativePcap.lib_version(mut buf.items.slice_mut(0, 256), 256)
+    let clamped = if n < 256 { n } else { 256 }
+    std.text.from_utf8_lossy(buf[0..clamped])
+}
+
+/// Enumerate capture interfaces via Npcap/libpcap. Returns an empty list if Npcap is not installed.
+pub fn list_devices() -> Vec<CaptureDevice> needs { NativePcap } {
+    let buf: Vec<u8> = Vec.filled(16384, 0u8)
+    let n = NativePcap.list_devices(mut buf.items.slice_mut(0, 16384), 16384)
+    if n <= 0 {
+        return []
+    }
+    let len = n.to_u64()
+    let clamped = if len < 16384 { len } else { 16384 }
+    let text = std.text.from_utf8_lossy(buf[0..clamped])
+    let out: Vec<CaptureDevice> = []
+    for line in text.lines() {
+        if line.len() == 0 {
+            continue
+        }
+        let parts = line.split("\t")
+        let name = if parts.len() > 0 { parts[0].clone() } else { "" }
+        let desc = if parts.len() > 1 { parts[1].clone() } else { "" }
+        if name.len() > 0 {
+            out.push(CaptureDevice { name: name, description: desc })
+        }
+    }
+    out
+}
+
+/// Smoke-test opening and immediately closing a live capture interface.
+/// Returns `0` on success, negative error code if unavailable or permission denied.
+pub fn open_live_smoke(device_name: str, snaplen: i32, timeout_ms: i32) -> i32 needs { NativePcap } {
+    let raw = std.bytes.of_str(device_name)
+    NativePcap.open_live_smoke(raw, raw.len(), snaplen, timeout_ms)
+}
+
+/// Open a native OS file picker filtered to `.pcap` / `.pcapng`. Returns `.None` if cancelled.
+pub fn pick_capture_file() -> Option<str> needs { NativePcap } {
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+    let n = NativePcap.open_file_dialog(mut buf.items.slice_mut(0, 8192), 8192)
+    if n <= 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    let clamped = if len < 8192 { len } else { 8192 }
+    .Some(std.text.from_utf8_lossy(buf[0..clamped]))
+}
+
+/// Open a native OS save picker for exporting a deterministic JSON report. Returns `.None` if cancelled.
+pub fn pick_save_report_file() -> Option<str> needs { NativePcap } {
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+    let n = NativePcap.save_file_dialog(mut buf.items.slice_mut(0, 8192), 8192)
+    if n <= 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    let clamped = if len < 8192 { len } else { 8192 }
+    .Some(std.text.from_utf8_lossy(buf[0..clamped]))
+}

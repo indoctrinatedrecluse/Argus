@@ -1,0 +1,133 @@
+namespace argus_ai
+
+priv fn redact_text_if(s: str, redact: bool, ip_map: Map<str, str>) -> str {
+    if !redact || s.len() == 0 {
+        return s.clone()
+    }
+    let out = s.clone()
+    for ip in ip_map.keys_view() {
+        if ip_map.lookup(ip) is .Some(alias) {
+            out = out.replace(ip, alias)
+        }
+    }
+    out
+}
+
+priv fn register_ip(mut ip_map: Map<str, str>, ip: str) -> str {
+    if ip.len() == 0 {
+        return ""
+    }
+    if ip_map.lookup(ip) is .Some(existing) {
+        return existing
+    }
+    let id = ip_map.len() + 1
+    let alias = "HOST-$id"
+    ip_map.insert(ip.clone(), alias.clone())
+    alias
+}
+
+/// Build a compact, deterministic, citation-ready Evidence Bundle for LLMs or MCP clients.
+/// When `redact` is true, real IP addresses are replaced with stable aliases (`HOST-1`, `HOST-2`, ...)
+/// and plaintext previews (HTTP/TLS-decrypted/WebSocket/TCP) are withheld.
+pub fn build_evidence_bundle(report: argus_core.AnalysisReport, redact: bool) -> str {
+    let ip_map: Map<str, str> = Map.new()
+    let hosts = argus_core.compute_host_stats(report)
+    if redact {
+        for h in hosts {
+            let _ = register_ip(mut ip_map, h.ip)
+        }
+    }
+
+    let out = ""
+    out.push("## Capture Manifest\n")
+    out.push("- Engine: ${report.engine_version} / Rules: ${report.rule_set_version}\n")
+    out.push("- Fingerprint (FNV-1a64): `${report.manifest.capture_fingerprint_fnv1a64}`\n")
+    out.push("- Format: ${report.capture.format}, Packets: ${report.capture.packet_count}, Flows: ${report.flows.len()}, Bytes: ${report.capture.total_bytes}, Duration: ${report.capture.duration_ns / 1000000} ms\n")
+    out.push("- Redacted: $redact\n")
+    if report.manifest.keylog_loaded {
+        out.push("- Keylog Loaded: true (${report.decrypted_tls_records.len()} decrypted records; experimental unaudited std.crypto)\n")
+    }
+
+    if report.manifest.coverage_gaps.len() > 0 {
+        out.push("\n## Coverage Gaps (UNOBSERVABLE — do NOT guess)\n")
+        for g in report.manifest.coverage_gaps {
+            out.push("- $g\n")
+        }
+    }
+
+    out.push("\n## Findings (${report.findings.len()})\n")
+    let f_cap = if report.findings.len() < 40 { report.findings.len() } else { 40 }
+    for fi in 0..f_cap {
+        let f = report.findings[fi]
+        let sum = redact_text_if(f.summary, redact, ip_map)
+        out.push("- **${f.severity} ${f.rule_id}** (flow #${f.flow_id}): $sum | Limitation: ${f.limitation}")
+        if f.evidence.len() > 0 {
+            out.push(" | Evidence:")
+            let e_cap = if f.evidence.len() < 6 { f.evidence.len() } else { 6 }
+            for ei in 0..e_cap {
+                let ev = f.evidence[ei]
+                out.push(" pkt #${ev.packet_id}[${ev.field_path}]")
+            }
+        }
+        out.push("\n")
+    }
+
+    if report.causal_chains.len() > 0 {
+        out.push("\n## Candidate Causal Chains (${report.causal_chains.len()})\n")
+        for ch in report.causal_chains {
+            let sum = redact_text_if(ch.summary, redact, ip_map)
+            out.push("- **${ch.chain_id}** [${ch.support_level}]: $sum\n")
+            for st in ch.steps {
+                let obs = redact_text_if(st.observation, redact, ip_map)
+                out.push("  ${st.order}. [${st.layer}] pkt #${st.packet_id}: $obs\n")
+            }
+            for alt in ch.alternative_explanations {
+                out.push("  - Alt: $alt\n")
+            }
+        }
+    }
+
+    if report.dns_transactions.len() > 0 {
+        out.push("\n## DNS Transactions (${report.dns_transactions.len()})\n")
+        let d_cap = if report.dns_transactions.len() < 20 { report.dns_transactions.len() } else { 20 }
+        for i in 0..d_cap {
+            let tx = report.dns_transactions[i]
+            let qn = if redact { "<redacted-domain>" } else { tx.qname.clone() }
+            let lat = if tx.latency_known { "${tx.latency_us / 1000}ms" } else { "n/a" }
+            out.push("- tx ${tx.tx_id}: $qn (${tx.qtype}) -> ${tx.rcode} latency=$lat q=#${tx.query_packet_id} r=#${tx.response_packet_id}\n")
+        }
+    }
+
+    if report.tls_sessions.len() > 0 {
+        out.push("\n## TLS Sessions (${report.tls_sessions.len()})\n")
+        let t_cap = if report.tls_sessions.len() < 20 { report.tls_sessions.len() } else { 20 }
+        for i in 0..t_cap {
+            let ts = report.tls_sessions[i]
+            let sni = if redact { "<redacted-sni>" } else { ts.sni.clone() }
+            out.push("- flow #${ts.flow_id}: SNI='$sni' offered=${ts.client_max_version} neg=${ts.negotiated_version} cipher=${ts.cipher_suite} alpn=${ts.server_alpn} alert=${ts.last_alert_level}:${ts.last_alert_desc}\n")
+        }
+    }
+
+    if report.http_transactions.len() > 0 {
+        out.push("\n## HTTP/1.x Transactions (${report.http_transactions.len()})\n")
+        let h_cap = if report.http_transactions.len() < 20 { report.http_transactions.len() } else { 20 }
+        for i in 0..h_cap {
+            let ht = report.http_transactions[i]
+            let tgt = if redact { "<redacted-path>" } else { ht.target.clone() }
+            out.push("- flow #${ht.flow_id}: ${ht.method} $tgt -> ${ht.status_code} ${ht.reason} cl_te_conflict=${ht.has_cl_te_conflict} req=#${ht.req_packet_id} resp=#${ht.resp_packet_id}\n")
+        }
+    }
+
+    if report.ws_sessions.len() > 0 {
+        out.push("\n## WebSocket Sessions (${report.ws_sessions.len()})\n")
+        for ws in report.ws_sessions {
+            out.push("- flow #${ws.flow_id}: frames=${ws.total_frames} unmasked_cli=${ws.unmasked_client_frames} close=${ws.last_close_code}\n")
+        }
+    }
+
+    out
+}
+
+pub fn system_prompt_markdown() -> str {
+    "You are ARGUS AI Explainer, a strictly non-authoritative network-forensics assistant. Explain ONLY what is supported by the provided deterministic Evidence Bundle. Cite exact packet IDs (e.g. pkt #12), rule IDs, and flow IDs for every factual claim. If the evidence is insufficient or listed under Coverage Gaps, state explicitly what cannot be proven and preserve alternative explanations. Never invent packets, payloads, or causes. Respond in clean standard Markdown using #, ##, ### headings, concise bullet/numbered lists, bold key terms, and fenced code blocks where helpful."
+}

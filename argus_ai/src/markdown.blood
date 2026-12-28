@@ -1,0 +1,59 @@
+namespace argus_ai
+
+@derive(Copy, Eq)
+pub enum MdKind {
+    H1
+    H2
+    H3
+    Bullet
+    Quote
+    CodeLine
+    Paragraph
+}
+
+/// Standardized Markdown block produced by `parse_markdown` for uniform native UI rendering.
+@derive(Eq)
+pub struct MdBlock {
+    pub kind: MdKind
+    pub text: str
+}
+
+priv fn strip_inline_md(s: str) -> str {
+    // Keep content readable inside single-style native text runs without losing meaning.
+    s.replace("**", "").replace("__", "").replace("`", "")
+}
+
+/// Parse standard Markdown into clean display blocks (headings, lists, quotes, fenced code, paragraphs).
+pub fn parse_markdown(md: str) -> Vec<MdBlock> {
+    let blocks: Vec<MdBlock> = []
+    let in_code = false
+
+    for raw in md.lines() {
+        let trimmed = raw.trim()
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        if in_code {
+            blocks.push(MdBlock { kind: .CodeLine, text: raw.clone() })
+            continue
+        }
+        if trimmed.len() == 0 {
+            continue
+        }
+        if trimmed.starts_with("### ") {
+            blocks.push(MdBlock { kind: .H3, text: strip_inline_md(trimmed[4..trimmed.len()].trim()) })
+        } else if trimmed.starts_with("## ") {
+            blocks.push(MdBlock { kind: .H2, text: strip_inline_md(trimmed[3..trimmed.len()].trim()) })
+        } else if trimmed.starts_with("# ") {
+            blocks.push(MdBlock { kind: .H1, text: strip_inline_md(trimmed[2..trimmed.len()].trim()) })
+        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            blocks.push(MdBlock { kind: .Bullet, text: "• ${strip_inline_md(trimmed[2..trimmed.len()].trim())}" })
+        } else if trimmed.starts_with("> ") {
+            blocks.push(MdBlock { kind: .Quote, text: strip_inline_md(trimmed[2..trimmed.len()].trim()) })
+        } else {
+            blocks.push(MdBlock { kind: .Paragraph, text: strip_inline_md(trimmed) })
+        }
+    }
+    blocks
+}

@@ -1,0 +1,183 @@
+namespace argus_core
+
+priv fn build_tls13_client_hello_with_random(sni: str, cr: [u8; 32], cipher: u16) -> Vec<u8> {
+    let ext = std.bytes.Bytes.new()
+    let sni_b = std.bytes.of_str(sni)
+    ext.push_u16_be(0x0000u16)
+    ext.push_u16_be((sni_b.len() + 5).to_u16())
+    ext.push_u16_be((sni_b.len() + 3).to_u16())
+    ext.push_byte(0u8)
+    ext.push_u16_be(sni_b.len().to_u16())
+    ext.push_bytes(sni_b)
+    // Supported versions: TLS 1.3
+    ext.push_u16_be(0x002bu16)
+    ext.push_u16_be(3u16)
+    ext.push_byte(2u8)
+    ext.push_u16_be(0x0304u16)
+    let ext_v = ext.into_vec()
+
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303u16)
+    body.push_bytes(cr)
+    body.push_byte(0u8)
+    body.push_u16_be(2u16)
+    body.push_u16_be(cipher)
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+    body.push_u16_be(ext_v.len().to_u16())
+    body.push_bytes(ext_v)
+    let body_v = body.into_vec()
+
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22u8)
+    rec.push_u16_be(0x0301u16)
+    rec.push_u16_be((4 + body_v.len()).to_u16())
+    rec.push_byte(1u8)
+    rec.push_byte(((body_v.len() >> 16) & 0xff).to_u8())
+    rec.push_byte(((body_v.len() >> 8) & 0xff).to_u8())
+    rec.push_byte((body_v.len() & 0xff).to_u8())
+    rec.push_bytes(body_v)
+    rec.into_vec()
+}
+
+priv fn build_tls13_server_hello(cipher: u16) -> Vec<u8> {
+    let ext = std.bytes.Bytes.new()
+    ext.push_u16_be(0x002bu16)
+    ext.push_u16_be(2u16)
+    ext.push_u16_be(0x0304u16)
+    let ext_v = ext.into_vec()
+
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303u16)
+    for _ in 0..32 { body.push_byte(0x22u8) }
+    body.push_byte(0u8)
+    body.push_u16_be(cipher)
+    body.push_byte(0u8)
+    body.push_u16_be(ext_v.len().to_u16())
+    body.push_bytes(ext_v)
+    let body_v = body.into_vec()
+
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22u8)
+    rec.push_u16_be(0x0303u16)
+    rec.push_u16_be((4 + body_v.len()).to_u16())
+    rec.push_byte(2u8)
+    rec.push_byte(((body_v.len() >> 16) & 0xff).to_u8())
+    rec.push_byte(((body_v.len() >> 8) & 0xff).to_u8())
+    rec.push_byte((body_v.len() & 0xff).to_u8())
+    rec.push_bytes(body_v)
+    rec.into_vec()
+}
+
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let out = ""
+    for b in data {
+        out.push(fmt_hex_byte(b))
+    }
+    out
+}
+
+priv fn seal_tls13_record(
+    secret: [u8],
+    use_sha384: bool,
+    key_len: u64,
+    is_chacha: bool,
+    seq: u64,
+    inner_ct: u8,
+    payload: [u8],
+) -> Vec<u8> fails { std.crypto.AeadError, std.crypto.AeadSealError } {
+    let .Some((key, iv)) = derive_tls13_key_iv(secret, use_sha384, key_len) else {
+        fail std.crypto.AeadError.InvalidKeyLength
+    }
+    let nonce: [u8; 12] = iv
+    for i in 0..8u64 {
+        let shift = (7 - i) * 8
+        nonce[4 + i] = nonce[4 + i] ^ ((seq >> shift) & 0xff).to_u8()
+    }
+    let inner = std.bytes.Bytes.new()
+    inner.push_bytes(payload)
+    inner.push_byte(inner_ct)
+    let plain = inner.into_vec()
+
+    let rec_len = (plain.len() + 16).to_u16()
+    let hdr: [u8; 5] = [23u8, 3u8, 3u8, ((rec_len >> 8) & 0xffu16).to_u8(), (rec_len & 0xffu16).to_u8()]
+    let ct = std.bytes.Bytes.new()
+    if is_chacha {
+        let k32: [u8; 32] = [0; 32]
+        for i in 0..32u64 { k32[i] = key[i] }
+        std.crypto.chacha20_poly1305_seal(k32, nonce, hdr, plain, mut ct)?
+    } else {
+        std.crypto.aes_gcm_seal(key, nonce, hdr, plain, mut ct)?
+    }
+    let rec = std.bytes.Bytes.new()
+    rec.push_bytes(hdr)
+    rec.push_bytes(ct.view_of())
+    rec.into_vec()
+}
+
+test "tls 1.3 keylog decrypts aes-128-gcm and rejects wrong key" {
+    let cr: [u8; 32] = [0xaa; 32]
+    let secret: [u8; 32] = [0x42; 32]
+    let wrong_secret: [u8; 32] = [0x99; 32]
+
+    let ch = build_tls13_client_hello_with_random("secret.example", cr, 0x1301u16)
+    let sh = build_tls13_server_hello(0x1301u16)
+    let enc = seal_tls13_record(secret, false, 16, false, 0, 23u8, b"GET /secret HTTP/1.1\r\n")?
+
+    let cli: [u8; 4] = [10, 0, 1, 24]
+    let srv: [u8; 4] = [198, 51, 100, 27]
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51000u16, 443u16, 10u32, 0u32, 0x18u8, ch))
+    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51000u16, 20u32, 10u32, 0x18u8, sh))
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 51000u16, 443u16, 50u32, 20u32, 0x18u8, enc))
+
+    let cr_hex = bytes_to_hex(cr)
+    let sec_hex = bytes_to_hex(secret)
+    let keylog = "# NSS key log\nCLIENT_TRAFFIC_SECRET_0 $cr_hex $sec_hex\n"
+
+    let r = analyze_capture_with_keylog(b.view_of(), keylog)?
+    assert r.manifest.keylog_loaded
+    assert r.manifest.crypto_disclaimer.len() > 0
+    assert r.decrypted_tls_records.len() == 1
+    assert r.decrypted_tls_records[0].inner_content_type == "ApplicationData"
+    assert r.decrypted_tls_records[0].direction == "C->S"
+    assert r.decrypted_tls_records[0].plaintext_preview.starts_with("GET /secret HTTP/1.1")
+
+    // Wrong key must produce 0 decrypted records without trapping
+    let wrong_keylog = "CLIENT_TRAFFIC_SECRET_0 $cr_hex ${bytes_to_hex(wrong_secret)}\n"
+    let r2 = analyze_capture_with_keylog(b.view_of(), wrong_keylog)?
+    assert r2.decrypted_tls_records.len() == 0
+}
+
+test "tls 1.3 keylog decrypts chacha20-poly1305 encrypted alert" {
+    let cr: [u8; 32] = [0xbb; 32]
+    let secret: [u8; 32] = [0x77; 32]
+
+    let ch = build_tls13_client_hello_with_random("chat.example", cr, 0x1303u16)
+    let sh = build_tls13_server_hello(0x1303u16)
+    // Inner content type 21 = Alert, payload [2 (fatal), 40 (handshake_failure)]
+    let enc_alert = seal_tls13_record(secret, false, 32, true, 0, 21u8, [2u8, 40u8])?
+
+    let cli: [u8; 4] = [10, 0, 1, 24]
+    let srv: [u8; 4] = [198, 51, 100, 28]
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51001u16, 443u16, 10u32, 0u32, 0x18u8, ch))
+    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51001u16, 20u32, 10u32, 0x18u8, sh))
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51001u16, 50u32, 10u32, 0x18u8, enc_alert))
+
+    let keylog = "SERVER_TRAFFIC_SECRET_0 ${bytes_to_hex(cr)} ${bytes_to_hex(secret)}\n"
+    let r = analyze_capture_with_keylog(b.view_of(), keylog)?
+    assert r.decrypted_tls_records.len() == 1
+    assert r.decrypted_tls_records[0].inner_content_type == "Alert"
+    assert r.decrypted_tls_records[0].direction == "S->C"
+    assert r.decrypted_tls_records[0].note.contains("handshake_failure")
+}
+
+test "malformed keylog lines ignored safely" {
+    let entries = parse_keylog("# comment\nbad line\nCLIENT_TRAFFIC_SECRET_0 ZZZZ 1234\nCLIENT_TRAFFIC_SECRET_0 aa bb\n")
+    assert entries.len() == 0
+}

@@ -1,0 +1,1159 @@
+namespace argus_ui
+
+@derive(Copy, Eq)
+pub enum Tab {
+    Analysis
+    Capture
+    Flows
+    Protocols
+    Topology
+    Diagnostics
+    Diff
+    AiAnalyze
+    Settings
+    Docs
+    Reports
+}
+
+@derive(Copy, Eq)
+pub enum DetailTab {
+    PacketDetails
+    StreamTcp
+    Reconstructed
+}
+
+@derive(Copy, Eq)
+pub enum ByteTab {
+    Hex
+    Ascii
+    Fields
+}
+
+@derive(Copy, Eq)
+pub enum HighlightLayer {
+    None
+    L2
+    L3
+    L4
+    Payload
+    Evidence
+}
+
+@derive(Copy, Eq)
+pub enum CenterView {
+    Topology
+    SequenceTcp
+}
+
+@derive(Eq)
+pub enum Msg {
+    SelectTab(Tab)
+    SelectCenterView(CenterView)
+    SelectDetailTab(DetailTab)
+    SelectByteTab(ByteTab)
+    SelectLayer(HighlightLayer)
+    SelectProtoFilter(u8)
+    SelectFlowFilter(u64)
+    InspectFlow(u64)
+    FilterByHost(str)
+    SetFilterText(str)
+    SetOpenPath(str)
+    SetKeylogPath(str)
+    ApplyKeylog
+    SetPktmonOutPath(str)
+    LoadPathInput
+    BrowseCapture
+    RefreshDevices
+    RefreshPktmon
+    StartPktmon
+    StopAndLoadPktmon
+    StopPktmonOnly
+    ExportReport
+    BrowseCompare
+    SelectAiProvider(argus_ai.ProviderId)
+    ToggleAiRedact
+    SetAiQuestion(str)
+    AiExplainCapture
+    AiExplainFinding
+    AiAskQuestion
+    AiPollTick
+    AiCancel
+    AiClearOutput
+    SelectDocSection(DocSection)
+    ToggleRevealKey(argus_ai.ProviderId)
+    SetProviderKey(argus_ai.ProviderId, str)
+    SetProviderEndpoint(argus_ai.ProviderId, str)
+    SetProviderModel(argus_ai.ProviderId, str)
+    SaveAiSettings
+    ClearAiSecrets
+    ClearFilters
+    SelectPacket(u64)
+    StepPacket(i64)
+    SelectFinding(u64)
+    JumpToEvidence(u64, u64)
+    ScrollPackets(i64)
+    ToggleReplay
+    ReplayTick
+}
+
+pub struct AppState {
+    pub has_capture: bool = false
+    pub source_label: str = "No capture loaded"
+    pub open_path_input: str = ""
+    pub keylog_path_input: str = ""
+    pub keylog_text: str = ""
+    pub status_msg: str = ""
+    pub active_tab: Tab = Tab.Analysis
+    pub center_view: CenterView = CenterView.Topology
+    pub detail_tab: DetailTab = DetailTab.PacketDetails
+    pub byte_tab: ByteTab = ByteTab.Hex
+    pub hl_layer: HighlightLayer = HighlightLayer.L4
+    pub proto_filter: u8 = 0u8
+    pub flow_filter: u64 = 0
+    pub filter_text: str = ""
+    pub selected_packet: u64 = 1
+    pub selected_finding: u64 = 0
+    pub has_evidence_hl: bool = false
+    pub evidence_hl: argus_core.ByteSpan = argus_core.ByteSpan { start: 0, end: 0 }
+    pub packet_offset: u64 = 0
+    pub replay_active: bool = false
+    pub npcap_available: bool = false
+    pub npcap_version: str = ""
+    pub devices: Vec<argus_capture.CaptureDevice> = []
+    pub pktmon_available: bool = false
+    pub is_elevated: bool = false
+    pub pktmon_recording: bool = false
+    pub pktmon_etl_path: str = ""
+    pub pktmon_out_path: str = ""
+    pub pktmon_status_text: str = ""
+    pub capture_bytes: Vec<u8> = []
+    pub json_preview: str = ""
+    pub has_diff: bool = false
+    pub diff_source_b: str = ""
+    pub diff_result: Option<argus_core.CaptureDiff> = .None
+    pub ai_config: argus_ai.AiConfigFile
+    pub ai_secrets: argus_ai.AiSecrets
+    pub ai_question: str = ""
+    pub ai_last_meta: str = ""
+    pub ai_error: str = ""
+    pub ai_md_blocks: Vec<argus_ai.MdBlock> = []
+    pub ai_pending_job: Option<argus_ai.AiJobHandle> = .None
+    pub doc_section: DocSection = DocSection.Overview
+    pub reveal_openai: bool = false
+    pub reveal_openrouter: bool = false
+    pub reveal_deepseek: bool = false
+    pub reveal_gemini: bool = false
+    pub reveal_ollama: bool = false
+    pub report: argus_core.AnalysisReport
+    pub caches: UiCaches
+}
+
+priv fn c_bg() -> ui.Color { ui.Color.from_rgb(0x060b14u32, 1.0) }
+priv fn c_panel() -> ui.Color { ui.Color.from_rgb(0x0c1625u32, 1.0) }
+priv fn c_card() -> ui.Color { ui.Color.from_rgb(0x101e33u32, 1.0) }
+priv fn c_card_hi() -> ui.Color { ui.Color.from_rgb(0x152842u32, 1.0) }
+priv fn c_border() -> ui.Color { ui.Color.from_rgb(0x1f3652u32, 1.0) }
+priv fn c_cyan() -> ui.Color { ui.Color.from_rgb(0x2dd4f5u32, 1.0) }
+priv fn c_green() -> ui.Color { ui.Color.from_rgb(0x2ce59bu32, 1.0) }
+priv fn c_amber() -> ui.Color { ui.Color.from_rgb(0xf5b942u32, 1.0) }
+priv fn c_red() -> ui.Color { ui.Color.from_rgb(0xff5b6bu32, 1.0) }
+priv fn c_text() -> ui.Color { ui.Color.from_rgb(0xe2edf8u32, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.from_rgb(0x7c97b5u32, 1.0) }
+
+priv fn proto_filter_name(code: u8) -> str {
+    match code {
+        1 => "TCP",
+        2 => "UDP",
+        3 => "DNS",
+        4 => "TLS",
+        5 => "HTTP",
+        6 => "ARP",
+        _ => "ALL",
+    }
+}
+
+priv fn packet_proto_label(p: argus_core.PacketRecord) -> str {
+    if p.app_proto.len() > 0 {
+        p.app_proto.clone()
+    } else if p.transport_proto.len() > 0 {
+        p.transport_proto.clone()
+    } else if p.net_proto.len() > 0 {
+        p.net_proto.clone()
+    } else {
+        p.link_proto.clone()
+    }
+}
+
+priv fn matches_filters(s: AppState, p: argus_core.PacketRecord) -> bool {
+    if s.proto_filter != 0u8 {
+        let want = proto_filter_name(s.proto_filter)
+        if p.transport_proto != want && p.app_proto != want && p.net_proto != want {
+            return false
+        }
+    }
+    if s.flow_filter > 0 && s.flow_filter <= s.report.flows.len() {
+        let fl = s.report.flows[s.flow_filter - 1]
+        let src_ep = if p.src_port == 0u16 { p.src_ip.clone() } else { "${p.src_ip}:${p.src_port}" }
+        let dst_ep = if p.dst_port == 0u16 { p.dst_ip.clone() } else { "${p.dst_ip}:${p.dst_port}" }
+        let match_fwd = src_ep == fl.endpoint_a && dst_ep == fl.endpoint_b
+        let match_rev = src_ep == fl.endpoint_b && dst_ep == fl.endpoint_a
+        if !match_fwd && !match_rev {
+            return false
+        }
+    }
+    if s.filter_text.len() > 0 {
+        let q = s.filter_text.trim()
+        if q.len() > 0 {
+            let lbl = packet_proto_label(p)
+            let hay = "$lbl ${p.net_proto} ${p.transport_proto} ${p.app_proto} ${p.src_ip}:${p.src_port} ${p.dst_ip}:${p.dst_port} ${p.info}"
+            if !hay.contains(q) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn active_highlight_span(s: AppState, p: argus_core.PacketRecord) -> (bool, u64, u64, str) {
+    if s.has_evidence_hl && s.hl_layer == .Evidence {
+        return (true, s.evidence_hl.start, s.evidence_hl.end, "Evidence")
+    }
+    match s.hl_layer {
+        .L2 if p.has_l2_span => (true, p.l2_span.start, p.l2_span.end, "Ethernet L2"),
+        .L3 if p.has_l3_span => (true, p.l3_span.start, p.l3_span.end, "${p.net_proto} L3"),
+        .L4 if p.has_l4_span => (true, p.l4_span.start, p.l4_span.end, "${p.transport_proto} L4"),
+        .Payload if p.has_payload_span => (true, p.payload_span.start, p.payload_span.end, "Payload"),
+        _ => (false, 0, 0, "None"),
+    }
+}
+
+priv fn load_capture_from_path(mut s: AppState, path: str) needs { std.sys.Fs } {
+    let trimmed = path.trim()
+    if trimmed.len() == 0 {
+        s.status_msg = "Enter a path to a .pcap or .pcapng file."
+        return
+    }
+    try {
+        let raw = std.sys.Fs.read(trimmed)?
+        let report = argus_core.analyze_capture_with_keylog(raw, s.keylog_text)?
+        let json = try {
+            argus_core.report_to_json(report)?
+        } catch {
+            std.json.Bad { .. } => "(failed to serialize JSON report)"
+        }
+        s.has_capture = true
+        s.source_label = trimmed.clone()
+        s.open_path_input = trimmed
+        s.capture_bytes = raw
+        s.report = report
+        s.json_preview = json
+        s.selected_packet = if s.report.packets.len() > 0 { 1 } else { 0 }
+        s.selected_finding = 0
+        s.has_evidence_hl = false
+        s.hl_layer = .L4
+        s.proto_filter = 0u8
+        s.flow_filter = 0
+        s.filter_text = ""
+        s.packet_offset = 0
+        s.replay_active = false
+        s.active_tab = .Analysis
+        rebuild_capture_caches(mut s)
+        s.status_msg = "Loaded ${s.report.capture.packet_count} packets from ${s.source_label}"
+    } catch {
+        std.Malformed { at } => s.status_msg = "Invalid PCAP/PCAPNG file at byte offset $at"
+        e => s.status_msg = "Failed to load '$trimmed': $e"
+    }
+}
+
+priv fn refresh_capture_devices(mut s: AppState) needs { argus_capture.NativePcap } {
+    s.npcap_available = argus_capture.is_available()
+    s.npcap_version = argus_capture.version_string()
+    s.devices = if s.npcap_available { argus_capture.list_devices() } else { [] }
+}
+
+priv fn refresh_pktmon_state(mut s: AppState) needs { argus_capture.NativePcap } {
+    s.pktmon_available = argus_capture.pktmon_available()
+    s.is_elevated = argus_capture.is_elevated()
+    s.pktmon_status_text = if s.pktmon_available { argus_capture.pktmon_status() } else { "pktmon.exe not found" }
+}
+
+priv fn init_pktmon_paths(mut s: AppState) needs { std.sys.Env } {
+    let base = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? ".")
+    s.pktmon_etl_path = std.path.join(base, "argus_live.etl")
+    s.pktmon_out_path = std.path.join(base, "argus_live.pcapng")
+}
+
+priv fn ensure_selected_visible(mut s: AppState) {
+    let total = s.caches.filtered.len()
+    if total == 0 {
+        s.packet_offset = 0
+        return
+    }
+    for vi in 0..total {
+        let pidx = s.caches.filtered[vi]
+        if s.report.packets[pidx].id == s.selected_packet {
+            if vi < s.packet_offset {
+                s.packet_offset = vi
+            } else if vi >= s.packet_offset + 10 {
+                s.packet_offset = vi - 9
+            }
+            return
+        }
+    }
+}
+
+priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(8.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(8.0, 4.0) })
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_muted()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font { size_pt: 11.0 } })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font { size_pt: 11.0 } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.0 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 } })
+    let st_hl_row = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.18)), border: .Some(c_amber().with_alpha(0.6)), border_w: 1.0, color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
+    let st_hex_row = v.style(ui.Style { color: .Some(c_muted()), pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
+
+    v.row("inspector_split", ui.Box { w: .Fill, h: .Fixed { pt: 195.0 }, gap: 8.0 }) { mut v =>
+        v.col("det_col", ui.Box { w: .Fill, h: .Fill, gap: 5.0, style: st_panel }) { mut v =>
+            v.row("det_tabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.button_styled("dt_pkt", "Packet Details", if s.detail_tab == .PacketDetails { st_tab_on } else { st_tab }, .SelectDetailTab(.PacketDetails))
+                v.button_styled("dt_str", "Stream (TCP)", if s.detail_tab == .StreamTcp { st_tab_on } else { st_tab }, .SelectDetailTab(.StreamTcp))
+                v.button_styled("dt_rec", "Reconstructed (${s.report.dns_transactions.len()} DNS)", if s.detail_tab == .Reconstructed { st_tab_on } else { st_tab }, .SelectDetailTab(.Reconstructed))
+            }
+            v.scroll("det_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                match s.detail_tab {
+                    .PacketDetails => {
+                        v.button_styled("ly_l2", "▸ ${sel_pkt.link_proto}  bytes[${sel_pkt.l2_span.start}..${sel_pkt.l2_span.end}]", if s.hl_layer == .L2 { st_tab_on } else { st_card }, .SelectLayer(.L2))
+                        if sel_pkt.has_l3_span {
+                            v.button_styled("ly_l3", "▸ ${sel_pkt.net_proto}  ${sel_pkt.src_ip} → ${sel_pkt.dst_ip}  [${sel_pkt.l3_span.start}..${sel_pkt.l3_span.end}]", if s.hl_layer == .L3 { st_tab_on } else { st_card }, .SelectLayer(.L3))
+                        }
+                        if sel_pkt.has_l4_span {
+                            let l4_info = if sel_pkt.transport_proto == "TCP" {
+                                "TCP  ${sel_pkt.src_port} → ${sel_pkt.dst_port}  [${fmt_tcp_flags(sel_pkt.tcp_flags)}]  Seq=${sel_pkt.tcp_seq} Ack=${sel_pkt.tcp_ack} Win=${sel_pkt.tcp_window}"
+                            } else {
+                                "${sel_pkt.transport_proto}  ${sel_pkt.src_port} → ${sel_pkt.dst_port}  len=${sel_pkt.payload_len}"
+                            }
+                            v.button_styled("ly_l4", "▸ $l4_info  [${sel_pkt.l4_span.start}..${sel_pkt.l4_span.end}]", if s.hl_layer == .L4 { st_tab_on } else { st_card }, .SelectLayer(.L4))
+                        }
+                        if sel_pkt.has_payload_span {
+                            let app_tag = if sel_pkt.app_proto.len() > 0 { sel_pkt.app_proto.clone() } else { "Payload" }
+                            v.button_styled("ly_pl", "▸ $app_tag  ${sel_pkt.payload_len} bytes  [${sel_pkt.payload_span.start}..${sel_pkt.payload_span.end}]", if s.hl_layer == .Payload { st_tab_on } else { st_card }, .SelectLayer(.Payload))
+                        }
+                        if sel_pkt.info.len() > 0 {
+                            v.text("ly_info", "Info: ${sel_pkt.info}", st_muted)
+                        }
+                    }
+                    .StreamTcp => {
+                        if s.report.tcp_streams.len() == 0 {
+                            v.text("st_none", "No TCP streams in capture.", st_muted)
+                        }
+                        for st in s.report.tcp_streams {
+                            v.col("str_${st.flow_id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                                v.text("sh_${st.flow_id}", "Flow #${st.flow_id}: ${st.endpoint_a} <-> ${st.endpoint_b}  (A→B ${st.a_to_b_bytes}B, B→A ${st.b_to_a_bytes}B, reordered=${st.reordered_segments}, open_gaps=${st.unresolved_gap_count}, overlap=${st.overlap_bytes}B)", st_text)
+                                if st.a_to_b_preview.len() > 0 { v.text("sa_${st.flow_id}", "A→B: ${st.a_to_b_preview}", st_muted) }
+                                if st.b_to_a_preview.len() > 0 { v.text("sb_${st.flow_id}", "B→A: ${st.b_to_a_preview}", st_muted) }
+                            }
+                        }
+                    }
+                    .Reconstructed => {
+                        let total_rec = s.report.dns_transactions.len() + s.report.tls_sessions.len() + s.report.http_transactions.len() + s.report.ws_sessions.len() + s.report.dhcp_transactions.len()
+                        if total_rec == 0 {
+                            v.text("dn_none", "No DNS, TLS, HTTP/1.x, WebSocket, or DHCP transactions in capture.", st_muted)
+                        }
+                        for ts in s.report.tls_sessions {
+                            let sni = if ts.sni.len() > 0 { ts.sni.clone() } else { ts.server.clone() }
+                            let al = if ts.alert_count > 0 { " alert=${ts.last_alert_level}:${ts.last_alert_desc}" } else { "" }
+                            v.text("ts_${ts.id}", "[TLS] Flow #${ts.flow_id}  SNI=$sni  offered=${ts.client_max_version}  neg=${ts.negotiated_version}  cipher=${ts.cipher_suite}  alpn=${ts.server_alpn}$al", st_text)
+                            if ts.has_cert {
+                                v.text("tc_${ts.id}", "  [X.509] CN=${ts.cert_subject_cn}  Issuer=${ts.cert_issuer_cn}  SAN=${ts.cert_san_dns}  Valid=${ts.cert_not_before}..${ts.cert_not_after}  Chain=${ts.cert_chain_len}", st_muted)
+                            }
+                        }
+                        for dr in s.report.decrypted_tls_records {
+                            v.text("dr_${dr.packet_id}_${dr.seq_num}", "[TLS-DEC ${dr.direction} #${dr.seq_num}] pkt #${dr.packet_id} (${dr.inner_content_type}, ${dr.plaintext_len}B): ${dr.plaintext_preview}", st_text)
+                        }
+                        for ht in s.report.http_transactions {
+                            let st_s = if ht.has_response { "HTTP ${ht.status_code} ${ht.reason}" } else { "NO RESPONSE" }
+                            let lat = if ht.latency_known { " ${ht.latency_us / 1000}ms" } else { "" }
+                            let conf = if ht.has_cl_te_conflict { " [CL/TE CONFLICT]" } else { "" }
+                            v.text("ht_${ht.id}", "[HTTP] ${ht.method} ${ht.target}  Host=${ht.host}  → $st_s$lat$conf", st_text)
+                        }
+                        for ws in s.report.ws_sessions {
+                            let sub = if ws.subprotocol.len() > 0 { " sub=${ws.subprotocol}" } else { "" }
+                            let cl = if ws.close_frames > 0 { " close=${ws.last_close_code}(${ws.last_close_reason})" } else { "" }
+                            v.text("ws_${ws.id}", "[WS] Flow #${ws.flow_id}  frames=${ws.total_frames} (text=${ws.text_frames} bin=${ws.binary_frames} ping=${ws.ping_frames} pong=${ws.pong_frames}) unmasked_cli=${ws.unmasked_client_frames}$sub$cl", st_text)
+                            for fi in 0..ws.frames.len() {
+                                let fr = ws.frames[fi]
+                                if fr.preview.len() > 0 {
+                                    v.text("wsf_${ws.id}_$fi", "  [${fr.direction} ${fr.opcode_name} ${fr.payload_len}B] ${fr.preview}", st_muted)
+                                }
+                            }
+                        }
+                        for dt in s.report.dhcp_transactions {
+                            v.text("dh_${dt.id}", "[DHCP] xid=${dt.xid}  ${dt.message_types}  ip=${dt.offered_ip}  host=${dt.hostname}  lease=${dt.lease_time_sec}s", st_text)
+                        }
+                        for tx in s.report.dns_transactions {
+                            let lat = if tx.latency_known { "${tx.latency_us / 1000} ms" } else { "n/a" }
+                            let rc = if tx.has_response { tx.rcode.clone() } else { "NO RESPONSE" }
+                            v.text("dx_${tx.id}", "[DNS] tx ${tx.tx_id}  ${tx.qname} (${tx.qtype})  →  $rc  latency: $lat  (q:#${tx.query_packet_id} r:#${tx.response_packet_id})", st_text)
+                        }
+                    }
+                }
+            }
+        }
+
+        v.col("hex_col", ui.Box { w: .Fill, h: .Fill, gap: 5.0, style: st_panel }) { mut v =>
+            v.row("hex_tabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.button_styled("bt_hex", "Hex View", if s.byte_tab == .Hex { st_tab_on } else { st_tab }, .SelectByteTab(.Hex))
+                v.button_styled("bt_asc", "ASCII", if s.byte_tab == .Ascii { st_tab_on } else { st_tab }, .SelectByteTab(.Ascii))
+                v.button_styled("bt_fld", "Fields", if s.byte_tab == .Fields { st_tab_on } else { st_tab }, .SelectByteTab(.Fields))
+                v.text("hl_tag", if s.caches.has_hl { "Highlight: ${s.caches.hl_label} [${s.caches.hl_start}..${s.caches.hl_end})" } else { "No highlight" }, st_muted)
+            }
+            if s.byte_tab == .Hex {
+                let lg_l2 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 9.5 } })
+                let lg_l3 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 9.5 } })
+                let lg_l4 = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: 9.5 } })
+                let lg_ev = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 9.5 } })
+                v.row("hex_legend", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                    v.text("lg2", "■ L2", lg_l2)
+                    v.text("lg3", "■ L3", lg_l3)
+                    v.text("lg4", "■ L4", lg_l4)
+                    v.text("lgp", "■ Payload", st_muted)
+                    v.text("lge", "■ Evidence", lg_ev)
+                }
+            }
+            v.scroll("hex_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+                match s.byte_tab {
+                    .Hex => {
+                        let st_b0 = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 9.5, tabular_digits: true }, pad: ui.Insets.xy(2.0, 1.0) })
+                        let st_b1 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 9.5, tabular_digits: true }, pad: ui.Insets.xy(2.0, 1.0) })
+                        let st_b2 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 9.5, tabular_digits: true }, pad: ui.Insets.xy(2.0, 1.0) })
+                        let st_b3 = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: 9.5, tabular_digits: true }, pad: ui.Insets.xy(2.0, 1.0) })
+                        let st_b4 = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 9.5, tabular_digits: true }, pad: ui.Insets.xy(2.0, 1.0) })
+                        let st_b5 = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.32)), color: .Some(c_text()), radius: 2.0, font: ui.Font { size_pt: 9.5, tabular_digits: true }, pad: ui.Insets.xy(2.0, 1.0) })
+                        let st_act = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.28)), border: .Some(c_amber().with_alpha(0.7)), border_w: 1.0, color: .Some(c_text()), radius: 2.0, font: ui.Font { size_pt: 9.5, tabular_digits: true }, pad: ui.Insets.xy(2.0, 1.0) })
+                        for ri in 0..s.caches.hex_rows.len() {
+                            let row = s.caches.hex_rows[ri]
+                            v.row("hxr_$ri", ui.Box { w: .Fill, h: .Hug, gap: 1.0, align: .Center }) { mut v =>
+                                v.text("hxo_$ri", "${row.offset} ", if row.has_active { st_b3 } else { st_hex_row })
+                                let asc_line = ""
+                                for ci in 0..row.cells.len() {
+                                    let cell = row.cells[ci]
+                                    if ci == 8 {
+                                        v.text("hxg_$ri", " ", st_b0)
+                                    }
+                                    let cst = if cell.tag == 5u8 {
+                                        st_b5
+                                    } else if cell.is_active {
+                                        st_act
+                                    } else if cell.tag == 1u8 {
+                                        st_b1
+                                    } else if cell.tag == 2u8 {
+                                        st_b2
+                                    } else if cell.tag == 3u8 {
+                                        st_b3
+                                    } else if cell.tag == 4u8 {
+                                        st_b4
+                                    } else {
+                                        st_b0
+                                    }
+                                    v.text("hxc_${ri}_$ci", cell.hex, cst)
+                                    asc_line.push(cell.asc)
+                                }
+                                v.text("hxa_$ri", "  |$asc_line|", if row.has_active { st_hl_row } else { st_hex_row })
+                            }
+                        }
+                    }
+                    .Ascii => v.text("asc_body", s.caches.ascii_dump, st_text),
+                    .Fields => {
+                        v.text("fd_1", "packet.id = ${sel_pkt.id}   caplen=${sel_pkt.caplen}   origlen=${sel_pkt.origlen}", st_text)
+                        v.text("fd_2", "frame.span = [${sel_pkt.data_span.start}, ${sel_pkt.data_span.end})", st_text)
+                        v.text("fd_3", "l2.span = [${sel_pkt.l2_span.start}, ${sel_pkt.l2_span.end})  (${sel_pkt.link_proto})", st_text)
+                        v.text("fd_4", "l3.span = [${sel_pkt.l3_span.start}, ${sel_pkt.l3_span.end})  (${sel_pkt.net_proto})", st_text)
+                        v.text("fd_5", "l4.span = [${sel_pkt.l4_span.start}, ${sel_pkt.l4_span.end})  (${sel_pkt.transport_proto})", st_text)
+                        v.text("fd_6", "payload.span = [${sel_pkt.payload_span.start}, ${sel_pkt.payload_span.end})  (${sel_pkt.payload_len} B)", st_text)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_empty_state(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(20.0) })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 18.0 } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 12.5 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.5 } })
+    let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.22)), hover_bg: .Some(c_cyan().with_alpha(0.35)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 5.0, pad: ui.Insets.xy(14.0, 7.0), font: ui.Font { size_pt: 12.0 } })
+    let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font { size_pt: 12.0 } })
+
+    v.col("empty_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(28.0), justify: .Center, align: .Center }) { mut v =>
+        v.col("empty_card", ui.Box { w: .Fixed { pt: 680.0 }, h: .Hug, gap: 12.0, style: st_panel }) { mut v =>
+            v.text("em_t", "No Packet Capture Loaded", st_title)
+            v.text("em_d", "Open any real .pcap/.pcapng file, or start a built-in Windows pktmon live capture (no Npcap required).", st_text)
+            v.row("em_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("em_in", "Capture path", s.open_path_input, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st_field }, { move p => .SetOpenPath(p) })
+                v.button_styled("em_load", "Load", st_btn, .LoadPathInput)
+                v.button_styled("em_browse", "Open Capture...", st_btn, .BrowseCapture)
+                v.button_styled("em_live", "Live Capture", st_btn, .SelectTab(.Capture))
+            }
+            v.text("em_pm", "Built-in pktmon: ${if s.pktmon_available { "ready" } else { "missing" }}  •  Admin elevated: ${s.is_elevated}  •  Npcap: ${if s.npcap_available { "available" } else { "not installed" }}", st_muted)
+            if s.status_msg.len() > 0 {
+                v.text("em_st", s.status_msg, st_muted)
+            }
+        }
+    }
+}
+
+priv fn draw_analysis_tab(s: AppState, mut v: ui.View<Msg>) {
+    if !s.has_capture {
+        draw_empty_state(s, mut v)
+        return
+    }
+
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(8.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(7.0) })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 } })
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font { size_pt: 10.5 } })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font { size_pt: 10.5 } })
+    let st_ev_row = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.14)), border: .Some(c_red().with_alpha(0.65)), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font { size_pt: 11.0, tabular_digits: true } })
+    let st_pkt_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font { size_pt: 11.0, tabular_digits: true } })
+    let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font { size_pt: 11.0 } })
+
+    let hosts = s.caches.hosts
+    let proto_stats = s.caches.protos
+    let health = s.caches.health
+    let total_p = if health.total_packets > 0 { health.total_packets.to_f32() } else { 1.0 }
+    let h_ok = (health.normal_packets.to_f32() * 100.0) / total_p
+    let h_wn = (health.warn_packets.to_f32() * 100.0) / total_p
+    let h_bd = (health.anomaly_packets.to_f32() * 100.0) / total_p
+    let buckets = s.caches.timeline
+    let max_bucket = s.caches.timeline_max
+    let filtered = s.caches.filtered
+    let sel_idx: u64 = 0
+    if s.selected_packet > 0 && s.selected_packet <= s.report.packets.len() {
+        sel_idx = s.selected_packet - 1
+    }
+    let topo = s.caches.topo_mini
+
+    v.row("main", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.col("sidebar", ui.Box { w: .Fixed { pt: 230.0 }, h: .Fill, gap: 6.0, style: st_panel }) { mut v =>
+            v.text("nav_hdr", "PROTOCOLS", st_muted)
+            v.row("pf_r1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.button_styled("pf_0", "All", if s.proto_filter == 0u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(0u8))
+                v.button_styled("pf_1", "TCP", if s.proto_filter == 1u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(1u8))
+                v.button_styled("pf_2", "UDP", if s.proto_filter == 2u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(2u8))
+            }
+            v.row("pf_r2", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                v.button_styled("pf_3", "DNS", if s.proto_filter == 3u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(3u8))
+                v.button_styled("pf_4", "TLS", if s.proto_filter == 4u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(4u8))
+                v.button_styled("pf_5", "HTTP", if s.proto_filter == 5u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(5u8))
+                v.button_styled("pf_6", "ARP", if s.proto_filter == 6u8 { st_tab_on } else { st_tab }, .SelectProtoFilter(6u8))
+            }
+
+            v.text("flt_hdr", "FILTER (IP / PORT / INFO)", st_muted)
+            v.field("flt_input", "Filter", s.filter_text, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st_field }, { move txt => .SetFilterText(txt) })
+            if s.proto_filter != 0u8 || s.flow_filter > 0 || s.filter_text.len() > 0 {
+                v.button_styled("clr_flt", "Clear Active Filters", st_tab, .ClearFilters)
+            }
+
+            v.text("tt_hdr", "TOP TALKERS (${hosts.len()})", st_muted)
+            let tt_cap = if hosts.len() < 4 { hosts.len() } else { 4 }
+            for ti in 0..tt_cap {
+                let h = hosts[ti]
+                v.button_styled("tt_$ti", "${h.ip}  (${fmt_bytes(h.total_bytes)})", st_tab, .FilterByHost(h.ip.clone()))
+            }
+
+            v.text("flw_hdr", "CONVERSATIONS (${s.report.flows.len()})", st_muted)
+            v.scroll("flw_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                for f in s.report.flows {
+                    v.button_styled("fl_${f.id}", "${f.protocol}  ${f.endpoint_a} ↔ ${f.endpoint_b} (${f.packets})", if s.flow_filter == f.id { st_tab_on } else { st_card }, .SelectFlowFilter(f.id))
+                }
+            }
+        }
+
+        v.col("center", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
+            v.row("topo_row", ui.Box { w: .Fill, h: .Fixed { pt: 205.0 }, gap: 8.0, style: st_panel }) { mut v =>
+                v.col("topo_wrap", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                    v.row("cv_sw_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        v.button_styled("cv_topo", "Topology", if s.center_view == .Topology { st_tab_on } else { st_tab }, .SelectCenterView(.Topology))
+                        v.button_styled("cv_seq", "Sequence (TCP)", if s.center_view == .SequenceTcp { st_tab_on } else { st_tab }, .SelectCenterView(.SequenceTcp))
+                        v.text("topo_lbl", if s.center_view == .Topology { "${hosts.len()} hosts, ${s.report.flows.len()} flows — click host label to filter" } else { "TCP Seq/ACK ladder — click row to inspect packet" }, st_muted)
+                    }
+                    if s.center_view == .Topology {
+                        draw_topo_with_labels("top_mini", 520.0, 168.0, topo, mut v)
+                    } else {
+                        draw_tcp_sequence_view(s, mut v)
+                    }
+                }
+                v.col("hud_col", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill, gap: 6.0 }) { mut v =>
+                    v.col("hud_health", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                        v.text("hh_t", "Flow Health  (${health.normal_packets}/${health.total_packets} OK)", st_text)
+                        v.canvas_static("donut", ui.Size { w: 175.0, h: 52.0 }) { mut c =>
+                            let ct = ui.canvas.Pt.new(28.0, 26.0)
+                            let a_ok = (h_ok / 100.0) * 6.283185
+                            let a_wn = (h_wn / 100.0) * 6.283185
+                            let a_bd = (h_bd / 100.0) * 6.283185
+                            c.arc(ct, 20.0, 0.0, 6.283185, ui.canvas.StrokeStyle { width: 6.0, ink: c_border() })
+                            if a_ok > 0.01 { c.arc(ct, 20.0, -1.57, -1.57 + a_ok, ui.canvas.StrokeStyle { width: 6.0, ink: c_green() }) }
+                            if a_wn > 0.01 { c.arc(ct, 20.0, -1.57 + a_ok, -1.57 + a_ok + a_wn, ui.canvas.StrokeStyle { width: 6.0, ink: c_amber() }) }
+                            if a_bd > 0.01 { c.arc(ct, 20.0, -1.57 + a_ok + a_wn, -1.57 + a_ok + a_wn + a_bd, ui.canvas.StrokeStyle { width: 6.0, ink: c_red() }) }
+                            let bx: f32 = 62.0
+                            let bw: f32 = 102.0
+                            c.line(ui.canvas.Pt.new(bx, 12.0), ui.canvas.Pt.new(bx + bw * (h_ok / 100.0), 12.0), ui.canvas.StrokeStyle { width: 5.0, ink: c_green() })
+                            c.line(ui.canvas.Pt.new(bx, 26.0), ui.canvas.Pt.new(bx + bw * (h_wn / 100.0), 26.0), ui.canvas.StrokeStyle { width: 5.0, ink: c_amber() })
+                            c.line(ui.canvas.Pt.new(bx, 40.0), ui.canvas.Pt.new(bx + bw * (h_bd / 100.0), 40.0), ui.canvas.StrokeStyle { width: 5.0, ink: c_red() })
+                        }
+                    }
+                    v.col("hud_proto", ui.Box { w: .Fill, h: .Fill, gap: 2.0, style: st_card }) { mut v =>
+                        v.text("hp_t", "Protocols (by bytes)", st_text)
+                        let p_cap = if proto_stats.len() < 4 { proto_stats.len() } else { 4 }
+                        for pi in 0..p_cap {
+                            let ps = proto_stats[pi]
+                            v.text("pb_$pi", "${ps.name}  ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}% (${fmt_bytes(ps.bytes)})", st_muted)
+                        }
+                    }
+                }
+            }
+
+            v.col("tl_panel", ui.Box { w: .Fill, h: .Fixed { pt: 76.0 }, gap: 2.0, style: st_panel }) { mut v =>
+                v.text("tl_lbl", "Packet / Flow Timeline  (duration: ${fmt_duration(s.report.capture.duration_ns)}, showing ${filtered.len()} / ${s.report.packets.len()})", st_muted)
+                let p_cnt = s.report.packets.len()
+                let sel_pos = if p_cnt > 1 { sel_idx.to_f32() / (p_cnt - 1).to_f32() } else { 0.0 }
+                v.canvas_static("tl_cv", ui.Size { w: 720.0, h: 42.0 }) { mut c =>
+                    let w = c.bounds.w
+                    let h = c.bounds.h
+                    let base_y = h - 4.0
+                    let n = buckets.len()
+                    let step = (w - 16.0) / n.to_f32()
+                    c.line(ui.canvas.Pt.new(8.0, base_y), ui.canvas.Pt.new(w - 8.0, base_y), ui.canvas.StrokeStyle.plain(c_border()))
+                    for i in 0..n {
+                        let bk = buckets[i]
+                        if bk.packet_count == 0 { continue }
+                        let x = 8.0 + i.to_f32() * step + step * 0.5
+                        let bh = 5.0 + (bk.packet_count.to_f32() / max_bucket.to_f32()) * (h - 14.0)
+                        let col = if bk.severity_level >= 2u8 { c_red() } else if bk.severity_level == 1u8 { c_amber() } else { c_cyan().with_alpha(0.75) }
+                        c.line(ui.canvas.Pt.new(x, base_y), ui.canvas.Pt.new(x, base_y - bh), ui.canvas.StrokeStyle { width: if step * 0.6 > 3.0 { step * 0.6 } else { 3.0 }, ink: col })
+                    }
+                    let sx = 8.0 + sel_pos * (w - 16.0)
+                    c.line(ui.canvas.Pt.new(sx, 2.0), ui.canvas.Pt.new(sx, base_y), ui.canvas.StrokeStyle { width: 1.8, ink: c_amber() })
+                }
+            }
+
+            v.col("pkt_panel", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_panel }) { mut v =>
+                v.row("pkt_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    v.text("pkt_hdr", "Packet List (${filtered.len()})  •  Filter: ${proto_filter_name(s.proto_filter)}", st_text)
+                    v.button_styled("pg_up", "Prev", st_tab, .ScrollPackets(-8))
+                    v.button_styled("pg_dn", "Next", st_tab, .ScrollPackets(8))
+                }
+                let total_rows = filtered.len()
+                let first = if s.packet_offset < total_rows { s.packet_offset } else { 0 }
+                let end = if first + 10 < total_rows { first + 10 } else { total_rows }
+                let at = ui.ListAt { first: first, end: end, anchor: first, top: 0.0, sticky: .None, count: total_rows }
+                v.list("pkt_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }, at) { mut v =>
+                    for vi in first..end {
+                        let pidx = filtered[vi]
+                        let p = s.report.packets[pidx]
+                        let proto = packet_proto_label(p)
+                        let is_sel = p.id == s.selected_packet
+                        let is_ev = s.caches.finding_pkts.contains(p.id)
+                        let row_st = if is_sel { st_tab_on } else if is_ev { st_ev_row } else { st_pkt_row }
+                        let badge = if is_ev { "★ " } else { "" }
+                        let flags_s = if p.transport_proto == "TCP" { " [${fmt_tcp_flags(p.tcp_flags)}]" } else { "" }
+                        v.button_styled("pk_${p.id}", "$badge#${p.id}  $proto  ${p.src_ip}:${p.src_port} → ${p.dst_ip}:${p.dst_port}$flags_s  ${p.origlen}B  ${p.info}", row_st, .SelectPacket(p.id))
+                    }
+                }
+            }
+
+            if s.report.packets.len() > 0 {
+                draw_inspector_pane(s, s.report.packets[sel_idx], mut v)
+            }
+        }
+
+        v.col("findings", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, gap: 7.0, style: st_panel }) { mut v =>
+            v.text("f_hdr", "ANALYSIS FINDINGS (${s.report.findings.len()})", st_muted)
+            v.scroll("f_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                for idx in 0..s.report.findings.len() {
+                    let f = s.report.findings[idx]
+                    let sev_col = if f.severity == "High" { c_red() } else if f.severity == "Medium" { c_amber() } else { c_cyan() }
+                    let st_sev = v.style(ui.Style { color: .Some(sev_col), font: ui.Font { size_pt: 10.5 } })
+                    let card_st = if idx == s.selected_finding { st_tab_on } else { st_card }
+                    v.col("fc_$idx", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: card_st }) { mut v =>
+                        v.text("fs_$idx", "${f.severity}  •  ${f.rule_id}", st_sev)
+                        v.text("ft_$idx", f.title, st_text)
+                        v.text("fm_$idx", f.summary, st_muted)
+                        v.text("fe_$idx", "Evidence: ${f.evidence.len()} (click to jump)", st_muted)
+                        v.on_click(.SelectFinding(idx))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let st_root = v.style(ui.Style { bg: .Some(c_bg()), color: .Some(c_text()) })
+    let st_bar = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, pad: ui.Insets.xy(12.0, 7.0) })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 14.0 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 } })
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(9.0, 4.0), font: ui.Font { size_pt: 11.0 } })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(9.0, 4.0), font: ui.Font { size_pt: 11.0 } })
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: st_root }) { mut v =>
+        // Global keyboard navigation
+        v.key(.Up, ui.Mods {}, .StepPacket(-1))
+        v.key(.Down, ui.Mods {}, .StepPacket(1))
+        v.key(.PageUp, ui.Mods {}, .ScrollPackets(-10))
+        v.key(.PageDown, ui.Mods {}, .ScrollPackets(10))
+        v.key(.Escape, ui.Mods {}, .ClearFilters)
+        v.key(.Char { ch: 111u32 }, ui.Mods { ctrl: true }, .BrowseCapture)
+
+        v.row("topbar", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, style: st_bar }) { mut v =>
+            v.text("brand", "ARGUS  |  NETWORK FORENSICS", st_title)
+            v.button_styled("t_ana", "Analysis", if s.active_tab == .Analysis { st_tab_on } else { st_tab }, .SelectTab(.Analysis))
+            v.button_styled("t_cap", "Capture", if s.active_tab == .Capture { st_tab_on } else { st_tab }, .SelectTab(.Capture))
+            v.button_styled("t_flw", "Flows", if s.active_tab == .Flows { st_tab_on } else { st_tab }, .SelectTab(.Flows))
+            v.button_styled("t_pro", "Protocols", if s.active_tab == .Protocols { st_tab_on } else { st_tab }, .SelectTab(.Protocols))
+            v.button_styled("t_top", "Topology", if s.active_tab == .Topology { st_tab_on } else { st_tab }, .SelectTab(.Topology))
+            v.button_styled("t_dgn", "Diagnostics", if s.active_tab == .Diagnostics { st_tab_on } else { st_tab }, .SelectTab(.Diagnostics))
+            v.button_styled("t_dif", "Diff", if s.active_tab == .Diff { st_tab_on } else { st_tab }, .SelectTab(.Diff))
+            v.button_styled("t_ai", "AI Analyze", if s.active_tab == .AiAnalyze { st_tab_on } else { st_tab }, .SelectTab(.AiAnalyze))
+            v.button_styled("t_set", "Settings", if s.active_tab == .Settings { st_tab_on } else { st_tab }, .SelectTab(.Settings))
+            v.button_styled("t_doc", "Docs", if s.active_tab == .Docs { st_tab_on } else { st_tab }, .SelectTab(.Docs))
+            v.button_styled("t_rep", "Reports", if s.active_tab == .Reports { st_tab_on } else { st_tab }, .SelectTab(.Reports))
+            v.button_styled("tb_open", "Open...", st_tab, .BrowseCapture)
+            if s.has_capture {
+                v.button_styled("replay", if s.replay_active { "Pause" } else { "Replay" }, if s.replay_active { st_tab_on } else { st_tab }, .ToggleReplay)
+            }
+            v.text("src_meta", "${s.source_label}  •  ${s.report.capture.packet_count} pkts  •  ${s.report.flows.len()} flows  •  ${fmt_bytes(s.report.capture.total_bytes)}", st_muted)
+        }
+
+        match s.active_tab {
+            .Analysis => draw_analysis_tab(s, mut v),
+            .Capture => draw_capture_tab(s, mut v),
+            .Flows => draw_flows_tab(s, mut v),
+            .Protocols => draw_protocols_tab(s, s.caches.protos, mut v),
+            .Topology => draw_topology_tab(s, mut v),
+            .Diagnostics => draw_diagnostics_tab(s, mut v),
+            .Diff => draw_diff_tab(s, mut v),
+            .AiAnalyze => draw_ai_tab(s, mut v),
+            .Settings => draw_settings_tab(s, mut v),
+            .Docs => draw_docs_tab(s, mut v),
+            .Reports => draw_reports_tab(s, mut v),
+        }
+
+        v.row("status", ui.Box { w: .Fill, h: .Hug, gap: 16.0, style: st_bar }) { mut v =>
+            v.text("sb_ok", "Engine ${s.report.engine_version}  •  Rule Set ${s.report.rule_set_version}", st_muted)
+            v.text("sb_fmt", if s.has_capture { "Format: ${s.report.capture.format}  •  Packet #${s.selected_packet}/${s.report.packets.len()}  •  Findings: ${s.report.findings.len()}" } else { if s.pktmon_recording { "RECORDING (pktmon active)" } else { "No capture loaded" } }, st_muted)
+            if s.status_msg.len() > 0 {
+                v.text("sb_msg", s.status_msg, st_muted)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, argus_capture.NativePcap, argus_ai.AiNative } {
+        let (ai_cfg, ai_sec) = argus_ai.load_ai_settings()
+        let state = AppState { report: argus_core.empty_report(), caches: empty_caches(), ai_config: ai_cfg, ai_secrets: ai_sec }
+        init_pktmon_paths(mut state)
+        refresh_pktmon_state(mut state)
+        refresh_capture_devices(mut state)
+
+        let args = std.os.args()
+        if args.len() > 0 {
+            load_capture_from_path(mut state, args[0].clone())
+        }
+
+        provide { ui.WindowHost } {
+            ui.app.run(
+                "ARGUS — Network Forensics & Intelligence",
+                1380.0,
+                840.0,
+                move state,
+                draw,
+                { (mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> () =>
+                    match move msg {
+                        .SelectTab(t) => s.active_tab = t,
+                        .SelectCenterView(cv) => s.center_view = cv,
+                        .SelectDetailTab(dt) => s.detail_tab = dt,
+                        .SelectByteTab(bt) => s.byte_tab = bt,
+                        .SelectLayer(ly) => {
+                            s.hl_layer = ly
+                            s.has_evidence_hl = false
+                            rebuild_inspector_cache(mut s)
+                        }
+                        .SelectProtoFilter(code) => {
+                            s.proto_filter = code
+                            s.packet_offset = 0
+                            rebuild_filter_cache(mut s)
+                        }
+                        .SelectFlowFilter(fid) => {
+                            s.flow_filter = if s.flow_filter == fid { 0 } else { fid }
+                            s.packet_offset = 0
+                            rebuild_filter_cache(mut s)
+                        }
+                        .InspectFlow(fid) => {
+                            s.flow_filter = fid
+                            s.packet_offset = 0
+                            s.active_tab = .Analysis
+                            rebuild_filter_cache(mut s)
+                        }
+                        .FilterByHost(ip) => {
+                            s.filter_text = ip
+                            s.packet_offset = 0
+                            s.active_tab = .Analysis
+                            rebuild_filter_cache(mut s)
+                        }
+                        .SetFilterText(txt) => {
+                            s.filter_text = txt
+                            s.packet_offset = 0
+                            rebuild_filter_cache(mut s)
+                        }
+                        .SetOpenPath(p) => s.open_path_input = p,
+                        .SetKeylogPath(p) => s.keylog_path_input = p,
+                        .ApplyKeylog => {
+                            let kp = s.keylog_path_input.trim()
+                            if kp.len() == 0 {
+                                s.keylog_text = ""
+                                s.status_msg = "Cleared TLS keylog."
+                            } else {
+                                try {
+                                    s.keylog_text = std.sys.Fs.read_text(kp)?
+                                    if s.has_capture {
+                                        let report = argus_core.analyze_capture_with_keylog(s.capture_bytes, s.keylog_text)?
+                                        let json = try { argus_core.report_to_json(report)? } catch { std.json.Bad { .. } => "(json error)" }
+                                        s.report = report
+                                        s.json_preview = json
+                                        rebuild_capture_caches(mut s)
+                                        s.status_msg = "Applied keylog -> decrypted ${s.report.decrypted_tls_records.len()} TLS 1.3 record(s)"
+                                    } else {
+                                        s.status_msg = "Keylog loaded (will apply when a capture is opened)."
+                                    }
+                                } catch {
+                                    std.sys.IoError { .. } => s.status_msg = "Failed to read keylog '$kp'"
+                                    std.Malformed { .. } => s.status_msg = "Invalid keylog or capture format"
+                                }
+                            }
+                        }
+                        .SetPktmonOutPath(p) => s.pktmon_out_path = p,
+                        .LoadPathInput => load_capture_from_path(mut s, s.open_path_input.clone()),
+                        .BrowseCapture => {
+                            if argus_capture.pick_capture_file() is .Some(picked) {
+                                load_capture_from_path(mut s, picked)
+                            }
+                        }
+                        .BrowseCompare => {
+                            if !s.has_capture {
+                                s.status_msg = "Load baseline capture (A) first before diffing."
+                            } else if argus_capture.pick_capture_file() is .Some(bpath) {
+                                try {
+                                    let raw_b = std.sys.Fs.read(bpath)?
+                                    let rep_b = argus_core.analyze_capture_with_keylog(raw_b, s.keylog_text)?
+                                    let d = argus_core.diff_reports(s.report, rep_b)
+                                    s.has_diff = true
+                                    s.diff_source_b = bpath
+                                    s.diff_result = .Some(d)
+                                    s.active_tab = .Diff
+                                    s.status_msg = "Computed capture diff against ${s.diff_source_b}"
+                                } catch {
+                                    std.sys.IoError { .. } => s.status_msg = "Failed to read comparison capture '$bpath'"
+                                    std.Malformed { at } => s.status_msg = "Invalid PCAP/PCAPNG in comparison capture at offset $at"
+                                }
+                            }
+                        }
+                        .RefreshDevices => {
+                            refresh_capture_devices(mut s)
+                            s.status_msg = "Refreshed capture devices (${s.devices.len()} found)"
+                        }
+                        .RefreshPktmon => {
+                            refresh_pktmon_state(mut s)
+                            s.status_msg = "Refreshed pktmon status (elevated: ${s.is_elevated})"
+                        }
+                        .StartPktmon => {
+                            let rc = argus_capture.pktmon_start(s.pktmon_etl_path, 0i32)
+                            if rc == 0i32 {
+                                s.pktmon_recording = true
+                                s.status_msg = "pktmon capture started -> ${s.pktmon_etl_path}"
+                            } else {
+                                s.status_msg = argus_capture.pktmon_error_text(rc)
+                            }
+                            refresh_pktmon_state(mut s)
+                        }
+                        .StopAndLoadPktmon => {
+                            let stop_rc = argus_capture.pktmon_stop()
+                            s.pktmon_recording = false
+                            if stop_rc != 0i32 {
+                                s.status_msg = argus_capture.pktmon_error_text(stop_rc)
+                                refresh_pktmon_state(mut s)
+                            } else {
+                                let out_p = s.pktmon_out_path.trim()
+                                let conv_rc = argus_capture.pktmon_etl2pcap(s.pktmon_etl_path, out_p)
+                                refresh_pktmon_state(mut s)
+                                if conv_rc == 0i32 {
+                                    load_capture_from_path(mut s, out_p)
+                                } else {
+                                    s.status_msg = "pktmon etl2pcap failed: ${argus_capture.pktmon_error_text(conv_rc)}"
+                                }
+                            }
+                        }
+                        .StopPktmonOnly => {
+                            let stop_rc = argus_capture.pktmon_stop()
+                            s.pktmon_recording = false
+                            s.status_msg = if stop_rc == 0i32 { "pktmon capture stopped" } else { argus_capture.pktmon_error_text(stop_rc) }
+                            refresh_pktmon_state(mut s)
+                        }
+                        .ExportReport => {
+                            if !s.has_capture {
+                                s.status_msg = "Load a capture before exporting a report."
+                            } else if argus_capture.pick_save_report_file() is .Some(out_path) {
+                                try {
+                                    let full_json = argus_core.report_to_json(s.report)?
+                                    std.sys.write_text(out_path, full_json)?
+                                    s.status_msg = "Exported deterministic JSON report to $out_path"
+                                } catch {
+                                    std.json.Bad { .. } => s.status_msg = "Failed to serialize JSON report"
+                                    std.sys.IoError { .. } => s.status_msg = "Failed to write report file to $out_path"
+                                }
+                            }
+                        }
+                        .ClearFilters => {
+                            s.proto_filter = 0u8
+                            s.flow_filter = 0
+                            s.filter_text = ""
+                            s.packet_offset = 0
+                            rebuild_filter_cache(mut s)
+                        }
+                        .SelectAiProvider(p) => {
+                            s.ai_config.active_provider = argus_ai.provider_to_slug(p)
+                            s.ai_error = ""
+                        }
+                        .ToggleAiRedact => s.ai_config.redact_cloud = !s.ai_config.redact_cloud,
+                        .SetAiQuestion(q) => s.ai_question = q,
+                        .AiClearOutput => {
+                            let old_id: u64 = if s.ai_pending_job is .Some(h) { h.id } else { 0 }
+                            if old_id > 0 {
+                                argus_ai.cancel_chat_async(old_id)
+                                s.ai_pending_job = .None
+                            }
+                            s.ai_md_blocks = []
+                            s.ai_last_meta = ""
+                            s.ai_error = ""
+                        }
+                        .AiCancel => {
+                            let old_id: u64 = if s.ai_pending_job is .Some(h) { h.id } else { 0 }
+                            if old_id > 0 {
+                                argus_ai.cancel_chat_async(old_id)
+                                s.ai_pending_job = .None
+                                s.ai_error = "Request cancelled."
+                                s.ai_last_meta = ""
+                            }
+                        }
+                        .AiPollTick => {
+                            let cur_job: Option<argus_ai.AiJobHandle> = if s.ai_pending_job is .Some(h) { .Some(h.clone()) } else { .None }
+                            if cur_job is .Some(h) {
+                                match argus_ai.poll_chat_async(h) {
+                                    .Pending => cmds.after(std.time.millis(120), .AiPollTick),
+                                    .Done(resp) => {
+                                        s.ai_pending_job = .None
+                                        if resp.ok {
+                                            s.ai_error = ""
+                                            s.ai_last_meta = "${resp.provider_name} / ${resp.model} (${h.label})"
+                                            s.ai_md_blocks = argus_ai.parse_markdown(resp.markdown)
+                                            s.status_msg = "AI explanation ready (${resp.provider_name})"
+                                        } else {
+                                            s.ai_error = resp.error_message
+                                            s.ai_last_meta = "${resp.provider_name} / ${resp.model} (failed)"
+                                        }
+                                    }
+                                    .Missing => {
+                                        s.ai_pending_job = .None
+                                        s.ai_error = "Background AI worker handle was lost."
+                                    }
+                                }
+                            }
+                        }
+                        .AiExplainCapture => {
+                            if !s.has_capture {
+                                s.ai_error = "Load a capture before running AI Analyze."
+                            } else {
+                                let old_id: u64 = if s.ai_pending_job is .Some(prev) { prev.id } else { 0 }
+                                if old_id > 0 {
+                                    argus_ai.cancel_chat_async(old_id)
+                                    s.ai_pending_job = .None
+                                }
+                                let p = argus_ai.provider_from_slug(s.ai_config.active_provider)
+                                let redact = s.ai_config.redact_cloud && !argus_ai.provider_is_local(p)
+                                match argus_ai.explain_capture_async(s.ai_config, s.ai_secrets, p, s.report, redact) {
+                                    .Ok(h) => {
+                                        s.ai_error = ""
+                                        s.ai_last_meta = "${h.provider_name} / ${h.model} (${h.label})"
+                                        s.ai_pending_job = .Some(h)
+                                        s.status_msg = "AI request dispatched in background..."
+                                        cmds.after(std.time.millis(120), .AiPollTick)
+                                    }
+                                    .Err(e) => s.ai_error = e,
+                                }
+                            }
+                        }
+                        .AiExplainFinding => {
+                            if !s.has_capture {
+                                s.ai_error = "Load a capture first."
+                            } else {
+                                let old_id: u64 = if s.ai_pending_job is .Some(prev) { prev.id } else { 0 }
+                                if old_id > 0 {
+                                    argus_ai.cancel_chat_async(old_id)
+                                    s.ai_pending_job = .None
+                                }
+                                let p = argus_ai.provider_from_slug(s.ai_config.active_provider)
+                                let redact = s.ai_config.redact_cloud && !argus_ai.provider_is_local(p)
+                                match argus_ai.explain_finding_async(s.ai_config, s.ai_secrets, p, s.report, s.selected_finding, redact) {
+                                    .Ok(h) => {
+                                        s.ai_error = ""
+                                        s.ai_last_meta = "${h.provider_name} / ${h.model} (${h.label})"
+                                        s.ai_pending_job = .Some(h)
+                                        s.status_msg = "AI finding analysis dispatched in background..."
+                                        cmds.after(std.time.millis(120), .AiPollTick)
+                                    }
+                                    .Err(e) => s.ai_error = e,
+                                }
+                            }
+                        }
+                        .AiAskQuestion => {
+                            if !s.has_capture {
+                                s.ai_error = "Load a capture first."
+                            } else {
+                                let old_id: u64 = if s.ai_pending_job is .Some(prev) { prev.id } else { 0 }
+                                if old_id > 0 {
+                                    argus_ai.cancel_chat_async(old_id)
+                                    s.ai_pending_job = .None
+                                }
+                                let p = argus_ai.provider_from_slug(s.ai_config.active_provider)
+                                let redact = s.ai_config.redact_cloud && !argus_ai.provider_is_local(p)
+                                match argus_ai.ask_question_async(s.ai_config, s.ai_secrets, p, s.report, s.ai_question, redact) {
+                                    .Ok(h) => {
+                                        s.ai_error = ""
+                                        s.ai_last_meta = "${h.provider_name} / ${h.model} (${h.label})"
+                                        s.ai_pending_job = .Some(h)
+                                        s.status_msg = "AI Q&A dispatched in background..."
+                                        cmds.after(std.time.millis(120), .AiPollTick)
+                                    }
+                                    .Err(e) => s.ai_error = e,
+                                }
+                            }
+                        }
+                        .SelectDocSection(ds) => s.doc_section = ds,
+                        .ToggleRevealKey(p) => {
+                            match p {
+                                .OpenAI => s.reveal_openai = !s.reveal_openai,
+                                .OpenRouter => s.reveal_openrouter = !s.reveal_openrouter,
+                                .DeepSeek => s.reveal_deepseek = !s.reveal_deepseek,
+                                .Gemini => s.reveal_gemini = !s.reveal_gemini,
+                                .Ollama => s.reveal_ollama = !s.reveal_ollama,
+                            }
+                        }
+                        .SetProviderKey(p, val) => argus_ai.set_provider_key(mut s.ai_secrets, p, val),
+                        .SetProviderEndpoint(p, val) => argus_ai.set_provider_endpoint(mut s.ai_config, p, val),
+                        .SetProviderModel(p, val) => argus_ai.set_provider_model(mut s.ai_config, p, val),
+                        .SaveAiSettings => s.status_msg = argus_ai.save_ai_settings(s.ai_config, s.ai_secrets),
+                        .ClearAiSecrets => {
+                            let (cleared, msg) = argus_ai.clear_saved_secrets()
+                            s.ai_secrets = cleared
+                            s.status_msg = msg
+                        }
+                        .SelectPacket(id) => {
+                            s.selected_packet = id
+                            s.has_evidence_hl = false
+                            if s.hl_layer == .Evidence { s.hl_layer = .L4 }
+                            rebuild_inspector_cache(mut s)
+                        }
+                        .StepPacket(delta) => {
+                            let total = s.caches.filtered.len()
+                            if total > 0 {
+                                let cur_vi: u64 = 0
+                                for vi in 0..total {
+                                    if s.report.packets[s.caches.filtered[vi]].id == s.selected_packet {
+                                        cur_vi = vi
+                                        break
+                                    }
+                                }
+                                let next_vi = if delta < 0 {
+                                    if cur_vi > 0 { cur_vi - 1 } else { 0 }
+                                } else {
+                                    if cur_vi + 1 < total { cur_vi + 1 } else { total - 1 }
+                                }
+                                s.selected_packet = s.report.packets[s.caches.filtered[next_vi]].id
+                                s.has_evidence_hl = false
+                                if s.hl_layer == .Evidence { s.hl_layer = .L4 }
+                                ensure_selected_visible(mut s)
+                                rebuild_inspector_cache(mut s)
+                            }
+                        }
+                        .SelectFinding(ix) => {
+                            s.selected_finding = ix
+                            rebuild_finding_cache(mut s)
+                            if ix < s.report.findings.len() {
+                                let f = s.report.findings[ix]
+                                if f.evidence.len() > 0 {
+                                    let ev = f.evidence[0]
+                                    s.selected_packet = ev.packet_id
+                                    s.evidence_hl = ev.span
+                                    s.has_evidence_hl = true
+                                    s.hl_layer = .Evidence
+                                    ensure_selected_visible(mut s)
+                                }
+                            }
+                            rebuild_inspector_cache(mut s)
+                        }
+                        .JumpToEvidence(fi, ei) => {
+                            if fi < s.report.findings.len() {
+                                let f = s.report.findings[fi]
+                                if ei < f.evidence.len() {
+                                    let ev = f.evidence[ei]
+                                    s.selected_finding = fi
+                                    s.selected_packet = ev.packet_id
+                                    s.evidence_hl = ev.span
+                                    s.has_evidence_hl = true
+                                    s.hl_layer = .Evidence
+                                    s.active_tab = .Analysis
+                                    rebuild_finding_cache(mut s)
+                                    ensure_selected_visible(mut s)
+                                    rebuild_inspector_cache(mut s)
+                                }
+                            }
+                        }
+                        .ToggleReplay => {
+                            s.replay_active = !s.replay_active
+                            if s.replay_active && s.report.packets.len() > 0 {
+                                cmds.after(std.time.millis(250), .ReplayTick)
+                            }
+                        }
+                        .ReplayTick => {
+                            if s.replay_active && s.report.packets.len() > 0 {
+                                let next = s.selected_packet + 1
+                                if next <= s.report.packets.len() {
+                                    s.selected_packet = next
+                                    ensure_selected_visible(mut s)
+                                    rebuild_inspector_cache(mut s)
+                                    cmds.after(std.time.millis(250), .ReplayTick)
+                                } else {
+                                    s.replay_active = false
+                                }
+                            }
+                        }
+                        .ScrollPackets(delta) => {
+                            if delta < 0 {
+                                let d = (0 - delta).to_u64()
+                                s.packet_offset = if s.packet_offset > d { s.packet_offset - d } else { 0 }
+                            } else {
+                                let next = s.packet_offset + delta.to_u64()
+                                if next < s.caches.filtered.len() {
+                                    s.packet_offset = next
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        }
+    }
+}

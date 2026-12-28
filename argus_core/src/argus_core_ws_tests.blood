@@ -1,0 +1,64 @@
+namespace argus_core
+
+priv fn build_ws_frame(fin: bool, rsv: u8, opcode: u8, mask: bool, mask_key: [u8; 4], payload: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let b0: u8 = (if fin { 0x80u8 } else { 0u8 }) | ((rsv & 0x07u8) << 4) | (opcode & 0x0fu8)
+    let b1: u8 = (if mask { 0x80u8 } else { 0u8 }) | payload.len().to_u8()
+    b.push_byte(b0)
+    b.push_byte(b1)
+    if mask {
+        b.push_bytes(mask_key)
+        for i in 0..payload.len() {
+            b.push_byte(payload[i] ^ mask_key[i % 4])
+        }
+    } else {
+        b.push_bytes(payload)
+    }
+    b.into_vec()
+}
+
+test "websocket upgrade unmask text close error and unmasked client rule" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    let cli: [u8; 4] = [10, 0, 1, 24]
+    let srv: [u8; 4] = [198, 51, 100, 42]
+
+    let up_req = b"GET /ws HTTP/1.1\r\nHost: ws.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: json.v1\r\n\r\n"
+    let up_resp = b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Protocol: json.v1\r\n\r\n"
+
+    let mk: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+    let cli_txt = build_ws_frame(true, 0u8, 1u8, true, mk, b"hello-ws")
+    // Unmasked client frame violates RFC 6455 §5.1
+    let cli_bad = build_ws_frame(true, 0u8, 1u8, false, mk, b"oops")
+    // Server close frame with status 1011 (internal_error)
+    let srv_close = build_ws_frame(true, 0u8, 8u8, false, mk, [0x03, 0xf3, 0x62, 0x6f, 0x6f, 0x6d])
+
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 53000u16, 8080u16, 1u32, 0u32, 0x18u8, up_req))
+    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 8080u16, 53000u16, 1u32, 1u32, 0x18u8, up_resp))
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 53000u16, 8080u16, 120u32, 100u32, 0x18u8, cli_txt))
+    push_pcapng_epb_le(mut b, 0u32, 1030000, build_eth_ipv4_tcp_ips(cli, srv, 53000u16, 8080u16, 140u32, 100u32, 0x18u8, cli_bad))
+    push_pcapng_epb_le(mut b, 0u32, 1040000, build_eth_ipv4_tcp_ips(srv, cli, 8080u16, 53000u16, 100u32, 150u32, 0x18u8, srv_close))
+
+    let r = analyze_capture(b.view_of())?
+    assert r.ws_sessions.len() == 1
+    let ws = r.ws_sessions[0]
+    assert ws.handshake_complete
+    assert ws.subprotocol == "json.v1"
+    assert ws.total_frames == 3
+    assert ws.text_frames == 2
+    assert ws.close_frames == 1
+    assert ws.unmasked_client_frames == 1
+    assert ws.last_close_code == 1011u16
+    assert ws.last_close_reason == "boom"
+    assert ws.frames[0].preview == "hello-ws"
+
+    let saw_unmask = false
+    let saw_close = false
+    for f in r.findings {
+        if f.rule_id == "RULE-WS-UNMASKED-CLIENT" { saw_unmask = true }
+        if f.rule_id == "RULE-WS-CLOSE-ERROR" { saw_close = true }
+    }
+    assert saw_unmask
+    assert saw_close
+}

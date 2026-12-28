@@ -1,0 +1,393 @@
+namespace argus_ui
+
+priv fn fmt_bytes(b: u64) -> str {
+    if b >= 1048576 {
+        "${b / 1048576}.${((b % 1048576) * 10) / 1048576} MiB"
+    } else if b >= 1024 {
+        "${b / 1024}.${((b % 1024) * 10) / 1024} KiB"
+    } else {
+        "$b B"
+    }
+}
+
+priv fn fmt_duration(ns: u64) -> str {
+    if ns == 0 {
+        "0 ms"
+    } else if ns >= 1000000000 {
+        "${ns / 1000000000}.${((ns % 1000000000) / 1000000)} s"
+    } else if ns >= 1000000 {
+        "${ns / 1000000}.${((ns % 1000000) / 10000)} ms"
+    } else if ns >= 1000 {
+        "${ns / 1000} us"
+    } else {
+        "$ns ns"
+    }
+}
+
+/// Render the `Capture` tab: real Npcap status, enumerated interfaces, and real file loader.
+pub fn draw_capture_tab(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(12.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(9.0) })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+    let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.32)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font { size_pt: 11.5 } })
+    let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(8.0, 5.0), font: ui.Font { size_pt: 11.5 } })
+
+    v.col("cap_root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        // Offline Capture Loader
+        v.col("cap_open_box", ui.Box { w: .Fill, h: .Hug, gap: 8.0, style: st_panel }) { mut v =>
+            v.text("co_hdr", "OPEN OFFLINE CAPTURE (.pcap / .pcapng)", st_title)
+            v.row("co_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("co_input", "Capture path", s.open_path_input, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st_field }, { move p => .SetOpenPath(p) })
+                v.button_styled("co_load", "Load Path", st_btn, .LoadPathInput)
+                v.button_styled("co_browse", "Browse...", st_btn, .BrowseCapture)
+            }
+            if s.status_msg.len() > 0 {
+                v.text("co_status", s.status_msg, st_muted)
+            }
+            v.row("kl_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("kl_in", "SSLKEYLOGFILE (optional)", s.keylog_path_input, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st_field }, { move p => .SetKeylogPath(p) })
+                v.button_styled("kl_load", "Apply Keylog", st_btn, .ApplyKeylog)
+            }
+            v.text("kl_note", "Optional TLS 1.3 keylog decryption uses Blood std.crypto (experimental, unaudited) — for lab captures only.", st_muted)
+        }
+
+        // Capture Metadata
+        v.col("cap_meta_box", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: st_panel }) { mut v =>
+            v.text("cm_hdr", "LOADED CAPTURE METADATA", st_title)
+            if s.has_capture {
+                let m = s.report.capture
+                v.text("cm_1", "Source: ${s.source_label}", st_text)
+                v.text("cm_2", "Format: ${m.format} v${m.version_major}.${m.version_minor}  •  Byte order: ${m.byte_order}  •  Timestamp res: ${m.ts_resolution}", st_text)
+                v.text("cm_3", "Size: ${fmt_bytes(m.total_bytes)}  •  Packets: ${m.packet_count}  •  Duration: ${fmt_duration(m.duration_ns)}  •  Snaplen: ${m.snaplen}  •  Linktype: ${m.linktype}  •  Warnings: ${m.parse_warnings}", st_muted)
+            } else {
+                v.text("cm_none", "No capture loaded yet. Use Browse... or enter a path above.", st_muted)
+            }
+        }
+
+        // Built-in Windows pktmon Live Capture (zero driver, zero license)
+        v.col("cap_pm_box", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: st_panel }) { mut v =>
+            v.row("pm_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.text("pm_hdr", "WINDOWS BUILT-IN LIVE CAPTURE (pktmon — No Npcap Required)", st_title)
+                v.button_styled("pm_ref", "Refresh Status", st_btn, .RefreshPktmon)
+            }
+            v.text("pm_meta", "pktmon.exe available: ${s.pktmon_available}  •  Elevated (Admin): ${s.is_elevated}  •  Recording: ${s.pktmon_recording}", st_text)
+            v.row("pm_path_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("pm_out_in", "Output .pcapng", s.pktmon_out_path, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st_field }, { move p => .SetPktmonOutPath(p) })
+                if !s.pktmon_recording {
+                    v.button_styled("pm_start", "Start Capture", st_btn, .StartPktmon)
+                } else {
+                    v.button_styled("pm_stop_load", "Stop & Analyze", st_btn, .StopAndLoadPktmon)
+                    v.button_styled("pm_stop_only", "Stop Only", st_btn, .StopPktmonOnly)
+                }
+            }
+            if !s.is_elevated {
+                v.col("pm_priv_note", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                    v.text("pm_pn_1", "Live capture requires Administrator privileges on Windows.", st_text)
+                    v.text("pm_pn_2", "Relaunch argus_ui.exe from an elevated PowerShell/Terminal to start & stop pktmon captures directly.", st_muted)
+                }
+            }
+            if s.pktmon_status_text.len() > 0 {
+                v.col("pm_st_box", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                    v.text("pm_st_lbl", "pktmon status:", st_muted)
+                    v.text("pm_st_val", s.pktmon_status_text, st_text)
+                }
+            }
+        }
+
+        // Optional Npcap Live Capture Interfaces (third-party, user-installed)
+        v.col("cap_live_box", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: st_panel }) { mut v =>
+            v.row("cl_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                v.text("cl_hdr", "OPTIONAL NPCAP ADAPTERS (user-installed)", st_title)
+                v.button_styled("cl_refresh", "Refresh Devices", st_btn, .RefreshDevices)
+            }
+            v.text("cl_ver", "Npcap available: ${s.npcap_available}  •  Library: ${s.npcap_version}", st_text)
+            if !s.npcap_available {
+                v.col("cl_hint", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_card }) { mut v =>
+                    v.text("cl_h1", "Npcap runtime (wpcap.dll) is not installed on this system.", st_text)
+                    v.text("cl_h2", "Offline analysis and pktmon capture above require no third-party drivers. Install Npcap separately (https://npcap.com) only if you need libpcap adapter enumeration.", st_muted)
+                }
+            } else {
+                v.scroll("cl_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                    if s.devices.len() == 0 {
+                        v.text("cl_empty", "No capture interfaces reported by Npcap (check privileges).", st_muted)
+                    }
+                    for i in 0..s.devices.len() {
+                        let d = s.devices[i]
+                        v.col("dev_$i", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                            v.text("dn_$i", d.name, st_text)
+                            v.text("dd_$i", d.description, st_muted)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Render the `Flows` tab: full dynamic flow table with click-to-inspect in Analysis.
+pub fn draw_flows_tab(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, color: .Some(c_text()), pad: ui.Insets.xy(10.0, 6.0), font: ui.Font { size_pt: 11.0, tabular_digits: true } })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+
+    v.col("flw_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
+        v.text("ft_hdr", "CONVERSATIONS & FLOWS (${s.report.flows.len()})  —  click any flow to filter & inspect in Analysis", st_title)
+        if s.report.flows.len() == 0 {
+            v.text("ft_empty", "No flows loaded.", st_muted)
+        }
+        v.scroll("ft_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+            for f in s.report.flows {
+                let dur = if f.last_ts_ns >= f.first_ts_ns { f.last_ts_ns - f.first_ts_ns } else { 0 }
+                v.button_styled(
+                    "ft_row_${f.id}",
+                    "#${f.id}  ${f.protocol}   ${f.endpoint_a}  ↔  ${f.endpoint_b}   |  ${f.packets} pkts  ${fmt_bytes(f.bytes)}  dur=${fmt_duration(dur)}  SYN=${f.syn_count}/${f.syn_ack_count}  FIN=${f.fin_count}  RST=${f.rst_count}  Retrans=${f.retransmissions}  DupACK=${f.dup_acks}",
+                    st_row,
+                    .InspectFlow(f.id),
+                )
+            }
+        }
+    }
+}
+
+/// Render the `Protocols` tab: real protocol distribution sorted by bytes.
+pub fn draw_protocols_tab(s: AppState, proto_stats: [argus_core.ProtocolStat], mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(8.0) })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+
+    v.col("pro_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
+        v.text("pt_hdr", "PROTOCOL BREAKDOWN (${proto_stats.len()} observed)", st_title)
+        if proto_stats.len() == 0 {
+            v.text("pt_empty", "No packets loaded.", st_muted)
+        }
+        v.scroll("pt_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+            for i in 0..proto_stats.len() {
+                let ps = proto_stats[i]
+                let pct_f = ps.pct_x10.to_f32() / 10.0
+                v.col("ps_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st_card }) { mut v =>
+                    v.text("ps_l_$i", "${ps.name}   —   ${ps.packets} packets   •   ${fmt_bytes(ps.bytes)}   •   ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}%", st_text)
+                    v.canvas_static("ps_bar_$i", ui.Size { w: 680.0, h: 12.0 }) { mut c =>
+                        let bw = c.bounds.w - 8.0
+                        c.line(ui.canvas.Pt.new(4.0, 6.0), ui.canvas.Pt.new(4.0 + bw, 6.0), ui.canvas.StrokeStyle { width: 8.0, ink: c_border() })
+                        let fw = bw * (pct_f / 100.0)
+                        if fw > 1.0 {
+                            c.line(ui.canvas.Pt.new(4.0, 6.0), ui.canvas.Pt.new(4.0 + fw, 6.0), ui.canvas.StrokeStyle { width: 8.0, ink: c_cyan() })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Render the `Topology` tab: full-size cached dynamic graph + real host inventory table.
+pub fn draw_topology_tab(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, color: .Some(c_text()), pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0, tabular_digits: true } })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+
+    let hosts = s.caches.hosts
+    let layout = s.caches.topo_full
+
+    v.col("top_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        v.col("top_cv_box", ui.Box { w: .Fill, h: .Fixed { pt: 360.0 }, gap: 4.0, style: st_panel }) { mut v =>
+            v.text("tc_hdr", "DYNAMIC NETWORK TOPOLOGY (${hosts.len()} hosts, ${s.report.flows.len()} flows) — click a host badge to filter", st_title)
+            draw_topo_with_labels("top_full", 920.0, 320.0, layout, mut v)
+        }
+        v.col("top_hosts_box", ui.Box { w: .Fill, h: .Fill, gap: 5.0, style: st_panel }) { mut v =>
+            v.text("th_hdr", "HOST INVENTORY  —  click a host to filter Analysis", st_title)
+            if hosts.len() == 0 {
+                v.text("th_empty", "No hosts discovered yet.", st_muted)
+            }
+            v.scroll("th_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+                for i in 0..hosts.len() {
+                    let h = hosts[i]
+                    let role = if h.role_hint.len() > 0 { " [${h.role_hint}]" } else { "" }
+                    v.button_styled(
+                        "th_$i",
+                        "${h.ip}$role   |  Tx ${fmt_bytes(h.tx_bytes)} (${h.tx_packets})  Rx ${fmt_bytes(h.rx_bytes)} (${h.rx_packets})  Findings=${h.finding_count}",
+                        st_row,
+                        .FilterByHost(h.ip.clone()),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Render the `Diagnostics` tab: full findings, explicit limitations, and clickable evidence jumps.
+pub fn draw_diagnostics_tab(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(9.0) })
+    let st_btn = v.style(ui.Style { bg: .Some(c_card_hi()), hover_bg: .Some(c_cyan().with_alpha(0.22)), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(8.0, 3.0), font: ui.Font { size_pt: 10.5 } })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 } })
+
+    v.col("dgn_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
+        v.text("dg_hdr", "DIAGNOSTICS, CAUSAL CHAINS & REPLAY MANIFEST  •  Rule Set ${s.report.rule_set_version}", st_title)
+        v.scroll("dg_scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
+            // Replay Manifest & Coverage Gaps (critical foundation for humans & future AI analyze)
+            if s.has_capture {
+                v.col("dg_manifest", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_card }) { mut v =>
+                    v.text("dm_hdr", "REPLAY MANIFEST  •  FNV-1a64: ${s.report.manifest.capture_fingerprint_fnv1a64}  •  Bytes: ${s.report.manifest.capture_bytes}  •  Keylog: ${s.report.manifest.keylog_loaded}", st_title)
+                    v.text("dm_note", s.report.manifest.determinism_note, st_muted)
+                    if s.report.manifest.crypto_disclaimer.len() > 0 {
+                        v.text("dm_disc", "Crypto note: ${s.report.manifest.crypto_disclaimer}", st_muted)
+                    }
+                    if s.report.manifest.coverage_gaps.len() > 0 {
+                        v.text("dm_gh", "Coverage Gaps (${s.report.manifest.coverage_gaps.len()}):", st_text)
+                        for gi in 0..s.report.manifest.coverage_gaps.len() {
+                            v.text("dm_g_$gi", "  • ${s.report.manifest.coverage_gaps[gi]}", st_muted)
+                        }
+                    }
+                }
+            }
+
+            // Causal Correlation Chains
+            if s.report.causal_chains.len() > 0 {
+                v.text("dc_hdr", "CANDIDATE CAUSAL CHAINS (${s.report.causal_chains.len()})", st_title)
+                for ci in 0..s.report.causal_chains.len() {
+                    let ch = s.report.causal_chains[ci]
+                    v.col("dc_$ci", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_card }) { mut v =>
+                        v.text("dc_t_$ci", "${ch.chain_id}  —  ${ch.title}  [${ch.support_level}]", st_text)
+                        v.text("dc_s_$ci", ch.summary, st_muted)
+                        for si in 0..ch.steps.len() {
+                            let step = ch.steps[si]
+                            v.button_styled(
+                                "dc_st_${ci}_$si",
+                                "  ${step.order}. [${step.layer}] pkt #${step.packet_id}: ${step.observation}",
+                                st_btn,
+                                .SelectPacket(step.packet_id),
+                            )
+                        }
+                        for ai in 0..ch.alternative_explanations.len() {
+                            v.text("dc_a_${ci}_$ai", "  Alt: ${ch.alternative_explanations[ai]}", st_muted)
+                        }
+                    }
+                }
+            }
+
+            // Findings
+            v.text("df_hdr", "RULE FINDINGS (${s.report.findings.len()})", st_title)
+            if s.report.findings.len() == 0 {
+                v.text("dg_empty", if s.has_capture { "No deterministic rule violations detected in this capture." } else { "Load a capture to run deterministic diagnostics." }, st_muted)
+            }
+            for fi in 0..s.report.findings.len() {
+                let f = s.report.findings[fi]
+                let sev_col = if f.severity == "High" { c_red() } else if f.severity == "Medium" { c_amber() } else { c_cyan() }
+                let st_sev = v.style(ui.Style { color: .Some(sev_col), font: ui.Font { size_pt: 11.0 } })
+                v.col("df_$fi", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st_card }) { mut v =>
+                    v.text("df_s_$fi", "${f.severity}  •  ${f.rule_id} v${f.rule_version}  •  Flow #${f.flow_id}", st_sev)
+                    v.text("df_t_$fi", f.title, st_text)
+                    v.text("df_m_$fi", f.summary, st_text)
+                    v.text("df_l_$fi", "Limitation: ${f.limitation}", st_muted)
+                    for ei in 0..f.evidence.len() {
+                        let ev = f.evidence[ei]
+                        v.button_styled(
+                            "df_e_${fi}_$ei",
+                            "Jump to Packet #${ev.packet_id}  [${ev.field_path}]  bytes[${ev.span.start}..${ev.span.end})  —  ${ev.note}",
+                            st_btn,
+                            .JumpToEvidence(fi, ei),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Render the `Diff` tab: real deterministic capture-A vs capture-B comparison.
+pub fn draw_diff_tab(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(9.0) })
+    let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.32)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font { size_pt: 11.5 } })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+
+    v.col("dif_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
+        v.row("df_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("df_hdr", "CAPTURE DIFFING (A vs B)", st_title)
+            v.button_styled("df_pick", "Compare With Capture B...", st_btn, .BrowseCompare)
+        }
+        v.text("df_base", "Baseline (A): ${s.source_label}", st_muted)
+        if s.diff_result is .Some(d) {
+            v.text("df_cmp", "Compare  (B): ${s.diff_source_b}", st_muted)
+            v.scroll("df_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                v.col("df_sum_c", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_card }) { mut v =>
+                    v.text("df_sum_t", d.summary, st_text)
+                    v.text("df_fp", "A: ${d.fingerprint_a} (${d.packets_a} pkts, ${d.flows_a} flows, ${fmt_bytes(d.bytes_a)})   |   B: ${d.fingerprint_b} (${d.packets_b} pkts, ${d.flows_b} flows, ${fmt_bytes(d.bytes_b)})", st_muted)
+                }
+                if d.hosts_added.len() > 0 || d.hosts_removed.len() > 0 {
+                    v.col("df_hosts", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                        v.text("dh_t", "Host Changes", st_title)
+                        for i in 0..d.hosts_added.len() { v.text("dha_$i", "+ ${d.hosts_added[i]}", st_text) }
+                        for i in 0..d.hosts_removed.len() { v.text("dhr_$i", "- ${d.hosts_removed[i]}", st_muted) }
+                    }
+                }
+                if d.rules_added.len() > 0 || d.rules_removed.len() > 0 {
+                    v.col("df_rules", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                        v.text("dr_t", "Rule Type Changes", st_title)
+                        for i in 0..d.rules_added.len() { v.text("dra_$i", "+ ${d.rules_added[i]}", st_text) }
+                        for i in 0..d.rules_removed.len() { v.text("drr_$i", "- ${d.rules_removed[i]}", st_muted) }
+                    }
+                }
+                if d.tls_changes.len() > 0 {
+                    v.col("df_tls", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                        v.text("dt_t", "TLS Negotiation Changes", st_title)
+                        for i in 0..d.tls_changes.len() {
+                            let tc = d.tls_changes[i]
+                            v.text("dtc_$i", "${tc.target}: ${tc.version_a}→${tc.version_b}  cipher: ${tc.cipher_a}→${tc.cipher_b}  alpn: ${tc.alpn_a}→${tc.alpn_b}", st_text)
+                        }
+                    }
+                }
+                if d.dns_changes.len() > 0 {
+                    v.col("df_dns", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                        v.text("dd_t", "DNS Latency / RCODE Changes", st_title)
+                        for i in 0..d.dns_changes.len() {
+                            let dc = d.dns_changes[i]
+                            v.text("ddc_$i", "${dc.qname}: ${dc.avg_latency_us_a / 1000}ms→${dc.avg_latency_us_b / 1000}ms (Δ${dc.delta_us / 1000}ms)  ${dc.rcode_a}→${dc.rcode_b}", st_text)
+                        }
+                    }
+                }
+            }
+        } else {
+            v.text("df_empty", "Load a baseline capture (A), then click Compare With Capture B... to compute host, rule, TLS, and DNS diffs.", st_muted)
+        }
+    }
+}
+
+/// Render the `Reports` tab: deterministic JSON preview & native Save-As export.
+pub fn draw_reports_tab(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.32)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font { size_pt: 11.5 } })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+
+    v.col("rep_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
+        v.row("rp_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("rp_hdr", "DETERMINISTIC JSON REPORT", st_title)
+            v.button_styled("rp_exp", "Export JSON Report...", st_btn, .ExportReport)
+            if s.status_msg.len() > 0 {
+                v.text("rp_st", s.status_msg, st_muted)
+            }
+        }
+        v.scroll("rp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            let preview = if s.json_preview.len() > 6000 {
+                let end = s.json_preview.floor_char_boundary(6000)
+                s.json_preview[0..end].clone()
+            } else {
+                s.json_preview.clone()
+            }
+            v.text("rp_json", preview, st_text)
+        }
+    }
+}

@@ -1,0 +1,275 @@
+namespace argus_core
+
+priv fn der_tlv(tag: u8, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(tag)
+    if body.len() < 128 {
+        b.push_byte(body.len().to_u8())
+    } else {
+        b.push_byte(0x82u8)
+        b.push_u16_be(body.len().to_u16())
+    }
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+priv fn build_x509_cn_name(cn: str) -> Vec<u8> {
+    let oid = der_tlv(0x06u8, [0x55, 0x04, 0x03])
+    let val = der_tlv(0x0cu8, std.bytes.of_str(cn))
+    let attr_body = std.bytes.Bytes.new()
+    attr_body.push_bytes(oid)
+    attr_body.push_bytes(val)
+    let attr = der_tlv(0x30u8, attr_body.into_vec())
+    let rdn = der_tlv(0x31u8, attr)
+    der_tlv(0x30u8, rdn)
+}
+
+priv fn build_minimal_self_signed_tls_cert_msg(cn: str, san: str) -> Vec<u8> {
+    let ver = der_tlv(0xa0u8, der_tlv(0x02u8, [2u8]))
+    let ser = der_tlv(0x02u8, [0x01, 0x02, 0x03])
+    let sig_alg = der_tlv(0x30u8, der_tlv(0x06u8, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]))
+    let name = build_x509_cn_name(cn)
+    let val_b = std.bytes.Bytes.new()
+    val_b.push_bytes(der_tlv(0x17u8, b"260101000000Z"))
+    val_b.push_bytes(der_tlv(0x17u8, b"270101000000Z"))
+    let validity = der_tlv(0x30u8, val_b.into_vec())
+    let spki = der_tlv(0x30u8, [0x05, 0x00])
+
+    // SAN extension (OID 2.5.29.17)
+    let san_seq = der_tlv(0x30u8, der_tlv(0x82u8, std.bytes.of_str(san)))
+    let san_oct = der_tlv(0x04u8, san_seq)
+    let san_ext_b = std.bytes.Bytes.new()
+    san_ext_b.push_bytes(der_tlv(0x06u8, [0x55, 0x1d, 0x11]))
+    san_ext_b.push_bytes(san_oct)
+    let exts = der_tlv(0xa3u8, der_tlv(0x30u8, der_tlv(0x30u8, san_ext_b.into_vec())))
+
+    let tbs_b = std.bytes.Bytes.new()
+    tbs_b.push_bytes(ver)
+    tbs_b.push_bytes(ser)
+    tbs_b.push_bytes(sig_alg)
+    tbs_b.push_bytes(name)
+    tbs_b.push_bytes(validity)
+    tbs_b.push_bytes(name)
+    tbs_b.push_bytes(spki)
+    tbs_b.push_bytes(exts)
+    let tbs = der_tlv(0x30u8, tbs_b.into_vec())
+
+    let cert_b = std.bytes.Bytes.new()
+    cert_b.push_bytes(tbs)
+    cert_b.push_bytes(der_tlv(0x30u8, [0x05, 0x00]))
+    cert_b.push_bytes(der_tlv(0x03u8, [0x00, 0xaa]))
+    let cert_der = der_tlv(0x30u8, cert_b.into_vec())
+
+    let body = std.bytes.Bytes.new()
+    let list_len = 3 + cert_der.len()
+    body.push_byte(((list_len >> 16) & 0xff).to_u8())
+    body.push_byte(((list_len >> 8) & 0xff).to_u8())
+    body.push_byte((list_len & 0xff).to_u8())
+    body.push_byte(((cert_der.len() >> 16) & 0xff).to_u8())
+    body.push_byte(((cert_der.len() >> 8) & 0xff).to_u8())
+    body.push_byte((cert_der.len() & 0xff).to_u8())
+    body.push_bytes(cert_der)
+    let body_v = body.into_vec()
+
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22u8) // Handshake
+    rec.push_u16_be(0x0303u16)
+    rec.push_u16_be((4 + body_v.len()).to_u16())
+    rec.push_byte(11u8) // Certificate
+    rec.push_byte(((body_v.len() >> 16) & 0xff).to_u8())
+    rec.push_byte(((body_v.len() >> 8) & 0xff).to_u8())
+    rec.push_byte((body_v.len() & 0xff).to_u8())
+    rec.push_bytes(body_v)
+    rec.into_vec()
+}
+
+test "x509 leaf certificate extraction and self-signed rule" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    let cli: [u8; 4] = [10, 0, 1, 24]
+    let srv: [u8; 4] = [198, 51, 100, 27]
+    let cert_msg = build_minimal_self_signed_tls_cert_msg("lab.internal", "api.lab.internal")
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51200u16, 1u32, 1u32, 0x18u8, cert_msg))
+
+    let r = analyze_capture(b.view_of())?
+    assert r.tls_sessions.len() == 1
+    let ts = r.tls_sessions[0]
+    assert ts.has_cert
+    assert ts.cert_chain_len == 1
+    assert ts.cert_subject_cn == "lab.internal"
+    assert ts.cert_issuer_cn == "lab.internal"
+    assert ts.cert_san_dns == "api.lab.internal"
+    assert ts.cert_not_before == "260101000000Z"
+    assert ts.cert_not_after == "270101000000Z"
+    assert ts.cert_self_signed
+    let saw_ss = false
+    for f in r.findings {
+        if f.rule_id == "RULE-TLS-SELF-SIGNED" { saw_ss = true }
+    }
+    assert saw_ss
+}
+
+priv fn build_tls12_client_hello(cr: [u8; 32], cipher: u16) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303u16)
+    body.push_bytes(cr)
+    body.push_byte(0u8)
+    body.push_u16_be(2u16)
+    body.push_u16_be(cipher)
+    body.push_byte(1u8)
+    body.push_byte(0u8)
+    let body_v = body.into_vec()
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22u8)
+    rec.push_u16_be(0x0303u16)
+    rec.push_u16_be((4 + body_v.len()).to_u16())
+    rec.push_byte(1u8)
+    rec.push_byte(((body_v.len() >> 16) & 0xff).to_u8())
+    rec.push_byte(((body_v.len() >> 8) & 0xff).to_u8())
+    rec.push_byte((body_v.len() & 0xff).to_u8())
+    rec.push_bytes(body_v)
+    rec.into_vec()
+}
+
+priv fn build_tls12_server_hello(sr: [u8; 32], cipher: u16) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303u16)
+    body.push_bytes(sr)
+    body.push_byte(0u8)
+    body.push_u16_be(cipher)
+    body.push_byte(0u8)
+    let body_v = body.into_vec()
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22u8)
+    rec.push_u16_be(0x0303u16)
+    rec.push_u16_be((4 + body_v.len()).to_u16())
+    rec.push_byte(2u8)
+    rec.push_byte(((body_v.len() >> 16) & 0xff).to_u8())
+    rec.push_byte(((body_v.len() >> 8) & 0xff).to_u8())
+    rec.push_byte((body_v.len() & 0xff).to_u8())
+    rec.push_bytes(body_v)
+    rec.into_vec()
+}
+
+test "tls 1.2 client_random prf decrypts aes-128-gcm record" {
+    let cr: [u8; 32] = [0x11; 32]
+    let sr: [u8; 32] = [0x22; 32]
+    let master: [u8; 48] = [0x55; 48]
+    let cipher: u16 = 0xc02fu16 // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+
+    let seed_b = std.bytes.Bytes.new()
+    seed_b.push_bytes(sr)
+    seed_b.push_bytes(cr)
+    let kb = tls12_prf(master, "key expansion", seed_b.view_of(), 40, false)
+    let ckey = kb[0..16]
+    let civ = kb[32..36]
+    let expl_nonce: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..4u64 { nonce[i] = civ[i] }
+    for i in 0..8u64 { nonce[4 + i] = expl_nonce[i] }
+
+    let plain = b"GET /tls12 HTTP/1.1\r\n"
+    let aad = std.bytes.Bytes.new()
+    aad.push_u64_be(0u64)
+    aad.push_byte(23u8)
+    aad.push_u16_be(0x0303u16)
+    aad.push_u16_be(plain.len().to_u16())
+    let ct = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(ckey, nonce, aad.view_of(), plain, mut ct)?
+
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(23u8)
+    rec.push_u16_be(0x0303u16)
+    rec.push_u16_be((8 + ct.len()).to_u16())
+    rec.push_bytes(expl_nonce)
+    rec.push_bytes(ct.view_of())
+
+    let cli: [u8; 4] = [10, 0, 1, 24]
+    let srv: [u8; 4] = [198, 51, 100, 27]
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51300u16, 443u16, 10u32, 0u32, 0x18u8, build_tls12_client_hello(cr, cipher)))
+    push_pcapng_epb_le(mut b, 0u32, 1010000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51300u16, 20u32, 10u32, 0x18u8, build_tls12_server_hello(sr, cipher)))
+    push_pcapng_epb_le(mut b, 0u32, 1020000, build_eth_ipv4_tcp_ips(cli, srv, 51300u16, 443u16, 50u32, 20u32, 0x18u8, rec.into_vec()))
+
+    let keylog = "CLIENT_RANDOM ${bytes_to_hex(cr)} ${bytes_to_hex(master)}\n"
+    let r = analyze_capture_with_keylog(b.view_of(), keylog)?
+    assert r.decrypted_tls_records.len() == 1
+    assert r.decrypted_tls_records[0].plaintext_preview.starts_with("GET /tls12 HTTP/1.1")
+    assert r.decrypted_tls_records[0].note.contains("TLS 1.2")
+}
+
+priv fn build_ipv6_frag_frame(frag_off_m: u16, id: u32, payload: [u8]) -> Vec<u8> {
+    let f = std.bytes.Bytes.new()
+    f.push_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    f.push_u16_be(0x86ddu16)
+    // IPv6 header (40 bytes): version 6, payload_len = 8 + payload.len(), next_header = 44 (Fragment)
+    f.push_u32_be(0x60000000u32)
+    f.push_u16_be((8 + payload.len()).to_u16())
+    f.push_byte(44u8)
+    f.push_byte(64u8)
+    for _ in 0..15 { f.push_byte(0u8) }; f.push_byte(1u8)
+    for _ in 0..15 { f.push_byte(0u8) }; f.push_byte(2u8)
+    // Fragment header (8 bytes): next_header=17 (UDP), reserved=0, frag_off_m, identification
+    f.push_byte(17u8)
+    f.push_byte(0u8)
+    f.push_u16_be(frag_off_m)
+    f.push_u32_be(id)
+    f.push_bytes(payload)
+    f.into_vec()
+}
+
+test "ipv6 fragment header and overlap detection" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    push_pcapng_epb_le(mut b, 0u32, 1000, build_ipv6_frag_frame(0x0001u16, 0x0000abcd, b"0123456789abcdef"))
+    push_pcapng_epb_le(mut b, 0u32, 2000, build_ipv6_frag_frame(0x0008u16, 0x0000abcd, b"ABCDEFGHijklmnop"))
+
+    let r = analyze_capture(b.view_of())?
+    assert r.capture.packet_count == 2
+    assert r.packets[0].is_fragment
+    assert r.packets[1].ip_frag_offset == 8u16
+    let saw_ov = false
+    for f in r.findings {
+        if f.rule_id == "RULE-IP-FRAG-OVERLAP" { saw_ov = true }
+    }
+    assert saw_ov
+}
+
+test "capture diffing detects host, rule, and dns latency deltas" {
+    let ba = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut ba)
+    push_pcapng_idb_le(mut ba, 6u8)
+    let qa = build_dns_query(0x1111u16, false, 0u8)
+    let ra = build_dns_query(0x1111u16, true, 0u8)
+    push_pcapng_epb_le(mut ba, 0u32, 1000000, build_eth_ipv4_udp_frame([10, 0, 0, 1], [10, 0, 0, 53], 55000u16, 53u16, qa))
+    push_pcapng_epb_le(mut ba, 0u32, 1050000, build_eth_ipv4_udp_frame([10, 0, 0, 53], [10, 0, 0, 1], 53u16, 55000u16, ra))
+
+    let bb = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut bb)
+    push_pcapng_idb_le(mut bb, 6u8)
+    push_pcapng_epb_le(mut bb, 0u32, 1000000, build_eth_ipv4_udp_frame([10, 0, 0, 1], [10, 0, 0, 53], 55000u16, 53u16, qa))
+    push_pcapng_epb_le(mut bb, 0u32, 1450000, build_eth_ipv4_udp_frame([10, 0, 0, 53], [10, 0, 0, 1], 53u16, 55000u16, ra))
+    push_pcapng_epb_le(mut bb, 0u32, 1500000, build_eth_ipv4_udp_frame([10, 0, 0, 99], [10, 0, 0, 53], 55001u16, 53u16, qa))
+
+    let rep_a = analyze_capture(ba.view_of())?
+    let rep_b = analyze_capture(bb.view_of())?
+    let d = diff_reports(rep_a, rep_b)
+    assert d.packet_delta == 1
+    assert d.hosts_added.len() == 1
+    assert d.hosts_added[0] == "10.0.0.99"
+    assert d.dns_changes.len() == 1
+    assert d.dns_changes[0].delta_us == 400000
+    assert d.rules_added.len() >= 1
+    let dj = diff_to_json(d)?
+    assert dj.contains("RULE-DNS-LATENCY")
+
+    // Identical captures -> zero deltas
+    let self_d = diff_reports(rep_a, rep_a)
+    assert self_d.packet_delta == 0
+    assert self_d.hosts_added.len() == 0
+    assert self_d.dns_changes.len() == 0
+}

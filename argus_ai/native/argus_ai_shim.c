@@ -1,0 +1,583 @@
+/*
+ * ARGUS AI OS boundary:
+ *   1. WinHTTP HTTPS/HTTP POST client using OS Schannel TLS + system root CAs
+ *      (never uses unaudited Blood TLS for API keys or cloud traffic).
+ *   2. Windows DPAPI (CryptProtectData / CryptUnprotectData) scoped to the
+ *      current Windows user so stored BYOK API keys are never plaintext on disk.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <winhttp.h>
+#include <wincrypt.h>
+
+static int utf8_to_wide_alloc(const uint8_t *src, uint64_t len, wchar_t **out) {
+    *out = NULL;
+    if (!src || len == 0) {
+        wchar_t *empty = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(wchar_t));
+        *out = empty;
+        return empty != NULL;
+    }
+    int needed = MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, NULL, 0);
+    if (needed <= 0) {
+        return 0;
+    }
+    wchar_t *buf = (wchar_t *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, (size_t)(needed + 1) * sizeof(wchar_t));
+    if (!buf) {
+        return 0;
+    }
+    if (MultiByteToWideChar(CP_UTF8, 0, (const char *)src, (int)len, buf, needed) <= 0) {
+        HeapFree(GetProcessHeap(), 0, buf);
+        return 0;
+    }
+    buf[needed] = L'\0';
+    *out = buf;
+    return 1;
+}
+
+static void zero_and_free_wide(wchar_t *p) {
+    if (!p) {
+        return;
+    }
+    size_t len = wcslen(p);
+    if (len > 0) {
+        SecureZeroMemory(p, len * sizeof(wchar_t));
+    }
+    HeapFree(GetProcessHeap(), 0, p);
+}
+
+/*
+ * Perform an HTTP/HTTPS POST with JSON body and optional Bearer / extra header.
+ * Returns HTTP status code (> 0) on response received, or negative code on transport error.
+ * Response body bytes written to `out_buf` (bounded by `out_cap`) and length stored in `*out_len`.
+ */
+int32_t argus_http_post_json(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!url_ptr || url_len == 0 || !out_buf || out_cap == 0) {
+        return -1;
+    }
+    wchar_t *url_w = NULL;
+    if (!utf8_to_wide_alloc(url_ptr, url_len, &url_w)) {
+        return -2;
+    }
+
+    URL_COMPONENTS uc;
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[512];
+    wchar_t path[2048];
+    ZeroMemory(host, sizeof(host));
+    ZeroMemory(path, sizeof(path));
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = (DWORD)(sizeof(host) / sizeof(host[0]));
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = (DWORD)(sizeof(path) / sizeof(path[0]));
+
+    if (!WinHttpCrackUrl(url_w, (DWORD)wcslen(url_w), 0, &uc)) {
+        HeapFree(GetProcessHeap(), 0, url_w);
+        return -3;
+    }
+    HeapFree(GetProcessHeap(), 0, url_w);
+
+    if (uc.dwHostNameLength == 0 || (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS)) {
+        return -4;
+    }
+
+    int32_t tmo = timeout_ms > 1000 ? timeout_ms : 30000;
+    HINTERNET h_session = WinHttpOpen(
+        L"ARGUS-Network-Forensics/0.3",
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_NO_PROXY_NAME,
+        WINHTTP_NO_PROXY_BYPASS,
+        0
+    );
+    if (!h_session) {
+        return -10;
+    }
+    WinHttpSetTimeouts(h_session, 10000, 10000, tmo, tmo);
+
+    HINTERNET h_connect = WinHttpConnect(h_session, host, uc.nPort, 0);
+    if (!h_connect) {
+        WinHttpCloseHandle(h_session);
+        return -11;
+    }
+
+    DWORD req_flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    const wchar_t *req_path = (path[0] != L'\0') ? path : L"/";
+    HINTERNET h_request = WinHttpOpenRequest(
+        h_connect,
+        L"POST",
+        req_path,
+        NULL,
+        WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,
+        req_flags
+    );
+    if (!h_request) {
+        WinHttpCloseHandle(h_connect);
+        WinHttpCloseHandle(h_session);
+        return -12;
+    }
+
+    wchar_t *auth_w = NULL;
+    if (auth_header_ptr && auth_header_len > 0) {
+        if (utf8_to_wide_alloc(auth_header_ptr, auth_header_len, &auth_w)) {
+            WinHttpAddRequestHeaders(
+                h_request,
+                auth_w,
+                (DWORD)wcslen(auth_w),
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE
+            );
+            zero_and_free_wide(auth_w);
+            auth_w = NULL;
+        }
+    }
+    const wchar_t *ct_hdr = L"Content-Type: application/json\r\nAccept: application/json\r\n";
+    WinHttpAddRequestHeaders(
+        h_request,
+        ct_hdr,
+        (DWORD)wcslen(ct_hdr),
+        WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE
+    );
+
+    LPVOID bptr = (body_ptr && body_len > 0) ? (LPVOID)body_ptr : WINHTTP_NO_REQUEST_DATA;
+    DWORD blen = (DWORD)body_len;
+    if (!WinHttpSendRequest(h_request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bptr, blen, blen, 0)) {
+        WinHttpCloseHandle(h_request);
+        WinHttpCloseHandle(h_connect);
+        WinHttpCloseHandle(h_session);
+        return -13;
+    }
+
+    if (!WinHttpReceiveResponse(h_request, NULL)) {
+        WinHttpCloseHandle(h_request);
+        WinHttpCloseHandle(h_connect);
+        WinHttpCloseHandle(h_session);
+        return -14;
+    }
+
+    DWORD status_code = 0;
+    DWORD status_size = sizeof(status_code);
+    WinHttpQueryHeaders(
+        h_request,
+        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_HEADER_NAME_BY_INDEX,
+        &status_code,
+        &status_size,
+        WINHTTP_NO_HEADER_INDEX
+    );
+
+    size_t total = 0;
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(h_request, &avail)) {
+            break;
+        }
+        if (avail == 0) {
+            break;
+        }
+        uint8_t chunk[4096];
+        DWORD to_read = avail < (DWORD)sizeof(chunk) ? avail : (DWORD)sizeof(chunk);
+        DWORD read_bytes = 0;
+        if (!WinHttpReadData(h_request, chunk, to_read, &read_bytes) || read_bytes == 0) {
+            break;
+        }
+        if (total < (size_t)out_cap) {
+            size_t space = (size_t)out_cap - total;
+            size_t take = (size_t)read_bytes < space ? (size_t)read_bytes : space;
+            memcpy(out_buf + total, chunk, take);
+            total += take;
+        }
+    }
+
+    WinHttpCloseHandle(h_request);
+    WinHttpCloseHandle(h_connect);
+    WinHttpCloseHandle(h_session);
+
+    if (out_len) {
+        *out_len = (uint64_t)total;
+    }
+    return (int32_t)status_code;
+}
+
+/*
+ * Encrypt arbitrary secret bytes using Windows DPAPI scoped to the current user.
+ * Returns number of ciphertext bytes written, or negative on failure.
+ */
+int64_t argus_dpapi_protect(
+    const uint8_t *in_ptr, uint64_t in_len,
+    uint8_t *out_buf, uint64_t out_cap
+) {
+    if (!in_ptr || in_len == 0 || !out_buf || out_cap == 0) {
+        return -1;
+    }
+    DATA_BLOB in_blob;
+    DATA_BLOB out_blob;
+    in_blob.cbData = (DWORD)in_len;
+    in_blob.pbData = (BYTE *)in_ptr;
+    ZeroMemory(&out_blob, sizeof(out_blob));
+
+    if (!CryptProtectData(&in_blob, L"ARGUS BYOK Secrets", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+        return -2;
+    }
+    if ((uint64_t)out_blob.cbData > out_cap) {
+        LocalFree(out_blob.pbData);
+        return -3;
+    }
+    memcpy(out_buf, out_blob.pbData, (size_t)out_blob.cbData);
+    int64_t written = (int64_t)out_blob.cbData;
+    LocalFree(out_blob.pbData);
+    return written;
+}
+
+/*
+ * Decrypt Windows DPAPI-protected bytes back to plaintext for the current user.
+ * Returns number of plaintext bytes written, or negative on failure.
+ */
+int64_t argus_dpapi_unprotect(
+    const uint8_t *in_ptr, uint64_t in_len,
+    uint8_t *out_buf, uint64_t out_cap
+) {
+    if (!in_ptr || in_len == 0 || !out_buf || out_cap == 0) {
+        return -1;
+    }
+    DATA_BLOB in_blob;
+    DATA_BLOB out_blob;
+    in_blob.cbData = (DWORD)in_len;
+    in_blob.pbData = (BYTE *)in_ptr;
+    ZeroMemory(&out_blob, sizeof(out_blob));
+
+    if (!CryptUnprotectData(&in_blob, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out_blob)) {
+        return -2;
+    }
+    if ((uint64_t)out_blob.cbData > out_cap) {
+        SecureZeroMemory(out_blob.pbData, (size_t)out_blob.cbData);
+        LocalFree(out_blob.pbData);
+        return -3;
+    }
+    memcpy(out_buf, out_blob.pbData, (size_t)out_blob.cbData);
+    int64_t written = (int64_t)out_blob.cbData;
+    SecureZeroMemory(out_blob.pbData, (size_t)out_blob.cbData);
+    LocalFree(out_blob.pbData);
+    return written;
+}
+
+/*
+ * Background WinHTTP POST worker (keeps the native UI thread responsive).
+ * Call start -> poll (returns 0 pending, 1 done, -1 invalid) -> optional cancel.
+ */
+#define ARGUS_MAX_ASYNC_JOBS 16
+
+typedef struct ArgusAsyncJob {
+    uint64_t id;
+    uint8_t *url;
+    uint64_t url_len;
+    uint8_t *auth;
+    uint64_t auth_len;
+    uint8_t *body;
+    uint64_t body_len;
+    int32_t timeout_ms;
+    uint8_t *resp_buf;
+    uint64_t resp_cap;
+    uint64_t resp_len;
+    int32_t status_code;
+    volatile LONG done;
+    volatile LONG discarded;
+    HANDLE thread;
+    struct ArgusAsyncJob *next;
+} ArgusAsyncJob;
+
+static INIT_ONCE g_job_init = INIT_ONCE_STATIC_INIT;
+static CRITICAL_SECTION g_job_lock;
+static uint64_t g_next_job_id = 1;
+static ArgusAsyncJob *g_jobs = NULL;
+
+static BOOL CALLBACK init_job_lock_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeCriticalSection(&g_job_lock);
+    return TRUE;
+}
+
+static void free_async_job(ArgusAsyncJob *job) {
+    if (!job) {
+        return;
+    }
+    if (job->auth && job->auth_len > 0) {
+        SecureZeroMemory(job->auth, (size_t)job->auth_len);
+    }
+    if (job->url) { HeapFree(GetProcessHeap(), 0, job->url); }
+    if (job->auth) { HeapFree(GetProcessHeap(), 0, job->auth); }
+    if (job->body) { HeapFree(GetProcessHeap(), 0, job->body); }
+    if (job->resp_buf) { HeapFree(GetProcessHeap(), 0, job->resp_buf); }
+    if (job->thread) { CloseHandle(job->thread); }
+    HeapFree(GetProcessHeap(), 0, job);
+}
+
+static uint8_t *dup_bytes(const uint8_t *src, uint64_t len) {
+    if (!src || len == 0) {
+        return NULL;
+    }
+    uint8_t *p = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, (size_t)len);
+    if (p) {
+        memcpy(p, src, (size_t)len);
+    }
+    return p;
+}
+
+static DWORD WINAPI async_post_thread(LPVOID param) {
+    ArgusAsyncJob *job = (ArgusAsyncJob *)param;
+    uint64_t out_len = 0;
+    int32_t status = argus_http_post_json(
+        job->url, job->url_len,
+        job->auth, job->auth_len,
+        job->body, job->body_len,
+        job->timeout_ms,
+        job->resp_buf, job->resp_cap,
+        &out_len
+    );
+    /* Wipe auth header as soon as the request completes. */
+    if (job->auth && job->auth_len > 0) {
+        SecureZeroMemory(job->auth, (size_t)job->auth_len);
+        HeapFree(GetProcessHeap(), 0, job->auth);
+        job->auth = NULL;
+        job->auth_len = 0;
+    }
+    EnterCriticalSection(&g_job_lock);
+    job->status_code = status;
+    job->resp_len = out_len;
+    LONG drop = job->discarded;
+    if (drop) {
+        ArgusAsyncJob **cur = &g_jobs;
+        while (*cur) {
+            if (*cur == job) {
+                *cur = job->next;
+                break;
+            }
+            cur = &(*cur)->next;
+        }
+    } else {
+        InterlockedExchange(&job->done, 1);
+    }
+    LeaveCriticalSection(&g_job_lock);
+
+    if (drop) {
+        free_async_job(job);
+    }
+    return 0;
+}
+
+uint64_t argus_http_post_async_start(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms
+) {
+    if (!url_ptr || url_len == 0) {
+        return 0;
+    }
+    InitOnceExecuteOnce(&g_job_init, init_job_lock_cb, NULL, NULL);
+
+    ArgusAsyncJob *job = (ArgusAsyncJob *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(ArgusAsyncJob));
+    if (!job) {
+        return 0;
+    }
+    job->url = dup_bytes(url_ptr, url_len);
+    job->url_len = url_len;
+    if (auth_header_ptr && auth_header_len > 0) {
+        job->auth = dup_bytes(auth_header_ptr, auth_header_len);
+        job->auth_len = auth_header_len;
+        if (!job->auth) {
+            free_async_job(job);
+            return 0;
+        }
+    }
+    if (body_ptr && body_len > 0) {
+        job->body = dup_bytes(body_ptr, body_len);
+        job->body_len = body_len;
+        if (!job->body) {
+            free_async_job(job);
+            return 0;
+        }
+    }
+    job->timeout_ms = timeout_ms;
+    job->resp_cap = 262144;
+    job->resp_buf = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, (size_t)job->resp_cap);
+    if (!job->url || !job->resp_buf) {
+        free_async_job(job);
+        return 0;
+    }
+
+    EnterCriticalSection(&g_job_lock);
+    uint64_t id = g_next_job_id++;
+    if (g_next_job_id == 0) { g_next_job_id = 1; }
+    job->id = id;
+    job->next = g_jobs;
+    g_jobs = job;
+    LeaveCriticalSection(&g_job_lock);
+
+    HANDLE th = CreateThread(NULL, 0, async_post_thread, job, 0, NULL);
+    if (!th) {
+        EnterCriticalSection(&g_job_lock);
+        ArgusAsyncJob **cur = &g_jobs;
+        while (*cur) {
+            if (*cur == job) {
+                *cur = job->next;
+                break;
+            }
+            cur = &(*cur)->next;
+        }
+        LeaveCriticalSection(&g_job_lock);
+        free_async_job(job);
+        return 0;
+    }
+    EnterCriticalSection(&g_job_lock);
+    job->thread = th;
+    LeaveCriticalSection(&g_job_lock);
+    return id;
+}
+
+int32_t argus_http_post_async_poll(
+    uint64_t job_id,
+    int32_t *out_status,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    if (out_status) { *out_status = 0; }
+    if (out_len) { *out_len = 0; }
+    if (job_id == 0) {
+        return -1;
+    }
+    InitOnceExecuteOnce(&g_job_init, init_job_lock_cb, NULL, NULL);
+
+    ArgusAsyncJob *finished = NULL;
+    int32_t state = -1;
+    EnterCriticalSection(&g_job_lock);
+    ArgusAsyncJob **cur = &g_jobs;
+    while (*cur) {
+        if ((*cur)->id == job_id) {
+            if ((*cur)->done) {
+                finished = *cur;
+                *cur = finished->next;
+                state = 1;
+            } else {
+                state = 0;
+            }
+            break;
+        }
+        cur = &(*cur)->next;
+    }
+    LeaveCriticalSection(&g_job_lock);
+
+    if (finished) {
+        if (out_status) { *out_status = finished->status_code; }
+        uint64_t take = finished->resp_len < out_cap ? finished->resp_len : out_cap;
+        if (out_buf && take > 0 && finished->resp_buf) {
+            memcpy(out_buf, finished->resp_buf, (size_t)take);
+        }
+        if (out_len) { *out_len = take; }
+        if (finished->thread) {
+            WaitForSingleObject(finished->thread, 1000);
+        }
+        free_async_job(finished);
+    }
+    return state;
+}
+
+void argus_http_post_async_cancel(uint64_t job_id) {
+    if (job_id == 0) {
+        return;
+    }
+    InitOnceExecuteOnce(&g_job_init, init_job_lock_cb, NULL, NULL);
+    ArgusAsyncJob *finished = NULL;
+    EnterCriticalSection(&g_job_lock);
+    ArgusAsyncJob **cur = &g_jobs;
+    while (*cur) {
+        if ((*cur)->id == job_id) {
+            if ((*cur)->done) {
+                finished = *cur;
+                *cur = finished->next;
+            } else {
+                (*cur)->discarded = 1;
+            }
+            break;
+        }
+        cur = &(*cur)->next;
+    }
+    LeaveCriticalSection(&g_job_lock);
+    if (finished) {
+        if (finished->thread) {
+            WaitForSingleObject(finished->thread, 1000);
+        }
+        free_async_job(finished);
+    }
+}
+
+#else
+
+int32_t argus_http_post_json(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    (void)url_ptr; (void)url_len; (void)auth_header_ptr; (void)auth_header_len;
+    (void)body_ptr; (void)body_len; (void)timeout_ms; (void)out_buf; (void)out_cap;
+    if (out_len) { *out_len = 0; }
+    return -10;
+}
+
+int64_t argus_dpapi_protect(const uint8_t *in_ptr, uint64_t in_len, uint8_t *out_buf, uint64_t out_cap) {
+    (void)in_ptr; (void)in_len; (void)out_buf; (void)out_cap;
+    return -10;
+}
+
+int64_t argus_dpapi_unprotect(const uint8_t *in_ptr, uint64_t in_len, uint8_t *out_buf, uint64_t out_cap) {
+    (void)in_ptr; (void)in_len; (void)out_buf; (void)out_cap;
+    return -10;
+}
+
+uint64_t argus_http_post_async_start(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms
+) {
+    (void)url_ptr; (void)url_len; (void)auth_header_ptr; (void)auth_header_len;
+    (void)body_ptr; (void)body_len; (void)timeout_ms;
+    return 0;
+}
+
+int32_t argus_http_post_async_poll(
+    uint64_t job_id,
+    int32_t *out_status,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len
+) {
+    (void)job_id; (void)out_buf; (void)out_cap;
+    if (out_status) { *out_status = -10; }
+    if (out_len) { *out_len = 0; }
+    return -1;
+}
+
+void argus_http_post_async_cancel(uint64_t job_id) {
+    (void)job_id;
+}
+
+#endif

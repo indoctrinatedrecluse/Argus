@@ -1,0 +1,463 @@
+namespace argus_core
+
+priv fn read_u16_be(data: [u8], pos: u64) -> u16 {
+    (data[pos].to_u16() << 8) | data[pos + 1].to_u16()
+}
+
+priv fn read_u32_be(data: [u8], pos: u64) -> u32 {
+    (data[pos].to_u32() << 24)
+        | (data[pos + 1].to_u32() << 16)
+        | (data[pos + 2].to_u32() << 8)
+        | data[pos + 3].to_u32()
+}
+
+priv fn fmt_ipv4(data: [u8], pos: u64) -> str {
+    let a = data[pos].to_u64()
+    let b = data[pos + 1].to_u64()
+    let c = data[pos + 2].to_u64()
+    let d = data[pos + 3].to_u64()
+    "$a.$b.$c.$d"
+}
+
+priv fn hex_nibble(n: u8) -> str {
+    match n {
+        0 => "0",
+        1 => "1",
+        2 => "2",
+        3 => "3",
+        4 => "4",
+        5 => "5",
+        6 => "6",
+        7 => "7",
+        8 => "8",
+        9 => "9",
+        10 => "a",
+        11 => "b",
+        12 => "c",
+        13 => "d",
+        14 => "e",
+        _ => "f",
+    }
+}
+
+priv fn fmt_hex_byte(b: u8) -> str {
+    let hi = hex_nibble((b >> 4) & 0x0fu8)
+    let lo = hex_nibble(b & 0x0fu8)
+    "$hi$lo"
+}
+
+priv fn fmt_ipv6(data: [u8], pos: u64) -> str {
+    let out = ""
+    for i in 0..8u64 {
+        if i > 0 {
+            out.push(":")
+        }
+        let b0 = fmt_hex_byte(data[pos + i * 2])
+        let b1 = fmt_hex_byte(data[pos + i * 2 + 1])
+        out.push("$b0$b1")
+    }
+    out
+}
+
+/// Read-only inspection of TLS record header (no decryption / no unaudited crypto).
+priv fn peek_tls_info(data: [u8], start: u64, end: u64) -> str {
+    if end - start < 5 {
+        return ""
+    }
+    let ctype = data[start]
+    let ver_maj = data[start + 1]
+    let ver_min = data[start + 2]
+    if ver_maj != 3u8 || ver_min > 4u8 {
+        return ""
+    }
+    let ver = match ver_min {
+        0 => "SSL 3.0",
+        1 => "TLS 1.0",
+        2 => "TLS 1.1",
+        3 => "TLS 1.2",
+        _ => "TLS 1.3",
+    }
+    let kind = match ctype {
+        20 => "ChangeCipherSpec",
+        21 => "Alert",
+        22 => {
+            if end - start >= 6 {
+                match data[start + 5] {
+                    1 => "ClientHello",
+                    2 => "ServerHello",
+                    11 => "Certificate",
+                    14 => "ServerHelloDone",
+                    _ => "Handshake",
+                }
+            } else {
+                "Handshake"
+            }
+        }
+        23 => "Application Data",
+        _ => return "",
+    }
+    "$ver $kind"
+}
+
+/// Read-only inspection of HTTP/1.x first line.
+priv fn peek_http_info(data: [u8], start: u64, end: u64) -> str {
+    let avail = end - start
+    if avail < 4 {
+        return ""
+    }
+    let cap = if avail < 64 { avail } else { 64 }
+    let line_end = start + cap
+    for i in start..start + cap {
+        if data[i] == 13u8 || data[i] == 10u8 {
+            line_end = i
+            break
+        }
+    }
+    if line_end <= start {
+        return ""
+    }
+    let s = std.text.from_utf8_lossy(data[start..line_end])
+    if s.starts_with("GET ") || s.starts_with("POST ") || s.starts_with("PUT ") || s.starts_with("DELETE ") || s.starts_with("HEAD ") || s.starts_with("OPTIONS ") || s.starts_with("HTTP/1.") {
+        s
+    } else {
+        ""
+    }
+}
+
+/// Decode a single captured frame into a normalized `PacketRecord`, preserving original file byte offsets.
+pub fn dissect_packet(data: [u8], linktype: u32, raw: RawPacket) -> PacketRecord {
+    let empty_span = ByteSpan { start: raw.data_start, end: raw.data_start }
+    let rec = PacketRecord {
+        id: raw.id,
+        ts_sec: raw.ts_sec,
+        ts_subsec: raw.ts_subsec,
+        ts_ns: raw.ts_ns,
+        caplen: raw.caplen,
+        origlen: raw.origlen,
+        data_span: ByteSpan { start: raw.data_start, end: raw.data_end },
+        link_proto: "UNKNOWN",
+        net_proto: "",
+        transport_proto: "",
+        app_proto: "",
+        src_ip: "",
+        dst_ip: "",
+        src_port: 0,
+        dst_port: 0,
+        ip_id: 0,
+        ip_frag_offset: 0,
+        ip_more_fragments: false,
+        is_fragment: false,
+        tcp_seq: 0,
+        tcp_ack: 0,
+        tcp_flags: 0,
+        tcp_window: 0,
+        payload_len: 0,
+        has_l2_span: false,
+        l2_span: empty_span,
+        has_l3_span: false,
+        l3_span: empty_span,
+        has_l4_span: false,
+        l4_span: empty_span,
+        has_payload_span: false,
+        payload_span: empty_span,
+        is_truncated: raw.truncated_in_file || raw.caplen < raw.origlen,
+        is_malformed: false,
+        info: "",
+        error_note: if raw.truncated_in_file { "packet truncated at EOF" } else { "" },
+    }
+
+    let frame_end = raw.data_end
+    if linktype != 1u32 {
+        rec.error_note = "unsupported linktype"
+        rec.info = "linktype=$linktype"
+        return rec
+    }
+
+    rec.link_proto = "ETH"
+    if frame_end - raw.data_start < 14 {
+        rec.is_truncated = true
+        rec.is_malformed = true
+        rec.error_note = "ethernet header truncated"
+        return rec
+    }
+
+    let l3_start = raw.data_start + 14
+    let ethertype = read_u16_be(data, raw.data_start + 12)
+    // Handle single 802.1Q VLAN tag (0x8100).
+    if ethertype == 0x8100u16 {
+        if frame_end - l3_start < 4 {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "vlan tag truncated"
+            return rec
+        }
+        ethertype = read_u16_be(data, l3_start + 2)
+        l3_start = l3_start + 4
+    }
+
+    rec.has_l2_span = true
+    rec.l2_span = ByteSpan { start: raw.data_start, end: l3_start }
+
+    let l4_proto: u8 = 0
+    let l4_start: u64 = frame_end
+    let l3_payload_end: u64 = frame_end
+
+    if ethertype == 0x0806u16 {
+        rec.net_proto = "ARP"
+        rec.has_l3_span = true
+        rec.l3_span = ByteSpan { start: l3_start, end: frame_end }
+        if frame_end - l3_start >= 28 {
+            let oper = read_u16_be(data, l3_start + 6)
+            rec.src_ip = fmt_ipv4(data, l3_start + 14)
+            rec.dst_ip = fmt_ipv4(data, l3_start + 24)
+            if oper == 1u16 {
+                rec.info = "Who has ${rec.dst_ip}? Tell ${rec.src_ip}"
+            } else if oper == 2u16 {
+                rec.info = "${rec.src_ip} is at sender MAC"
+            } else {
+                rec.info = "ARP oper=$oper"
+            }
+        }
+        return rec
+    } else if ethertype == 0x0800u16 {
+        rec.net_proto = "IPv4"
+        if frame_end - l3_start < 20 {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "ipv4 header truncated"
+            return rec
+        }
+        let ver_ihl = data[l3_start]
+        let version = (ver_ihl >> 4) & 0x0fu8
+        let ihl = (ver_ihl & 0x0fu8).to_u64() * 4
+        if version != 4u8 || ihl < 20 {
+            rec.is_malformed = true
+            rec.error_note = "invalid ipv4 version or ihl"
+            rec.has_l3_span = true
+            rec.l3_span = ByteSpan { start: l3_start, end: frame_end }
+            return rec
+        }
+        if frame_end - l3_start < ihl {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "ipv4 options truncated"
+            return rec
+        }
+        let total_len = read_u16_be(data, l3_start + 2).to_u64()
+        if total_len < ihl {
+            rec.is_malformed = true
+            rec.error_note = "ipv4 total_length smaller than header"
+            rec.has_l3_span = true
+            rec.l3_span = ByteSpan { start: l3_start, end: l3_start + ihl }
+            return rec
+        }
+        if l3_start + total_len < l3_payload_end {
+            l3_payload_end = l3_start + total_len
+        }
+        l4_proto = data[l3_start + 9]
+        rec.ip_id = read_u16_be(data, l3_start + 4)
+        let frag_field = read_u16_be(data, l3_start + 6)
+        rec.ip_more_fragments = (frag_field & 0x2000u16) != 0u16
+        rec.ip_frag_offset = (frag_field & 0x1fffu16) * 8u16
+        rec.is_fragment = rec.ip_more_fragments || rec.ip_frag_offset > 0u16
+        rec.src_ip = fmt_ipv4(data, l3_start + 12)
+        rec.dst_ip = fmt_ipv4(data, l3_start + 16)
+        l4_start = l3_start + ihl
+        rec.has_l3_span = true
+        rec.l3_span = ByteSpan { start: l3_start, end: l4_start }
+        if rec.is_fragment {
+            rec.payload_len = if l3_payload_end > l4_start { l3_payload_end - l4_start } else { 0 }
+            if rec.payload_len > 0 {
+                rec.has_payload_span = true
+                rec.payload_span = ByteSpan { start: l4_start, end: l3_payload_end }
+            }
+            rec.info = "IPv4 fragment id=${rec.ip_id} off=${rec.ip_frag_offset} MF=${rec.ip_more_fragments} len=${rec.payload_len}"
+            return rec
+        }
+    } else if ethertype == 0x86ddu16 {
+        rec.net_proto = "IPv6"
+        if frame_end - l3_start < 40 {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "ipv6 header truncated"
+            return rec
+        }
+        let version = (data[l3_start] >> 4) & 0x0fu8
+        if version != 6u8 {
+            rec.is_malformed = true
+            rec.error_note = "invalid ipv6 version"
+            rec.has_l3_span = true
+            rec.l3_span = ByteSpan { start: l3_start, end: l3_start + 40 }
+            return rec
+        }
+        let payload_len = read_u16_be(data, l3_start + 4).to_u64()
+        l4_proto = data[l3_start + 6]
+        rec.src_ip = fmt_ipv6(data, l3_start + 8)
+        rec.dst_ip = fmt_ipv6(data, l3_start + 24)
+        l4_start = l3_start + 40
+        if l4_start + payload_len < l3_payload_end {
+            l3_payload_end = l4_start + payload_len
+        }
+        // Walk IPv6 extension headers (bounded to 8 hops): Hop-by-Hop (0), Routing (43), Fragment (44), DestOpts (60)
+        let ext_hops: u64 = 0
+        while ext_hops < 8 && l4_start < l3_payload_end {
+            ext_hops = ext_hops + 1
+            if l4_proto == 0u8 || l4_proto == 43u8 || l4_proto == 60u8 {
+                if l3_payload_end - l4_start < 2 { break }
+                let nh = data[l4_start]
+                let ext_len = (data[l4_start + 1].to_u64() + 1) * 8
+                if ext_len > l3_payload_end - l4_start { break }
+                l4_proto = nh
+                l4_start = l4_start + ext_len
+            } else if l4_proto == 44u8 {
+                // IPv6 Fragment Header (RFC 8200 §4.5): 8 bytes
+                if l3_payload_end - l4_start < 8 {
+                    rec.is_truncated = true
+                    rec.is_malformed = true
+                    rec.error_note = "ipv6 fragment header truncated"
+                    rec.has_l3_span = true
+                    rec.l3_span = ByteSpan { start: l3_start, end: l3_payload_end }
+                    return rec
+                }
+                let nh = data[l4_start]
+                let frag_off_m = read_u16_be(data, l4_start + 2)
+                rec.ip_frag_offset = frag_off_m & 0xfff8u16
+                rec.ip_more_fragments = (frag_off_m & 0x0001u16) != 0u16
+                rec.ip_id = (read_u32_be(data, l4_start + 4) & 0xffffu32).to_u16()
+                rec.is_fragment = true
+                l4_proto = nh
+                l4_start = l4_start + 8
+                rec.has_l3_span = true
+                rec.l3_span = ByteSpan { start: l3_start, end: l4_start }
+                rec.payload_len = if l3_payload_end > l4_start { l3_payload_end - l4_start } else { 0 }
+                if rec.payload_len > 0 {
+                    rec.has_payload_span = true
+                    rec.payload_span = ByteSpan { start: l4_start, end: l3_payload_end }
+                }
+                rec.info = "IPv6 fragment id=${rec.ip_id} off=${rec.ip_frag_offset} M=${rec.ip_more_fragments} len=${rec.payload_len}"
+                return rec
+            } else {
+                break
+            }
+        }
+        rec.has_l3_span = true
+        rec.l3_span = ByteSpan { start: l3_start, end: l4_start }
+    } else {
+        rec.net_proto = "OTHER"
+        rec.info = "ethertype=0x${fmt_hex_byte((ethertype >> 8).to_u8())}${fmt_hex_byte((ethertype & 0xffu16).to_u8())}"
+        return rec
+    }
+
+    if l4_start > l3_payload_end {
+        return rec
+    }
+    let avail = l3_payload_end - l4_start
+
+    if l4_proto == 6u8 {
+        rec.transport_proto = "TCP"
+        if avail < 20 {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "tcp header truncated"
+            return rec
+        }
+        let hdr_len = ((data[l4_start + 12] >> 4) & 0x0fu8).to_u64() * 4
+        if hdr_len < 20 || hdr_len > avail {
+            rec.is_malformed = true
+            rec.error_note = "invalid tcp data offset"
+            rec.has_l4_span = true
+            rec.l4_span = ByteSpan { start: l4_start, end: l3_payload_end }
+            return rec
+        }
+        rec.src_port = read_u16_be(data, l4_start)
+        rec.dst_port = read_u16_be(data, l4_start + 2)
+        rec.tcp_seq = read_u32_be(data, l4_start + 4)
+        rec.tcp_ack = read_u32_be(data, l4_start + 8)
+        rec.tcp_flags = data[l4_start + 13]
+        rec.tcp_window = read_u16_be(data, l4_start + 14)
+        rec.has_l4_span = true
+        rec.l4_span = ByteSpan { start: l4_start, end: l4_start + hdr_len }
+        rec.payload_len = avail - hdr_len
+        if rec.payload_len > 0 {
+            rec.has_payload_span = true
+            rec.payload_span = ByteSpan { start: l4_start + hdr_len, end: l3_payload_end }
+            let http_line = peek_http_info(data, rec.payload_span.start, rec.payload_span.end)
+            if http_line.len() > 0 {
+                rec.app_proto = "HTTP"
+                rec.info = http_line
+            } else {
+                let tls_line = peek_tls_info(data, rec.payload_span.start, rec.payload_span.end)
+                if tls_line.len() > 0 {
+                    rec.app_proto = "TLS"
+                    rec.info = tls_line
+                }
+            }
+        }
+        if rec.app_proto.len() == 0 {
+            if rec.src_port == 53u16 || rec.dst_port == 53u16 {
+                rec.app_proto = "DNS"
+            } else if rec.src_port == 443u16 || rec.dst_port == 443u16 {
+                rec.app_proto = "TLS"
+            } else if rec.src_port == 80u16 || rec.dst_port == 80u16 {
+                rec.app_proto = "HTTP"
+            }
+        }
+        if rec.info.len() == 0 {
+            rec.info = "Seq=${rec.tcp_seq} Ack=${rec.tcp_ack} Win=${rec.tcp_window} Len=${rec.payload_len}"
+        }
+    } else if l4_proto == 17u8 {
+        rec.transport_proto = "UDP"
+        if avail < 8 {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "udp header truncated"
+            return rec
+        }
+        rec.src_port = read_u16_be(data, l4_start)
+        rec.dst_port = read_u16_be(data, l4_start + 2)
+        let udp_len = read_u16_be(data, l4_start + 4).to_u64()
+        if udp_len < 8 {
+            rec.is_malformed = true
+            rec.error_note = "udp length smaller than header"
+        }
+        rec.has_l4_span = true
+        rec.l4_span = ByteSpan { start: l4_start, end: l4_start + 8 }
+        rec.payload_len = avail - 8
+        if rec.payload_len > 0 {
+            rec.has_payload_span = true
+            rec.payload_span = ByteSpan { start: l4_start + 8, end: l3_payload_end }
+        }
+        if rec.src_port == 53u16 || rec.dst_port == 53u16 {
+            rec.app_proto = "DNS"
+        } else if rec.src_port == 67u16 || rec.dst_port == 67u16 || rec.src_port == 68u16 || rec.dst_port == 68u16 {
+            rec.app_proto = "DHCP"
+        } else if rec.src_port == 443u16 || rec.dst_port == 443u16 {
+            rec.app_proto = "QUIC"
+        }
+        rec.info = "${rec.src_port} -> ${rec.dst_port} Len=${rec.payload_len}"
+    } else if l4_proto == 1u8 {
+        rec.transport_proto = "ICMP"
+        rec.has_l4_span = true
+        rec.l4_span = ByteSpan { start: l4_start, end: l3_payload_end }
+        if avail >= 2 {
+            let icmp_type = data[l4_start].to_u64()
+            let icmp_code = data[l4_start + 1].to_u64()
+            rec.info = match icmp_type {
+                0 => "Echo reply",
+                8 => "Echo request",
+                3 => "Destination unreachable (code $icmp_code)",
+                11 => "Time exceeded (code $icmp_code)",
+                _ => "ICMP type=$icmp_type code=$icmp_code",
+            }
+        }
+    } else if l4_proto == 58u8 {
+        rec.transport_proto = "ICMPv6"
+        rec.has_l4_span = true
+        rec.l4_span = ByteSpan { start: l4_start, end: l3_payload_end }
+        if avail >= 2 {
+            rec.info = "ICMPv6 type=${data[l4_start].to_u64()} code=${data[l4_start + 1].to_u64()}"
+        }
+    }
+
+    rec
+}

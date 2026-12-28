@@ -1,0 +1,11 @@
+Package {
+    name: "argus_cli"
+    version: "0.2.0"
+    entry: "argus_cli.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "argus_core", source: .Path { path: "../argus_core" }, caps: [] }
+        Dep { name: "argus_capture", source: .Path { path: "../argus_capture" }, allow_ffi: true }
+        Dep { name: "argus_ai", source: .Path { path: "../argus_ai" }, allow_ffi: true }
+    ]
+}

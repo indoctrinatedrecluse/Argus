@@ -1,0 +1,27 @@
+Package {
+    name: "argus_ai"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "argus_http_post_json",
+            "argus_http_post_async_start",
+            "argus_http_post_async_poll",
+            "argus_http_post_async_cancel",
+            "argus_dpapi_protect",
+            "argus_dpapi_unprotect",
+        ]
+        windows: Link {
+            c_sources: ["native/argus_ai_shim.c"]
+            libs: ["winhttp", "crypt32"]
+        }
+        linux: Link {
+            c_sources: ["native/argus_ai_shim.c"]
+        }
+        macos: Link {
+            c_sources: ["native/argus_ai_shim.c"]
+        }
+    }
+    deps: [
+        Dep { name: "argus_core", source: .Path { path: "../argus_core" }, caps: [] }
+    ]
+}

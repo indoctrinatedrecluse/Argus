@@ -1,0 +1,402 @@
+namespace argus_core
+
+priv fn tls_version_name(ver: u16) -> str {
+    match ver {
+        0x0300u16 => "SSL 3.0",
+        0x0301u16 => "TLS 1.0",
+        0x0302u16 => "TLS 1.1",
+        0x0303u16 => "TLS 1.2",
+        0x0304u16 => "TLS 1.3",
+        _ => "0x${fmt_hex_byte((ver >> 8).to_u8())}${fmt_hex_byte((ver & 0xffu16).to_u8())}",
+    }
+}
+
+priv fn tls_cipher_name(cs: u16) -> str {
+    match cs {
+        0x1301u16 => "TLS_AES_128_GCM_SHA256",
+        0x1302u16 => "TLS_AES_256_GCM_SHA384",
+        0x1303u16 => "TLS_CHACHA20_POLY1305_SHA256",
+        0xc02fu16 => "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        0xc030u16 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        0xc02bu16 => "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        0xc02cu16 => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        0xcca8u16 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        0xcca9u16 => "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        0x002fu16 => "TLS_RSA_WITH_AES_128_CBC_SHA",
+        0x0035u16 => "TLS_RSA_WITH_AES_256_CBC_SHA",
+        0x000au16 => "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+        0x0004u16 => "TLS_RSA_WITH_RC4_128_MD5",
+        0x0005u16 => "TLS_RSA_WITH_RC4_128_SHA",
+        0x0000u16 => "TLS_NULL_WITH_NULL_NULL",
+        _ => "0x${fmt_hex_byte((cs >> 8).to_u8())}${fmt_hex_byte((cs & 0xffu16).to_u8())}",
+    }
+}
+
+priv fn is_legacy_cipher(cs: u16) -> bool {
+    cs == 0x0000u16 || cs == 0x0001u16 || cs == 0x0002u16 || cs == 0x0003u16
+        || cs == 0x0004u16 || cs == 0x0005u16 || cs == 0x000au16
+}
+
+priv fn tls_alert_desc(code: u8) -> str {
+    match code {
+        0 => "close_notify",
+        10 => "unexpected_message",
+        20 => "bad_record_mac",
+        22 => "record_overflow",
+        40 => "handshake_failure",
+        42 => "bad_certificate",
+        43 => "unsupported_certificate",
+        44 => "certificate_revoked",
+        45 => "certificate_expired",
+        46 => "certificate_unknown",
+        47 => "illegal_parameter",
+        48 => "unknown_ca",
+        49 => "access_denied",
+        50 => "decode_error",
+        51 => "decrypt_error",
+        70 => "protocol_version",
+        71 => "insufficient_security",
+        80 => "internal_error",
+        86 => "inappropriate_fallback",
+        90 => "user_canceled",
+        109 => "missing_extension",
+        112 => "unrecognized_name",
+        116 => "certificate_required",
+        120 => "no_application_protocol",
+        _ => "alert_$code",
+    }
+}
+
+priv fn parse_sni_ext(data: [u8], ext_start: u64, ext_end: u64) -> str {
+    if ext_end - ext_start < 5 {
+        return ""
+    }
+    let list_len = read_u16_be(data, ext_start).to_u64()
+    let pos = ext_start + 2
+    let list_end = if pos + list_len < ext_end { pos + list_len } else { ext_end }
+    while pos + 3 <= list_end {
+        let name_type = data[pos]
+        let name_len = read_u16_be(data, pos + 1).to_u64()
+        pos = pos + 3
+        if pos + name_len > list_end {
+            return ""
+        }
+        if name_type == 0u8 && name_len > 0 {
+            return std.text.from_utf8_lossy(data[pos..pos + name_len])
+        }
+        pos = pos + name_len
+    }
+    ""
+}
+
+priv fn parse_alpn_ext(data: [u8], ext_start: u64, ext_end: u64) -> str {
+    if ext_end - ext_start < 3 {
+        return ""
+    }
+    let list_len = read_u16_be(data, ext_start).to_u64()
+    let pos = ext_start + 2
+    let list_end = if pos + list_len < ext_end { pos + list_len } else { ext_end }
+    let out = ""
+    while pos < list_end {
+        let plen = data[pos].to_u64()
+        pos = pos + 1
+        if plen == 0 || pos + plen > list_end {
+            break
+        }
+        if out.len() > 0 {
+            out.push(",")
+        }
+        out.push(std.text.from_utf8_lossy(data[pos..pos + plen]))
+        pos = pos + plen
+    }
+    out
+}
+
+priv fn is_hrr_random(data: [u8], rand_start: u64) -> bool {
+    // RFC 8446 HelloRetryRequest SHA-256("HelloRetryRequest") first 8 bytes.
+    data[rand_start] == 0xcfu8
+        && data[rand_start + 1] == 0x21u8
+        && data[rand_start + 2] == 0xadu8
+        && data[rand_start + 3] == 0x74u8
+        && data[rand_start + 4] == 0xe5u8
+        && data[rand_start + 5] == 0x9au8
+        && data[rand_start + 6] == 0x61u8
+        && data[rand_start + 7] == 0x11u8
+}
+
+priv fn parse_client_hello(data: [u8], body_start: u64, body_end: u64, mut sess: TlsSession) {
+    if body_end - body_start < 34 {
+        sess.parse_warning = "tls client_hello truncated"
+        return
+    }
+    let legacy_ver = read_u16_be(data, body_start)
+    let best_ver = legacy_ver
+    let cr_hex = ""
+    for ri in 0..32u64 {
+        cr_hex.push(fmt_hex_byte(data[body_start + 2 + ri]))
+    }
+    sess.client_random_hex = cr_hex
+    let pos = body_start + 34 // version (2) + random (32)
+    if pos >= body_end {
+        sess.client_max_version = tls_version_name(best_ver)
+        return
+    }
+    let sid_len = data[pos].to_u64()
+    pos = pos + 1
+    if pos + sid_len + 2 > body_end {
+        sess.parse_warning = "tls client_hello session_id truncated"
+        sess.client_max_version = tls_version_name(best_ver)
+        return
+    }
+    pos = pos + sid_len
+
+    let cs_len = read_u16_be(data, pos).to_u64()
+    pos = pos + 2
+    if pos + cs_len > body_end || (cs_len % 2) != 0 {
+        sess.parse_warning = "tls client_hello cipher_suites truncated"
+        sess.client_max_version = tls_version_name(best_ver)
+        return
+    }
+    let ci = pos
+    while ci + 2 <= pos + cs_len {
+        let cs = read_u16_be(data, ci)
+        if is_legacy_cipher(cs) {
+            sess.legacy_cipher_offered = true
+        }
+        ci = ci + 2
+    }
+    pos = pos + cs_len
+
+    if pos >= body_end {
+        sess.client_max_version = tls_version_name(best_ver)
+        return
+    }
+    let comp_len = data[pos].to_u64()
+    pos = pos + 1
+    if pos + comp_len + 2 > body_end {
+        sess.client_max_version = tls_version_name(best_ver)
+        return
+    }
+    pos = pos + comp_len
+
+    let ext_total = read_u16_be(data, pos).to_u64()
+    pos = pos + 2
+    let ext_end = if pos + ext_total < body_end { pos + ext_total } else { body_end }
+
+    while pos + 4 <= ext_end {
+        let etype = read_u16_be(data, pos)
+        let elen = read_u16_be(data, pos + 2).to_u64()
+        pos = pos + 4
+        if pos + elen > ext_end {
+            sess.parse_warning = "tls client_hello extension truncated"
+            break
+        }
+        if etype == 0x0000u16 {
+            let sni = parse_sni_ext(data, pos, pos + elen)
+            if sni.len() > 0 { sess.sni = sni }
+        } else if etype == 0x0010u16 {
+            let alpn = parse_alpn_ext(data, pos, pos + elen)
+            if alpn.len() > 0 { sess.client_alpn = alpn }
+        } else if etype == 0x002bu16 && elen >= 3 {
+            let vlen = data[pos].to_u64()
+            let vp = pos + 1
+            let ve = if vp + vlen < pos + elen { vp + vlen } else { pos + elen }
+            while vp + 2 <= ve {
+                let ver = read_u16_be(data, vp)
+                if (ver == 0x0303u16 || ver == 0x0304u16) && ver > best_ver {
+                    best_ver = ver
+                }
+                vp = vp + 2
+            }
+        }
+        pos = pos + elen
+    }
+
+    sess.client_max_version = tls_version_name(best_ver)
+}
+
+priv fn parse_server_hello(data: [u8], body_start: u64, body_end: u64, mut sess: TlsSession) {
+    if body_end - body_start < 38 {
+        sess.parse_warning = "tls server_hello truncated"
+        return
+    }
+    let neg_ver = read_u16_be(data, body_start)
+    let sr_hex = ""
+    for ri in 0..32u64 {
+        sr_hex.push(fmt_hex_byte(data[body_start + 2 + ri]))
+    }
+    sess.server_random_hex = sr_hex
+    if is_hrr_random(data, body_start + 2) {
+        sess.hello_retry_request = true
+    }
+    let pos = body_start + 34
+    let sid_len = data[pos].to_u64()
+    pos = pos + 1
+    if pos + sid_len + 3 > body_end {
+        sess.parse_warning = "tls server_hello session_id truncated"
+        sess.negotiated_version = tls_version_name(neg_ver)
+        return
+    }
+    pos = pos + sid_len
+    let cs = read_u16_be(data, pos)
+    sess.cipher_suite = tls_cipher_name(cs)
+    pos = pos + 3 // cipher (2) + compression (1)
+
+    if pos + 2 <= body_end {
+        let ext_total = read_u16_be(data, pos).to_u64()
+        pos = pos + 2
+        let ext_end = if pos + ext_total < body_end { pos + ext_total } else { body_end }
+        while pos + 4 <= ext_end {
+            let etype = read_u16_be(data, pos)
+            let elen = read_u16_be(data, pos + 2).to_u64()
+            pos = pos + 4
+            if pos + elen > ext_end {
+                sess.parse_warning = "tls server_hello extension truncated"
+                break
+            }
+            if etype == 0x0010u16 {
+                let alpn = parse_alpn_ext(data, pos, pos + elen)
+                if alpn.len() > 0 { sess.server_alpn = alpn }
+            } else if etype == 0x002bu16 && elen == 2 {
+                neg_ver = read_u16_be(data, pos)
+            }
+            pos = pos + elen
+        }
+    }
+
+    sess.negotiated_version = tls_version_name(neg_ver)
+    if sess.client_max_version == "TLS 1.3" && sess.negotiated_version != "TLS 1.3" && sess.negotiated_version.len() > 0 {
+        sess.downgrade_observed = true
+    }
+}
+
+/// Extract read-only TLS handshake metadata and alerts across TCP flows (zero decryption).
+pub fn analyze_tls_sessions(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<TlsSession> {
+    let sessions: Vec<TlsSession> = []
+    let flow_to_idx: Map<u64, u64> = Map.new()
+
+    for idx in 0..packets.len() {
+        let pkt = packets[idx]
+        if pkt.transport_proto != "TCP" || !pkt.has_payload_span {
+            continue
+        }
+        let start = pkt.payload_span.start
+        let end = pkt.payload_span.end
+        if end - start < 5 {
+            continue
+        }
+        let ctype = data[start]
+        let ver_maj = data[start + 1]
+        let ver_min = data[start + 2]
+        if (ctype < 20u8 || ctype > 23u8) || ver_maj != 3u8 || ver_min > 4u8 {
+            continue
+        }
+        let rec_len = read_u16_be(data, start + 3).to_u64()
+        let rec_start = start + 5
+        let rec_end = if rec_start + rec_len < end { rec_start + rec_len } else { end }
+
+        let fid = packet_flow_ids[idx]
+        let sidx: u64 = 0
+        if flow_to_idx.lookup(fid) is .Some(existing) {
+            sidx = existing
+        } else {
+            sidx = sessions.len()
+            flow_to_idx.insert(fid, sidx)
+            sessions.push(TlsSession {
+                id: sidx + 1,
+                flow_id: fid,
+                client: fmt_endpoint(pkt.src_ip, pkt.src_port),
+                server: fmt_endpoint(pkt.dst_ip, pkt.dst_port),
+                client_random_hex: "",
+                server_random_hex: "",
+                sni: "",
+                has_cert: false,
+                cert_chain_len: 0,
+                cert_subject_cn: "",
+                cert_issuer_cn: "",
+                cert_not_before: "",
+                cert_not_after: "",
+                cert_san_dns: "",
+                cert_self_signed: false,
+                cert_packet_id: 0,
+                client_alpn: "",
+                server_alpn: "",
+                client_max_version: "",
+                negotiated_version: "",
+                cipher_suite: "",
+                legacy_cipher_offered: false,
+                downgrade_observed: false,
+                hello_retry_request: false,
+                has_client_hello: false,
+                has_server_hello: false,
+                client_hello_packet_id: 0,
+                server_hello_packet_id: 0,
+                handshake_latency_us: 0,
+                latency_known: false,
+                alert_count: 0,
+                last_alert_level: "",
+                last_alert_desc: "",
+                last_alert_packet_id: 0,
+                last_alert_span: ByteSpan { start: start, end: start },
+                app_data_packets: 0,
+                parse_warning: "",
+            })
+        }
+
+        if ctype == 22u8 && rec_end - rec_start >= 4 {
+            let hs_type = data[rec_start]
+            let hs_len = (data[rec_start + 1].to_u64() << 16)
+                | (data[rec_start + 2].to_u64() << 8)
+                | data[rec_start + 3].to_u64()
+            let hs_body_start = rec_start + 4
+            let hs_body_end = if hs_body_start + hs_len < rec_end { hs_body_start + hs_len } else { rec_end }
+            if hs_type == 1u8 {
+                sessions[sidx].has_client_hello = true
+                sessions[sidx].client_hello_packet_id = pkt.id
+                sessions[sidx].client = fmt_endpoint(pkt.src_ip, pkt.src_port)
+                sessions[sidx].server = fmt_endpoint(pkt.dst_ip, pkt.dst_port)
+                parse_client_hello(data, hs_body_start, hs_body_end, mut sessions[sidx])
+            } else if hs_type == 2u8 {
+                sessions[sidx].has_server_hello = true
+                sessions[sidx].server_hello_packet_id = pkt.id
+                let ch_pid = sessions[sidx].client_hello_packet_id
+                if ch_pid > 0 && ch_pid <= packets.len() {
+                    let ch_ts = packets[ch_pid - 1].ts_ns
+                    if pkt.ts_ns >= ch_ts && ch_ts > 0 {
+                        sessions[sidx].handshake_latency_us = (pkt.ts_ns - ch_ts) / 1000
+                        sessions[sidx].latency_known = true
+                    }
+                }
+                parse_server_hello(data, hs_body_start, hs_body_end, mut sessions[sidx])
+            } else if hs_type == 11u8 {
+                if parse_tls_certificate_body(data, hs_body_start, hs_body_end) is .Some(cert) {
+                    sessions[sidx].has_cert = true
+                    sessions[sidx].cert_chain_len = cert.chain_len
+                    sessions[sidx].cert_subject_cn = cert.subject_cn
+                    sessions[sidx].cert_issuer_cn = cert.issuer_cn
+                    sessions[sidx].cert_not_before = cert.not_before
+                    sessions[sidx].cert_not_after = cert.not_after
+                    sessions[sidx].cert_san_dns = cert.san_dns
+                    sessions[sidx].cert_self_signed = cert.is_self_signed
+                    sessions[sidx].cert_packet_id = pkt.id
+                }
+            }
+        } else if ctype == 21u8 && rec_end - rec_start >= 2 {
+            let lvl = data[rec_start]
+            let desc = data[rec_start + 1]
+            sessions[sidx].alert_count = sessions[sidx].alert_count + 1
+            sessions[sidx].last_alert_level = if lvl == 2u8 { "fatal" } else if lvl == 1u8 { "warning" } else { "level_$lvl" }
+            sessions[sidx].last_alert_desc = tls_alert_desc(desc)
+            sessions[sidx].last_alert_packet_id = pkt.id
+            sessions[sidx].last_alert_span = pkt.payload_span
+        } else if ctype == 23u8 {
+            sessions[sidx].app_data_packets = sessions[sidx].app_data_packets + 1
+        }
+    }
+
+    sessions
+}

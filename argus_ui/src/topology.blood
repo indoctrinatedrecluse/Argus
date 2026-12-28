@@ -1,0 +1,227 @@
+namespace argus_ui
+
+@derive(Copy)
+pub struct TopoNode {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+    pub severity: u8
+    pub share: f32
+}
+
+@derive(Copy)
+pub struct TopoEdge {
+    pub from_idx: u64
+    pub to_idx: u64
+    pub severity: u8
+    pub weight: f32
+    pub is_dns: bool
+}
+
+pub struct TopoLayout {
+    pub nodes: Vec<TopoNode>
+    pub edges: Vec<TopoEdge>
+    pub node_ips: Vec<str>
+    pub node_roles: Vec<str>
+}
+
+priv fn approx_cos(rad: f32) -> f32 {
+    // Wrap into [-pi, pi] and compute accurate 6th-order Taylor cosine.
+    let pi: f32 = 3.14159265
+    let two_pi: f32 = 6.2831853
+    let x = rad
+    while x > pi { x = x - two_pi }
+    while x < (0.0 - pi) { x = x + two_pi }
+    let x2 = x * x
+    1.0 - x2 / 2.0 + (x2 * x2) / 24.0 - (x2 * x2 * x2) / 720.0
+}
+
+priv fn approx_sin(rad: f32) -> f32 {
+    approx_cos(rad - 1.5707963)
+}
+
+priv fn strip_port(ep: str) -> str {
+    // IPv6 literals contain multiple colons; only strip `:port` when single colon or bracketed.
+    let parts = ep.split(":")
+    if parts.len() == 2 {
+        parts[0].clone()
+    } else {
+        ep.clone()
+    }
+}
+
+priv fn find_node_index(ips: [str], target: str) -> Option<u64> {
+    for i in 0..ips.len() {
+        if ips[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Compute a deterministic hub-and-spoke topology layout from real host and flow statistics.
+pub fn build_topology_layout(
+    hosts: [argus_core.HostStat],
+    flows: [argus_core.FlowSummary],
+    findings: [argus_core.Finding],
+    width: f32,
+    height: f32,
+) -> TopoLayout {
+    let max_nodes: u64 = 12
+    let count = if hosts.len() < max_nodes { hosts.len() } else { max_nodes }
+    let nodes: Vec<TopoNode> = []
+    let node_ips: Vec<str> = []
+    let node_roles: Vec<str> = []
+    let edges: Vec<TopoEdge> = []
+
+    if count == 0 {
+        return TopoLayout { nodes: nodes, edges: edges, node_ips: node_ips, node_roles: node_roles }
+    }
+
+    let cx = width * 0.50
+    let cy = height * 0.52
+    let rx = width * 0.36
+    let ry = height * 0.34
+    let max_bytes = if hosts[0].total_bytes > 0 { hosts[0].total_bytes.to_f32() } else { 1.0 }
+
+    for i in 0..count {
+        let h = hosts[i]
+        let share = h.total_bytes.to_f32() / max_bytes
+        let radius = 10.0 + share * 12.0
+        let x = cx
+        let y = cy
+        if i > 0 && count > 1 {
+            let ring_n = (count - 1).to_f32()
+            let angle = (0.0 - 1.5707963) + ((i - 1).to_f32() / ring_n) * 6.2831853
+            x = cx + approx_cos(angle) * rx
+            y = cy + approx_sin(angle) * ry
+        }
+        nodes.push(TopoNode { x: x, y: y, radius: radius, severity: h.severity_level, share: share })
+        node_ips.push(h.ip.clone())
+        node_roles.push(h.role_hint.clone())
+    }
+
+    // Build worst-severity map per flow ID from real diagnostic findings.
+    let flow_sev: Map<u64, u8> = Map.new()
+    for f in findings {
+        if f.flow_id == 0 { continue }
+        let lv: u8 = if f.severity == "High" { 2u8 } else if f.severity == "Medium" { 1u8 } else { 0u8 }
+        let prev = flow_sev.lookup(f.flow_id) ?? 0u8
+        if lv > prev {
+            flow_sev.insert(f.flow_id, lv)
+        }
+    }
+
+    let max_flow_b: f32 = 1.0
+    for fl in flows {
+        let fb = fl.bytes.to_f32()
+        if fb > max_flow_b { max_flow_b = fb }
+    }
+
+    for fl in flows {
+        let ip_a = strip_port(fl.endpoint_a)
+        let ip_b = strip_port(fl.endpoint_b)
+        if ip_a == ip_b { continue }
+        let .Some(ia) = find_node_index(node_ips, ip_a) else { continue }
+        let .Some(ib) = find_node_index(node_ips, ip_b) else { continue }
+        let sev = flow_sev.lookup(fl.id) ?? 0u8
+        let is_dns = fl.endpoint_a.ends_with(":53") || fl.endpoint_b.ends_with(":53")
+        edges.push(TopoEdge {
+            from_idx: ia,
+            to_idx: ib,
+            severity: sev,
+            weight: fl.bytes.to_f32() / max_flow_b,
+            is_dns: is_dns,
+        })
+    }
+
+    TopoLayout { nodes: nodes, edges: edges, node_ips: node_ips, node_roles: node_roles }
+}
+
+/// Paint a real dynamic topology layout onto a `ui.canvas.Ctx`.
+pub fn paint_topology_layout(mut c: ui.canvas.Ctx, layout: TopoLayout) {
+    let w = c.bounds.w
+    let h = c.bounds.h
+
+    // Subtle forensic coordinate grid
+    let grid_col = ui.Color.from_rgb(0x1f3652u32, 0.28)
+    let grid_st = ui.canvas.StrokeStyle.plain(grid_col)
+    let gx: f32 = 32.0
+    while gx < w {
+        c.line(ui.canvas.Pt.new(gx, 0.0), ui.canvas.Pt.new(gx, h), grid_st)
+        gx = gx + 38.0
+    }
+    let gy: f32 = 28.0
+    while gy < h {
+        c.line(ui.canvas.Pt.new(0.0, gy), ui.canvas.Pt.new(w, gy), grid_st)
+        gy = gy + 38.0
+    }
+
+    if layout.nodes.len() == 0 {
+        return
+    }
+
+    let c_cyan = ui.Color.from_rgb(0x2dd4f5u32, 1.0)
+    let c_green = ui.Color.from_rgb(0x2ce59bu32, 1.0)
+    let c_amber = ui.Color.from_rgb(0xf5b942u32, 1.0)
+    let c_red = ui.Color.from_rgb(0xff5b6bu32, 1.0)
+
+    // Draw real edges colored by worst finding severity
+    for e in layout.edges {
+        let a = layout.nodes[e.from_idx]
+        let b = layout.nodes[e.to_idx]
+        let pa = ui.canvas.Pt.new(a.x, a.y)
+        let pb = ui.canvas.Pt.new(b.x, b.y)
+        let mx = (a.x + b.x) * 0.5
+        let my = (a.y + b.y) * 0.5 - 12.0 - e.weight * 14.0
+        let ctrl = ui.canvas.Pt.new(mx, my)
+        let stroke_w = 1.4 + e.weight * 1.8
+        let col = if e.severity >= 2u8 {
+            c_red.with_alpha(0.88)
+        } else if e.severity == 1u8 || e.is_dns {
+            c_amber.with_alpha(0.82)
+        } else {
+            c_cyan.with_alpha(0.65)
+        }
+        let st = ui.canvas.StrokeStyle {
+            width: stroke_w,
+            ink: col,
+            dash_period: if e.severity >= 2u8 { 0.0 } else { 11.0 },
+            dash_duty: 0.58,
+            drift: ui.canvas.Drift.Slide { period_ns: if e.severity >= 2u8 { 1400000000 } else { 2400000000 } },
+        }
+        c.quad_bezier(pa, ctrl, pb, st)
+
+        if e.weight > 0.25 || e.severity > 0u8 {
+            c.pulse(
+                pa,
+                ctrl,
+                pb,
+                0.0,
+                0.24,
+                9.0,
+                ui.canvas.StrokeStyle {
+                    width: stroke_w + 1.2,
+                    ink: col.with_alpha(1.0),
+                    drift: ui.canvas.Drift.Slide { period_ns: if e.severity >= 2u8 { 1300000000 } else { 2000000000 } },
+                },
+            )
+        }
+    }
+
+    // Draw real nodes as glowing rings scaled by traffic share
+    for nd in layout.nodes {
+        let p = ui.canvas.Pt.new(nd.x, nd.y)
+        let col = if nd.severity >= 2u8 {
+            c_red
+        } else if nd.severity == 1u8 {
+            c_amber
+        } else if nd.share > 0.65 {
+            c_cyan
+        } else {
+            c_green
+        }
+        c.ring(p, nd.radius, 0.0, 6.2831853, 0.45 + nd.share * 0.55, ui.canvas.StrokeStyle { width: 2.6, ink: col })
+        c.arc(p, nd.radius * 0.45, 0.0, 6.2831853, ui.canvas.StrokeStyle { width: 2.0, ink: col.with_alpha(0.55) })
+    }
+}

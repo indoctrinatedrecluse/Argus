@@ -1,0 +1,220 @@
+namespace argus_core
+
+priv fn check_span_bounds(sp: ByteSpan, limit: u64) {
+    assert sp.start <= sp.end
+    assert sp.end <= limit
+}
+
+priv fn check_report_invariants(data: [u8], report: AnalysisReport) {
+    let limit = data.len()
+    assert report.capture.packet_count == report.packets.len()
+
+    for p in report.packets {
+        check_span_bounds(p.data_span, limit)
+        if p.has_l2_span { check_span_bounds(p.l2_span, limit) }
+        if p.has_l3_span { check_span_bounds(p.l3_span, limit) }
+        if p.has_l4_span { check_span_bounds(p.l4_span, limit) }
+        if p.has_payload_span { check_span_bounds(p.payload_span, limit) }
+    }
+
+    for tx in report.dns_transactions {
+        check_span_bounds(tx.query_span, limit)
+        check_span_bounds(tx.response_span, limit)
+    }
+
+    for st in report.tcp_streams {
+        for seg in st.segments {
+            check_span_bounds(seg.span, limit)
+        }
+    }
+
+    let h = compute_health(report)
+    assert h.total_packets == report.packets.len()
+    assert h.normal_packets + h.warn_packets + h.anomaly_packets == h.total_packets
+
+    let _ps = compute_protocol_stats(report)
+    let _hs = compute_host_stats(report)
+    let tl = compute_timeline_buckets(report, 32)
+    assert tl.len() == 32
+
+    let sum_tl: u64 = 0
+    for bk in tl {
+        sum_tl = sum_tl + bk.packet_count
+    }
+    assert sum_tl == report.packets.len()
+}
+
+/// Fuzz completely arbitrary bytes through `analyze_capture` (no panics, strict span bounds).
+test "fuzz arbitrary capture bytes" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.bytes(512)
+    try {
+        let r1 = analyze_capture(raw)?
+        check_report_invariants(raw, r1)
+        let j1 = report_to_json(r1)?
+        let r2 = analyze_capture(raw)?
+        let j2 = report_to_json(r2)?
+        assert j1 == j2
+    } catch {
+        std.Malformed { at } => assert at <= raw.len()
+        std.json.Bad { .. } => assert false
+    }
+}
+
+/// Fuzz classic PCAP with valid magic + mutated headers, lengths, and L2/L3/L4 bytes.
+test "fuzz mutated classic pcap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b = std.bytes.Bytes.new()
+    let magic_choice = t.pick(4)
+    match magic_choice {
+        0 => b.push_u32_le(0xa1b2c3d4u32),
+        1 => b.push_u32_be(0xa1b2c3d4u32),
+        2 => b.push_u32_le(0xa1b23c4du32),
+        _ => b.push_u32_be(0xa1b23c4du32),
+    }
+    let rest = t.bytes(384)
+    b.push_bytes(rest)
+    let raw = b.into_vec()
+    try {
+        let r = analyze_capture(raw)?
+        check_report_invariants(raw, r)
+    } catch {
+        std.Malformed { at } => assert at <= raw.len()
+    }
+}
+
+/// Fuzz PCAPNG with valid SHB magic + mutated block lengths, timestamps, and IDB options.
+test "fuzz mutated pcapng blocks and timestamps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let b = std.bytes.Bytes.new()
+    // Valid SHB header + BOM
+    b.push_u32_le(0x0a0d0d0au32)
+    b.push_u32_le(28u32)
+    let be = t.pick(2) == 1
+    if be {
+        b.push_u32_be(0x1a2b3c4du32)
+    } else {
+        b.push_u32_le(0x1a2b3c4du32)
+    }
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+    b.push_u64_le(0xffffffffffffffffu64)
+    b.push_u32_le(28u32)
+
+    // Mutated IDB with arbitrary if_tsresol byte
+    let tsresol = t.pick(256).to_u8()
+    b.push_u32_le(0x00000001u32)
+    b.push_u32_le(32u32)
+    b.push_u16_le(1u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(65535u32)
+    b.push_u16_le(9u16)
+    b.push_u16_le(1u16)
+    b.push_byte(tsresol)
+    b.push_bytes([0, 0, 0])
+    b.push_u16_le(0u16)
+    b.push_u16_le(0u16)
+    b.push_u32_le(32u32)
+
+    // Mutated EPB with arbitrary 64-bit timestamp and payload
+    let ts_hi = t.pick(65536).to_u32() * 65537u32
+    let ts_lo = t.pick(65536).to_u32() * 65537u32
+    let frame = t.bytes(160)
+    let pad = (4 - (frame.len() % 4)) % 4
+    let total = (32 + frame.len() + pad).to_u32()
+    b.push_u32_le(0x00000006u32)
+    b.push_u32_le(total)
+    b.push_u32_le(0u32)
+    b.push_u32_le(ts_hi)
+    b.push_u32_le(ts_lo)
+    b.push_u32_le(frame.len().to_u32())
+    b.push_u32_le(frame.len().to_u32())
+    b.push_bytes(frame)
+    for _ in 0..pad { b.push_byte(0u8) }
+    b.push_u32_le(total)
+
+    let raw = b.into_vec()
+    try {
+        let r = analyze_capture(raw)?
+        check_report_invariants(raw, r)
+    } catch {
+        std.Malformed { at } => assert at <= raw.len()
+    }
+}
+
+/// Fuzz hostile DNS payloads biased toward compression pointers (`0xC0`) and label loops.
+test "fuzz hostile dns compression pointers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let palette: [u8; 10] = [0xc0, 0xc1, 0x0c, 0x00, 0x01, 0x03, 0x3f, 0x80, 0xff, 0x41]
+    let dns_bytes = std.draw.bytes_biased(mut t, 96, palette, 75)
+    let frame = build_eth_ipv4_udp_frame([10, 0, 0, 1], [10, 0, 0, 53], 54321u16, 53u16, dns_bytes)
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    push_pcapng_epb_le(mut b, 0u32, 1000000, frame)
+    let raw = b.into_vec()
+    let r = analyze_capture(raw)?
+    check_report_invariants(raw, r)
+}
+
+/// Explicit regression: huge PCAPNG timestamp with coarse `if_tsresol` must not overflow u64.
+test "regression pcapng extreme timestamp overflow" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 0u8) // 10^0 = 1 tick per second
+    let frame = build_eth_ipv4_udp_frame([10, 0, 0, 1], [10, 0, 0, 2], 1234u16, 5678u16, b"hi")
+    push_pcapng_epb_le(mut b, 0u32, 0xffffffffffffffffu64, frame)
+    push_pcapng_epb_le(mut b, 0u32, 0u64, frame)
+    let raw = b.into_vec()
+    let r = analyze_capture(raw)?
+    check_report_invariants(raw, r)
+}
+
+/// Explicit regression: TCP sequence wrap-around across 0xFFFFFFFF -> 0x00000003.
+test "regression tcp stream sequence wraparound" {
+    let b = std.bytes.Bytes.new()
+    push_pcap_header(mut b)
+    push_eth_ipv4_tcp(mut b, 1000u32, 40000u16, 80u16, 0xfffffffdu32, 0u32, 0x18u8, b"ABCD")
+    push_eth_ipv4_tcp(mut b, 1001u32, 40000u16, 80u16, 0x00000001u32, 0u32, 0x18u8, b"EFGH")
+    let raw = b.into_vec()
+    let r = analyze_capture(raw)?
+    check_report_invariants(raw, r)
+    assert r.tcp_streams.len() == 1
+    assert r.tcp_streams[0].gap_count == 0
+    assert r.tcp_streams[0].overlap_bytes == 0
+    assert r.tcp_streams[0].a_to_b_bytes == 8
+    assert r.tcp_streams[0].a_to_b_preview == "ABCDEFGH"
+}
+
+/// Explicit regression: malformed IPv4/TCP/UDP lengths and truncated VLAN must not trap.
+test "regression truncated and malformed headers" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    // Truncated ethernet (5 bytes)
+    push_pcapng_epb_le(mut b, 0u32, 1000, [0x01, 0x02, 0x03, 0x04, 0x05])
+    // Truncated 802.1Q VLAN tag (15 bytes)
+    push_pcapng_epb_le(mut b, 0u32, 2000, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x81, 0x00, 0x00])
+    // IPv4 with IHL=2 (invalid < 5)
+    push_pcapng_epb_le(mut b, 0u32, 3000, [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x00,
+        0x42, 0x00, 0x00, 0x14, 0, 0, 0, 0, 64, 6, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+    ])
+    // IPv4 with total_len < IHL (total_len = 10, IHL = 20)
+    push_pcapng_epb_le(mut b, 0u32, 4000, [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0x00,
+        0x45, 0x00, 0x00, 0x0a, 0, 0, 0, 0, 64, 6, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8,
+    ])
+    // IPv6 truncated header
+    push_pcapng_epb_le(mut b, 0u32, 5000, [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x86, 0xdd,
+        0x60, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ])
+    let raw = b.into_vec()
+    let r = analyze_capture(raw)?
+    check_report_invariants(raw, r)
+    assert r.capture.packet_count == 5
+    for p in r.packets {
+        assert p.is_malformed || p.is_truncated
+    }
+}

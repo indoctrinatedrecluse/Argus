@@ -1,0 +1,487 @@
+namespace argus_core
+
+priv fn contains_id(ids: [u64], target: u64) -> bool {
+    for id in ids {
+        if id == target { return true }
+    }
+    false
+}
+
+/// Evaluate exhaustive deterministic diagnostic rules over all normalized layers and sessions.
+pub fn run_rules(
+    packets: [PacketRecord],
+    tracked: FlowTrackResult,
+    dns_txns: [DnsTransaction],
+    tls_sessions: [TlsSession],
+    http_txns: [HttpTransaction],
+    ws_sessions: [WsSession],
+    dhcp_txns: [DhcpTransaction],
+    tcp_streams: [TcpStreamSummary],
+) -> Vec<Finding> {
+    let findings: Vec<Finding> = []
+    let rv = rule_set_version()
+    let dns_latency_threshold_us: u64 = 200000
+    let http_latency_threshold_us: u64 = 500000
+
+    // 1. Malformed or truncated headers
+    let malformed_ev: Vec<EvidenceRef> = []
+    for pkt in packets {
+        if pkt.is_malformed || pkt.is_truncated {
+            let span = if pkt.has_l4_span {
+                pkt.l4_span
+            } else if pkt.has_l3_span {
+                pkt.l3_span
+            } else {
+                pkt.data_span
+            }
+            malformed_ev.push(EvidenceRef {
+                packet_id: pkt.id,
+                field_path: if pkt.has_l4_span { "l4" } else if pkt.has_l3_span { "l3" } else { "frame" },
+                span: span,
+                note: if pkt.error_note.len() > 0 { pkt.error_note.clone() } else { "truncated capture frame" },
+            })
+        }
+    }
+    if malformed_ev.len() > 0 {
+        findings.push(Finding {
+            rule_id: "RULE-MALFORMED-HEADER",
+            rule_version: rv.clone(),
+            severity: "High",
+            title: "Malformed or Truncated Packet Headers",
+            summary: "Detected ${malformed_ev.len()} packet(s) with malformed or truncated headers.",
+            limitation: "Truncation may be caused by snaplen limits or capture cut-off rather than wire corruption.",
+            flow_id: 0,
+            evidence: malformed_ev,
+        })
+    }
+
+    // 2. IPv4/IPv6 fragmentation & overlapping fragment detection
+    let frag_ev: Vec<EvidenceRef> = []
+    let overlap_ev: Vec<EvidenceRef> = []
+    let frag_ranges: Map<str, Vec<(u64, u64, u64)>> = Map.new()
+    for pkt in packets {
+        if (pkt.net_proto == "IPv4" || pkt.net_proto == "IPv6") && pkt.is_fragment {
+            frag_ev.push(EvidenceRef {
+                packet_id: pkt.id,
+                field_path: if pkt.net_proto == "IPv6" { "ipv6.frag_offset" } else { "ipv4.frag_offset" },
+                span: pkt.l3_span,
+                note: "id=${pkt.ip_id} off=${pkt.ip_frag_offset} MF=${pkt.ip_more_fragments}",
+            })
+            let fkey = "${pkt.net_proto}|${pkt.src_ip}|${pkt.dst_ip}|${pkt.ip_id}"
+            let start = pkt.ip_frag_offset.to_u64()
+            let end = start + pkt.payload_len
+            let existing = frag_ranges.lookup(fkey) ?? []
+            for prev in existing {
+                if start < prev.1 && end > prev.0 {
+                    overlap_ev.push(EvidenceRef {
+                        packet_id: pkt.id,
+                        field_path: "ip.frag_overlap",
+                        span: pkt.l3_span,
+                        note: "overlaps fragment in packet #${prev.2}",
+                    })
+                }
+            }
+            existing.push((start, end, pkt.id))
+            frag_ranges.insert(fkey, existing)
+        }
+    }
+    if frag_ev.len() > 0 {
+        findings.push(Finding {
+            rule_id: "RULE-IP-FRAGMENTATION",
+            rule_version: rv.clone(),
+            severity: "Low",
+            title: "IP Fragmentation Observed",
+            summary: "Observed ${frag_ev.len()} fragmented IPv4/IPv6 packet(s).",
+            limitation: "Fragmentation can be normal over low-MTU tunnels/links; full IP reassembly is not yet implemented.",
+            flow_id: 0,
+            evidence: frag_ev,
+        })
+    }
+    if overlap_ev.len() > 0 {
+        findings.push(Finding {
+            rule_id: "RULE-IP-FRAG-OVERLAP",
+            rule_version: rv.clone(),
+            severity: "High",
+            title: "Overlapping IP Fragments",
+            summary: "Detected ${overlap_ev.len()} overlapping IPv4/IPv6 fragment range(s).",
+            limitation: "OS IP stacks resolve overlapping fragments differently; passive capture alone cannot prove attack intent.",
+            flow_id: 0,
+            evidence: overlap_ev,
+        })
+    }
+
+    // 3. TCP Retransmissions per flow
+    if tracked.retransmit_packet_ids.len() > 0 {
+        for flow in tracked.flows {
+            if flow.retransmissions > 0 {
+                let ev: Vec<EvidenceRef> = []
+                for idx in 0..packets.len() {
+                    let pkt = packets[idx]
+                    if tracked.packet_flow_ids[idx] == flow.id && contains_id(tracked.retransmit_packet_ids, pkt.id) {
+                        ev.push(EvidenceRef {
+                            packet_id: pkt.id,
+                            field_path: "tcp.seq",
+                            span: pkt.l4_span,
+                            note: "seq ${pkt.tcp_seq} precedes expected next sequence",
+                        })
+                    }
+                }
+                findings.push(Finding {
+                    rule_id: "RULE-TCP-RETRANS",
+                    rule_version: rv.clone(),
+                    severity: "High",
+                    title: "TCP Retransmission Detected",
+                    summary: "Flow ${flow.endpoint_a} <-> ${flow.endpoint_b} had ${flow.retransmissions} retransmitted segment(s).",
+                    limitation: "Sequence regression does not by itself distinguish spurious retransmissions, out-of-order delivery, or capture drops.",
+                    flow_id: flow.id,
+                    evidence: ev,
+                })
+            }
+        }
+    }
+
+    // 4. TCP Duplicate ACKs per flow
+    if tracked.dup_ack_packet_ids.len() > 0 {
+        for flow in tracked.flows {
+            if flow.dup_acks > 0 {
+                let ev: Vec<EvidenceRef> = []
+                for idx in 0..packets.len() {
+                    let pkt = packets[idx]
+                    if tracked.packet_flow_ids[idx] == flow.id && contains_id(tracked.dup_ack_packet_ids, pkt.id) {
+                        ev.push(EvidenceRef {
+                            packet_id: pkt.id,
+                            field_path: "tcp.ack",
+                            span: pkt.l4_span,
+                            note: "repeated ack ${pkt.tcp_ack} with unchanged window ${pkt.tcp_window}",
+                        })
+                    }
+                }
+                findings.push(Finding {
+                    rule_id: "RULE-TCP-DUP-ACK",
+                    rule_version: rv.clone(),
+                    severity: "Medium",
+                    title: "TCP Duplicate ACK Pattern",
+                    summary: "Flow ${flow.endpoint_a} <-> ${flow.endpoint_b} observed ${flow.dup_acks} duplicate ACK(s).",
+                    limitation: "Duplicate ACKs can reflect packet reordering or passive capture drops rather than true loss.",
+                    flow_id: flow.id,
+                    evidence: ev,
+                })
+            }
+        }
+    }
+
+    // 5. TCP SYN without observed SYN-ACK
+    for flow in tracked.flows {
+        if flow.protocol == "TCP" && flow.syn_count > 0 && flow.syn_ack_count == 0 {
+            findings.push(Finding {
+                rule_id: "RULE-TCP-SYN-NO-ACK",
+                rule_version: rv.clone(),
+                severity: "Low",
+                title: "TCP SYN Without Observed SYN-ACK",
+                summary: "Flow ${flow.endpoint_a} <-> ${flow.endpoint_b} saw ${flow.syn_count} SYN packet(s) and 0 SYN-ACK replies.",
+                limitation: "Capture may be unidirectional, asymmetric, or truncated before the reply arrived.",
+                flow_id: flow.id,
+                evidence: [],
+            })
+        }
+    }
+
+    // 6. TCP stream reassembly: resolved out-of-order vs unresolved gaps
+    for st in tcp_streams {
+        if st.reordered_segments > 0 && st.unresolved_gap_count == 0 {
+            findings.push(Finding {
+                rule_id: "RULE-TCP-REORDERED",
+                rule_version: rv.clone(),
+                severity: "Low",
+                title: "TCP Out-of-Order Segments Reordered",
+                summary: "Flow ${st.endpoint_a} <-> ${st.endpoint_b} had ${st.reordered_segments} segment(s) arrive out of order and cleanly reassembled.",
+                limitation: "Reordering can result from ECMP/multipath routing or NIC offloading without indicating packet loss.",
+                flow_id: st.flow_id,
+                evidence: [],
+            })
+        }
+        if st.unresolved_gap_count > 0 {
+            findings.push(Finding {
+                rule_id: "RULE-TCP-STREAM-GAP",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "Unresolved TCP Stream Sequence Gap",
+                summary: "Flow ${st.endpoint_a} <-> ${st.endpoint_b} still has ${st.unresolved_gap_count} missing sequence gap(s) at end of capture.",
+                limitation: "Unresolved gaps may indicate capture-point drops, asymmetric routing, or capture cut-off before retransmissions arrived.",
+                flow_id: st.flow_id,
+                evidence: [],
+            })
+        }
+    }
+
+    // 7. DNS invariants
+    for tx in dns_txns {
+        if tx.is_malformed {
+            let pid = if tx.response_packet_id > 0 { tx.response_packet_id } else { tx.query_packet_id }
+            let sp = if tx.response_packet_id > 0 { tx.response_span } else { tx.query_span }
+            findings.push(Finding {
+                rule_id: "RULE-DNS-MALFORMED",
+                rule_version: rv.clone(),
+                severity: "High",
+                title: "Malformed DNS Message",
+                summary: "DNS tx ${tx.tx_id} (${tx.qname}) failed validation: ${tx.parse_note}.",
+                limitation: "Malformed label encoding may stem from truncation, evasion attempts, or non-standard traffic on port 53.",
+                flow_id: tx.flow_id,
+                evidence: [EvidenceRef { packet_id: pid, field_path: "dns.qname", span: sp, note: tx.parse_note.clone() }],
+            })
+        }
+        if tx.has_response && tx.latency_known && tx.latency_us > dns_latency_threshold_us {
+            let lat_ms = tx.latency_us / 1000
+            findings.push(Finding {
+                rule_id: "RULE-DNS-LATENCY",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "DNS Resolution Delay",
+                summary: "DNS query for '${tx.qname}' (${tx.qtype}) took ${lat_ms} ms (threshold 200 ms).",
+                limitation: "Observed latency reflects capture timestamps and cannot separate upstream recursion delay from network RTT or host scheduling.",
+                flow_id: tx.flow_id,
+                evidence: [
+                    EvidenceRef { packet_id: tx.query_packet_id, field_path: "dns.query", span: tx.query_span, note: "query tx_id=${tx.tx_id}" },
+                    EvidenceRef { packet_id: tx.response_packet_id, field_path: "dns.response", span: tx.response_span, note: "response after ${tx.latency_us} us (${tx.rcode})" },
+                ],
+            })
+        }
+        if tx.has_response && tx.rcode != "NOERROR" && tx.rcode.len() > 0 {
+            findings.push(Finding {
+                rule_id: "RULE-DNS-FAILURE",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "DNS Error Response (${tx.rcode})",
+                summary: "DNS query for '${tx.qname}' (${tx.qtype}) returned ${tx.rcode}.",
+                limitation: "NXDOMAIN or SERVFAIL can be expected for search-domain probing or negative caching tests.",
+                flow_id: tx.flow_id,
+                evidence: [EvidenceRef { packet_id: tx.response_packet_id, field_path: "dns.flags.rcode", span: tx.response_span, note: "rcode=${tx.rcode}" }],
+            })
+        }
+        if !tx.has_response && !tx.is_malformed {
+            findings.push(Finding {
+                rule_id: "RULE-DNS-NO-RESPONSE",
+                rule_version: rv.clone(),
+                severity: "Low",
+                title: "DNS Query Without Observed Response",
+                summary: "DNS query for '${tx.qname}' (${tx.qtype}, tx_id=${tx.tx_id}) had no matching response in this capture.",
+                limitation: "Capture may be unidirectional, truncated before the reply, or filtered out.",
+                flow_id: tx.flow_id,
+                evidence: [EvidenceRef { packet_id: tx.query_packet_id, field_path: "dns.query", span: tx.query_span, note: "unanswered query tx_id=${tx.tx_id}" }],
+            })
+        }
+    }
+
+    // 8. TLS handshake, X.509 cert & alert invariants
+    for ts in tls_sessions {
+        if ts.downgrade_observed {
+            findings.push(Finding {
+                rule_id: "RULE-TLS-DOWNGRADE",
+                rule_version: rv.clone(),
+                severity: "Low",
+                title: "TLS Negotiation Fallback (${ts.negotiated_version})",
+                summary: "Flow #${ts.flow_id} (${ts.sni}) offered ${ts.client_max_version} but negotiated ${ts.negotiated_version} (${ts.cipher_suite}).",
+                limitation: "Negotiating TLS 1.2 may reflect intentional server configuration rather than an attack.",
+                flow_id: ts.flow_id,
+                evidence: [
+                    EvidenceRef { packet_id: ts.client_hello_packet_id, field_path: "tls.supported_versions", span: packets[ts.client_hello_packet_id - 1].payload_span, note: "offered ${ts.client_max_version}" },
+                    EvidenceRef { packet_id: ts.server_hello_packet_id, field_path: "tls.negotiated_version", span: packets[ts.server_hello_packet_id - 1].payload_span, note: "selected ${ts.negotiated_version}" },
+                ],
+            })
+        }
+        if ts.alert_count > 0 {
+            let sev = if ts.last_alert_level == "fatal" { "High" } else { "Low" }
+            findings.push(Finding {
+                rule_id: "RULE-TLS-ALERT",
+                rule_version: rv.clone(),
+                severity: sev,
+                title: "TLS ${ts.last_alert_level} Alert: ${ts.last_alert_desc}",
+                summary: "Flow #${ts.flow_id} (${ts.sni}) observed ${ts.alert_count} plaintext TLS alert(s); latest was ${ts.last_alert_desc}.",
+                limitation: "Encrypted TLS 1.3 alerts require a matching SSLKEYLOGFILE to observe.",
+                flow_id: ts.flow_id,
+                evidence: [EvidenceRef { packet_id: ts.last_alert_packet_id, field_path: "tls.alert", span: ts.last_alert_span, note: "${ts.last_alert_level}: ${ts.last_alert_desc}" }],
+            })
+        }
+        if ts.legacy_cipher_offered {
+            findings.push(Finding {
+                rule_id: "RULE-TLS-LEGACY-CIPHER",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "Legacy TLS Cipher Suite Offered",
+                summary: "ClientHello on flow #${ts.flow_id} (${ts.sni}) offered one or more legacy ciphers (NULL/EXPORT/RC4/3DES).",
+                limitation: "Offering a legacy cipher does not mean it was selected; check negotiated cipher_suite.",
+                flow_id: ts.flow_id,
+                evidence: if ts.client_hello_packet_id > 0 && ts.client_hello_packet_id <= packets.len() {
+                    [EvidenceRef { packet_id: ts.client_hello_packet_id, field_path: "tls.cipher_suites", span: packets[ts.client_hello_packet_id - 1].payload_span, note: "legacy suite in ClientHello" }]
+                } else { [] },
+            })
+        }
+        if ts.cert_self_signed {
+            findings.push(Finding {
+                rule_id: "RULE-TLS-SELF-SIGNED",
+                rule_version: rv.clone(),
+                severity: "Low",
+                title: "Self-Signed TLS Certificate (${ts.cert_subject_cn})",
+                summary: "Plaintext X.509 leaf certificate on flow #${ts.flow_id} has matching Subject and Issuer CN ('${ts.cert_subject_cn}').",
+                limitation: "Self-signed certs are common in internal/lab environments; CN equality alone does not verify cryptographic signatures.",
+                flow_id: ts.flow_id,
+                evidence: if ts.cert_packet_id > 0 && ts.cert_packet_id <= packets.len() {
+                    [EvidenceRef { packet_id: ts.cert_packet_id, field_path: "tls.certificate", span: packets[ts.cert_packet_id - 1].payload_span, note: "CN=${ts.cert_subject_cn}, chain_len=${ts.cert_chain_len}" }]
+                } else { [] },
+            })
+        }
+        if ts.has_client_hello && !ts.has_server_hello && ts.app_data_packets == 0 {
+            findings.push(Finding {
+                rule_id: "RULE-TLS-INCOMPLETE-HANDSHAKE",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "Incomplete TLS Handshake",
+                summary: "Flow #${ts.flow_id} (${ts.sni}) sent ClientHello without an observed ServerHello.",
+                limitation: "Capture may have ended early, dropped server packets, or observed asymmetric traffic.",
+                flow_id: ts.flow_id,
+                evidence: if ts.client_hello_packet_id > 0 && ts.client_hello_packet_id <= packets.len() {
+                    [EvidenceRef { packet_id: ts.client_hello_packet_id, field_path: "tls.client_hello", span: packets[ts.client_hello_packet_id - 1].payload_span, note: "no ServerHello observed" }]
+                } else { [] },
+            })
+        }
+    }
+
+    // 9. HTTP/1.x invariants
+    for ht in http_txns {
+        if ht.has_cl_te_conflict {
+            let pid = if ht.req_packet_id > 0 { ht.req_packet_id } else { ht.resp_packet_id }
+            let sp = if ht.req_packet_id > 0 { ht.req_span } else { ht.resp_span }
+            findings.push(Finding {
+                rule_id: "RULE-HTTP-CL-TE-CONFLICT",
+                rule_version: rv.clone(),
+                severity: "High",
+                title: "HTTP Content-Length & Transfer-Encoding Conflict",
+                summary: "HTTP message on flow #${ht.flow_id} (${ht.method} ${ht.target}) contains both Content-Length and Transfer-Encoding headers.",
+                limitation: "RFC 9112 forbids mixing CL and TE due to request-smuggling ambiguity; verify proxy normalization behavior.",
+                flow_id: ht.flow_id,
+                evidence: [EvidenceRef { packet_id: pid, field_path: "http.headers", span: sp, note: "both CL and TE present" }],
+            })
+        }
+        if ht.has_response && ht.status_code >= 400u16 {
+            let sev = if ht.status_code >= 500u16 { "High" } else { "Medium" }
+            findings.push(Finding {
+                rule_id: "RULE-HTTP-ERROR",
+                rule_version: rv.clone(),
+                severity: sev,
+                title: "HTTP Error Response (${ht.status_code} ${ht.reason})",
+                summary: "${ht.method} ${ht.target} returned HTTP ${ht.status_code} ${ht.reason}.",
+                limitation: "Client 4xx responses (e.g., 401/404) can be expected application behavior.",
+                flow_id: ht.flow_id,
+                evidence: [EvidenceRef { packet_id: ht.resp_packet_id, field_path: "http.status_code", span: ht.resp_span, note: "${ht.status_code} ${ht.reason}" }],
+            })
+        }
+        if ht.has_response && ht.latency_known && ht.latency_us > http_latency_threshold_us {
+            findings.push(Finding {
+                rule_id: "RULE-HTTP-LATENCY",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "Slow HTTP/1.x Response",
+                summary: "${ht.method} ${ht.target} took ${ht.latency_us / 1000} ms (threshold 500 ms).",
+                limitation: "Single-point capture cannot split server processing time from transport RTT.",
+                flow_id: ht.flow_id,
+                evidence: [
+                    EvidenceRef { packet_id: ht.req_packet_id, field_path: "http.request", span: ht.req_span, note: "${ht.method} ${ht.target}" },
+                    EvidenceRef { packet_id: ht.resp_packet_id, field_path: "http.response", span: ht.resp_span, note: "HTTP ${ht.status_code} after ${ht.latency_us / 1000} ms" },
+                ],
+            })
+        }
+        if !ht.has_response && ht.req_packet_id > 0 {
+            findings.push(Finding {
+                rule_id: "RULE-HTTP-NO-RESPONSE",
+                rule_version: rv.clone(),
+                severity: "Low",
+                title: "HTTP Request Without Observed Response",
+                summary: "${ht.method} ${ht.target} on flow #${ht.flow_id} had no matching HTTP/1.x response.",
+                limitation: "Response may arrive after capture end or across an unreassembled/truncated packet.",
+                flow_id: ht.flow_id,
+                evidence: [EvidenceRef { packet_id: ht.req_packet_id, field_path: "http.request", span: ht.req_span, note: "unanswered request" }],
+            })
+        }
+    }
+
+    // 10. DHCP invariants
+    for dt in dhcp_txns {
+        if dt.saw_nak {
+            findings.push(Finding {
+                rule_id: "RULE-DHCP-NAK",
+                rule_version: rv.clone(),
+                severity: "High",
+                title: "DHCP NAK Observed",
+                summary: "DHCP transaction xid=${dt.xid} (${dt.message_types}) received a NAK from the server.",
+                limitation: "DHCP NAK can occur legitimately when a roaming client requests an old subnet lease.",
+                flow_id: dt.flow_id,
+                evidence: [EvidenceRef { packet_id: dt.last_packet_id, field_path: "dhcp.option.53", span: dt.last_span, note: dt.message_types.clone() }],
+            })
+        } else if !dt.saw_reply {
+            findings.push(Finding {
+                rule_id: "RULE-DHCP-NO-REPLY",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "DHCP Transaction Without Server Reply",
+                summary: "DHCP transaction xid=${dt.xid} (${dt.message_types}) observed no OFFER/ACK/NAK reply.",
+                limitation: "Broadcast/unicast replies may not be visible on every switched capture port.",
+                flow_id: dt.flow_id,
+                evidence: [EvidenceRef { packet_id: dt.first_packet_id, field_path: "dhcp.xid", span: dt.last_span, note: dt.message_types.clone() }],
+            })
+        }
+    }
+
+    // 11. RFC 6455 WebSocket invariants
+    for ws in ws_sessions {
+        if ws.unmasked_client_frames > 0 {
+            findings.push(Finding {
+                rule_id: "RULE-WS-UNMASKED-CLIENT",
+                rule_version: rv.clone(),
+                severity: "High",
+                title: "Unmasked WebSocket Client Frame",
+                summary: "WebSocket flow #${ws.flow_id} observed ${ws.unmasked_client_frames} unmasked client→server frame(s).",
+                limitation: "RFC 6455 §5.1 requires client frames to be masked; intermediate proxies or non-compliant clients may strip masking.",
+                flow_id: ws.flow_id,
+                evidence: [],
+            })
+        }
+        if ws.rsv_violation_frames > 0 {
+            findings.push(Finding {
+                rule_id: "RULE-WS-RSV-BITS",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "WebSocket Reserved Bits Set",
+                summary: "WebSocket flow #${ws.flow_id} had ${ws.rsv_violation_frames} frame(s) with non-zero RSV1-3 bits.",
+                limitation: "RSV1 is legitimately used when permessage-deflate compression extension was negotiated.",
+                flow_id: ws.flow_id,
+                evidence: [],
+            })
+        }
+        if ws.malformed_frames > 0 {
+            findings.push(Finding {
+                rule_id: "RULE-WS-MALFORMED",
+                rule_version: rv.clone(),
+                severity: "High",
+                title: "Malformed WebSocket Frame",
+                summary: "WebSocket flow #${ws.flow_id} contained ${ws.malformed_frames} malformed frame(s) (truncated, reserved opcode, or invalid control frame).",
+                limitation: "Coalesced or segmented TCP frames may appear truncated without full byte-stream framing.",
+                flow_id: ws.flow_id,
+                evidence: [],
+            })
+        }
+        if ws.close_frames > 0 && ws.last_close_code >= 1002u16 {
+            findings.push(Finding {
+                rule_id: "RULE-WS-CLOSE-ERROR",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "WebSocket Error Close (${ws.last_close_code})",
+                summary: "WebSocket flow #${ws.flow_id} closed with status ${ws.last_close_code} ('${ws.last_close_reason}').",
+                limitation: "Close reason reflects the closing peer's self-reported status code.",
+                flow_id: ws.flow_id,
+                evidence: [],
+            })
+        }
+    }
+
+    findings
+}

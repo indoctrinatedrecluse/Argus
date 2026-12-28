@@ -1,0 +1,23 @@
+namespace argus_capture
+
+test "npcap and pktmon ffi shim probes cleanly" {
+    provide { NativePcap } {
+        let ver = version_string()
+        assert ver.len() > 0
+        let _avail = is_available()
+        let _devs = list_devices()
+        let _pm_avail = pktmon_available()
+        let _elev = is_elevated()
+        let pm_status = pktmon_status()
+        assert pm_status.len() > 0
+    }
+}
+
+test "pktmon rejects unsafe paths containing quotes or empty" {
+    provide { NativePcap } {
+        assert pktmon_start("", 0) == -1i32
+        assert pktmon_start("bad\"path.etl", 0) == -1i32
+        assert pktmon_etl2pcap("", "out.pcapng") == -1i32
+        assert pktmon_etl2pcap("in.etl", "bad\"out.pcapng") == -1i32
+    }
+}

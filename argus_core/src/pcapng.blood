@@ -1,0 +1,287 @@
+namespace argus_core
+
+@derive(Copy)
+priv struct NgInterface {
+    linktype: u32 = 1u32
+    snaplen: u32 = 65535u32
+    // Timestamp units per second (e.g. 1_000_000 for µs, 1_000_000_000 for ns).
+    ts_ticks_per_sec: u64 = 1000000
+    ts_label_ns: bool = false
+}
+
+priv fn pow10(exp: u64) -> u64 {
+    let acc: u64 = 1
+    let e = if exp > 12 { 12 } else { exp }
+    for _ in 0..e {
+        acc = acc * 10
+    }
+    acc
+}
+
+priv fn pow2(exp: u64) -> u64 {
+    let acc: u64 = 1
+    let e = if exp > 32 { 32 } else { exp }
+    for _ in 0..e {
+        acc = acc * 2
+    }
+    acc
+}
+
+priv fn parse_idb_tsresol(opt_val: u8) -> (u64, bool) {
+    if (opt_val & 0x80u8) != 0u8 {
+        let exp = (opt_val & 0x7fu8).to_u64()
+        let tps = pow2(exp)
+        (tps, tps > 1000000)
+    } else {
+        let exp = opt_val.to_u64()
+        let tps = pow10(exp)
+        (tps, exp > 6)
+    }
+}
+
+priv fn sat_mul_add_ns(sec: u64, sub_ns: u64) -> u64 {
+    let max_sec: u64 = 18446744073
+    let max_u64: u64 = 18446744073709551615
+    if sec > max_sec {
+        return max_u64
+    }
+    let base = sec * 1000000000
+    if sub_ns > max_u64 - base {
+        max_u64
+    } else {
+        base + sub_ns
+    }
+}
+
+priv fn ticks_to_sec_subsec_ns(ticks: u64, ticks_per_sec: u64) -> (u64, u64, u64) {
+    if ticks_per_sec == 0 {
+        return (0, 0, 0)
+    }
+    let sec = ticks / ticks_per_sec
+    let rem = ticks % ticks_per_sec
+    // Convert remainder safely to nanoseconds without overflowing u64.
+    let sub_ns: u64 = if ticks_per_sec == 1000000 {
+        rem * 1000
+    } else if ticks_per_sec == 1000000000 {
+        rem
+    } else if ticks_per_sec == 1000 {
+        rem * 1000000
+    } else if ticks_per_sec < 1000000000 {
+        let scale = 1000000000 / ticks_per_sec
+        if rem > 18446744073709551615 / scale {
+            999999999
+        } else {
+            rem * scale
+        }
+    } else {
+        let div = ticks_per_sec / 1000000000
+        if div == 0 { 0 } else { rem / div }
+    }
+    (sec, rem, sat_mul_add_ns(sec, sub_ns))
+}
+
+/// Parse a PCAPNG file (Section Header, Interface Description, Enhanced/Simple Packet blocks).
+/// Preserves exact `[data_start, data_end)` file offsets for every packet payload.
+pub fn read_pcapng(data: [u8]) -> CaptureIndex fails { std.Malformed } {
+    if data.len() < 28 {
+        fail std.Malformed { at: 0 }
+    }
+
+    let first_type = read_u32_end(data, 0, true)
+    if first_type != 0x0a0d0d0au32 {
+        fail std.Malformed { at: 0 }
+    }
+
+    let big_endian = false
+    let bom_be = read_u32_end(data, 8, true)
+    if bom_be == 0x1a2b3c4du32 {
+        big_endian = true
+    } else if bom_be == 0x4d3c2b1au32 {
+        big_endian = false
+    } else {
+        fail std.Malformed { at: 8 }
+    }
+
+    let version_major: u16 = 1
+    let version_minor: u16 = 0
+    let primary_snaplen: u32 = 0
+    let primary_linktype: u32 = 1
+    let any_ns = false
+
+    let ifaces: Vec<NgInterface> = []
+    let packets: Vec<RawPacket> = []
+    let warnings: u64 = 0
+    let pkt_id: u64 = 1
+    let pos: u64 = 0
+
+    while pos < data.len() {
+        if data.len() - pos < 12 {
+            warnings = warnings + 1
+            break
+        }
+        let btype = read_u32_end(data, pos, big_endian)
+        let block_len = read_u32_end(data, pos + 4, big_endian).to_u64()
+        if block_len < 12 || block_len > data.len() - pos {
+            warnings = warnings + 1
+            break
+        }
+        let trailer_len = read_u32_end(data, pos + block_len - 4, big_endian).to_u64()
+        if trailer_len != block_len {
+            warnings = warnings + 1
+        }
+        let body_start = pos + 8
+        let body_end = pos + block_len - 4
+
+        if btype == 0x0a0d0d0au32 {
+            // Section Header Block (may reset byte order & interfaces in multi-section files)
+            if body_end - body_start >= 16 {
+                let sec_bom_be = read_u32_end(data, body_start, true)
+                if sec_bom_be == 0x1a2b3c4du32 {
+                    big_endian = true
+                } else if sec_bom_be == 0x4d3c2b1au32 {
+                    big_endian = false
+                } else {
+                    warnings = warnings + 1
+                }
+                version_major = read_u16_end(data, body_start + 4, big_endian)
+                version_minor = read_u16_end(data, body_start + 6, big_endian)
+                ifaces.clear()
+            } else {
+                warnings = warnings + 1
+            }
+        } else if btype == 0x00000001u32 {
+            // Interface Description Block
+            if body_end - body_start >= 8 {
+                let lt = read_u16_end(data, body_start, big_endian).to_u32()
+                let snap = read_u32_end(data, body_start + 4, big_endian)
+                let tps: u64 = 1000000
+                let is_ns = false
+
+                // Parse options looking for if_tsresol (option code 9)
+                let opos = body_start + 8
+                while opos + 4 <= body_end {
+                    let ocode = read_u16_end(data, opos, big_endian)
+                    let olen = read_u16_end(data, opos + 2, big_endian).to_u64()
+                    opos = opos + 4
+                    if ocode == 0u16 {
+                        break
+                    }
+                    let padded = (olen + 3) & (~3u64)
+                    if opos + padded > body_end {
+                        warnings = warnings + 1
+                        break
+                    }
+                    if ocode == 9u16 && olen >= 1 {
+                        let (parsed_tps, parsed_ns) = parse_idb_tsresol(data[opos])
+                        tps = parsed_tps
+                        is_ns = parsed_ns
+                    }
+                    opos = opos + padded
+                }
+
+                if ifaces.len() == 0 {
+                    primary_linktype = lt
+                    primary_snaplen = snap
+                }
+                if is_ns {
+                    any_ns = true
+                }
+                ifaces.push(NgInterface {
+                    linktype: lt,
+                    snaplen: snap,
+                    ts_ticks_per_sec: tps,
+                    ts_label_ns: is_ns,
+                })
+            } else {
+                warnings = warnings + 1
+            }
+        } else if btype == 0x00000006u32 {
+            // Enhanced Packet Block
+            if body_end - body_start >= 20 {
+                let iface_id = read_u32_end(data, body_start, big_endian).to_u64()
+                let ts_hi = read_u32_end(data, body_start + 4, big_endian).to_u64()
+                let ts_lo = read_u32_end(data, body_start + 8, big_endian).to_u64()
+                let caplen = read_u32_end(data, body_start + 12, big_endian)
+                let origlen = read_u32_end(data, body_start + 16, big_endian)
+                let data_start = body_start + 20
+                let avail = body_end - data_start
+                let caplen_u64 = caplen.to_u64()
+                let truncated = caplen_u64 > avail
+                let actual_len = if truncated { avail } else { caplen_u64 }
+                if truncated {
+                    warnings = warnings + 1
+                }
+
+                let iface = if iface_id < ifaces.len() {
+                    ifaces[iface_id]
+                } else {
+                    warnings = warnings + 1
+                    NgInterface {}
+                }
+                let ticks = (ts_hi << 32) | ts_lo
+                let (ts_sec, ts_subsec, ts_ns) = ticks_to_sec_subsec_ns(ticks, iface.ts_ticks_per_sec)
+
+                packets.push(RawPacket {
+                    id: pkt_id,
+                    linktype: iface.linktype,
+                    ts_sec: ts_sec,
+                    ts_subsec: ts_subsec,
+                    ts_ns: ts_ns,
+                    caplen: caplen,
+                    origlen: origlen,
+                    data_start: data_start,
+                    data_end: data_start + actual_len,
+                    truncated_in_file: truncated,
+                })
+                pkt_id = pkt_id + 1
+            } else {
+                warnings = warnings + 1
+            }
+        } else if btype == 0x00000003u32 {
+            // Simple Packet Block (always interface 0, no timestamps)
+            if body_end - body_start >= 4 {
+                let origlen = read_u32_end(data, body_start, big_endian)
+                let data_start = body_start + 4
+                let avail = body_end - data_start
+                let lt = if ifaces.len() > 0 { ifaces[0].linktype } else { 1u32 }
+                let snap = if ifaces.len() > 0 { ifaces[0].snaplen.to_u64() } else { avail }
+                let expected = if origlen.to_u64() < snap { origlen.to_u64() } else { snap }
+                let cap = if expected < avail { expected } else { avail }
+                packets.push(RawPacket {
+                    id: pkt_id,
+                    linktype: lt,
+                    ts_sec: 0,
+                    ts_subsec: 0,
+                    ts_ns: 0,
+                    caplen: cap.to_u32(),
+                    origlen: origlen,
+                    data_start: data_start,
+                    data_end: data_start + cap,
+                    truncated_in_file: cap < origlen.to_u64(),
+                })
+                pkt_id = pkt_id + 1
+            } else {
+                warnings = warnings + 1
+            }
+        }
+
+        pos = pos + block_len
+    }
+
+    CaptureIndex {
+        meta: CaptureMeta {
+            format: "pcapng",
+            byte_order: if big_endian { "big" } else { "little" },
+            ts_resolution: if any_ns { "ns" } else { "us" },
+            version_major: version_major,
+            version_minor: version_minor,
+            snaplen: primary_snaplen,
+            linktype: primary_linktype,
+            total_bytes: data.len(),
+            packet_count: packets.len(),
+            duration_ns: 0,
+            parse_warnings: warnings,
+        },
+        packets: packets,
+    }
+}

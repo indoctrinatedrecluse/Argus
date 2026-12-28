@@ -1,0 +1,30 @@
+Package {
+    name: "argus_capture"
+    version: "0.2.0"
+    ffi: Ffi {
+        symbols: [
+            "argus_pcap_available",
+            "argus_pcap_lib_version",
+            "argus_pcap_list_devices",
+            "argus_pcap_open_live_smoke",
+            "argus_open_file_dialog",
+            "argus_save_file_dialog",
+            "argus_is_elevated",
+            "argus_pktmon_available",
+            "argus_pktmon_status",
+            "argus_pktmon_start",
+            "argus_pktmon_stop",
+            "argus_pktmon_etl2pcap",
+        ]
+        windows: Link {
+            c_sources: ["native/argus_pcap_shim.c"]
+            libs: ["comdlg32", "user32", "advapi32"]
+        }
+        linux: Link {
+            c_sources: ["native/argus_pcap_shim.c"]
+        }
+        macos: Link {
+            c_sources: ["native/argus_pcap_shim.c"]
+        }
+    }
+}

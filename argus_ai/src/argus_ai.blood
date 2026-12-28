@@ -1,0 +1,361 @@
+namespace argus_ai
+
+@derive(Eq, std.Json)
+priv struct ChatMsg {
+    role: str
+    content: str
+}
+
+@derive(Eq, std.Json)
+priv struct ChatReq {
+    model: str
+    messages: Vec<ChatMsg>
+    temperature: f64 = 0.1
+}
+
+/// Structured result of an AI explanation request (always marked non-authoritative).
+@derive(Eq)
+pub struct AiResponse {
+    pub ok: bool
+    pub provider_name: str
+    pub model: str
+    pub status_code: i32
+    pub markdown: str
+    pub error_message: str
+}
+
+priv fn http_error_text(code: i32) -> str {
+    match code {
+        -1 => "invalid request arguments",
+        -2 => "failed to encode URL",
+        -3 => "invalid endpoint URL format",
+        -4 => "endpoint must use http:// or https://",
+        -10 => "WinHTTP unavailable on this OS",
+        -11 => "failed to connect to AI endpoint",
+        -12 => "failed to open HTTP request",
+        -13 => "failed to send HTTP request (check network / endpoint / Ollama running)",
+        -14 => "timed out or failed receiving HTTP response",
+        _ => "HTTP error $code",
+    }
+}
+
+/// Extract `choices[0].message.content` (or `error.message`) from an OpenAI-compatible JSON reply.
+pub fn parse_chat_response(body_json: str) -> (bool, str) {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(body_json))
+    try {
+        let choices = cursor.field("choices")?
+        let first = choices.index(0)?
+        let msg = first.field("message")?
+        let content = msg.field("content")?.as_str()?
+        (true, content)
+    } catch {
+        std.json.Bad { .. } => {
+            try {
+                let err_obj = cursor.field("error")?
+                let err_msg = err_obj.field("message")?.as_str()?
+                (false, err_msg)
+            } catch {
+                std.json.Bad { .. } => (false, "unexpected JSON response format from AI endpoint")
+            }
+        }
+    }
+}
+
+/// Handle for an in-flight background AI request executed on an OS worker thread.
+@derive(Eq)
+pub struct AiJobHandle {
+    pub id: u64
+    pub provider_name: str
+    pub model: str
+    pub label: str
+}
+
+/// Result of polling a background AI job.
+@derive(Eq)
+pub enum AiPollResult {
+    Pending
+    Done(AiResponse)
+    Missing
+}
+
+priv fn finalize_http_response(pname: str, model: str, status: i32, out_buf: [u8], out_len: u64, out_cap: u64) -> AiResponse {
+    if status <= 0 {
+        return AiResponse {
+            ok: false,
+            provider_name: pname.clone(),
+            model: model.clone(),
+            status_code: status,
+            markdown: "",
+            error_message: http_error_text(status),
+        }
+    }
+
+    let clamped = if out_len < out_cap { out_len } else { out_cap }
+    let body_text = std.text.from_utf8_lossy(out_buf[0..clamped])
+    let (ok, text) = parse_chat_response(body_text)
+    if status >= 200 && status < 300 && ok {
+        AiResponse {
+            ok: true,
+            provider_name: pname.clone(),
+            model: model.clone(),
+            status_code: status,
+            markdown: text,
+            error_message: "",
+        }
+    } else {
+        let err_msg = if text.len() > 0 { "HTTP $status: $text" } else { "HTTP $status from $pname" }
+        AiResponse {
+            ok: false,
+            provider_name: pname.clone(),
+            model: model.clone(),
+            status_code: status,
+            markdown: "",
+            error_message: err_msg,
+        }
+    }
+}
+
+priv fn encode_chat_request(cfg: AiConfigFile, sec: AiSecrets, provider: ProviderId, user_prompt: str) -> (bool, str, str, str, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let pcfg = get_provider_config(cfg, provider)
+    let pname = provider_display_name(provider)
+    let key = get_provider_key(sec, provider)
+
+    if !provider_is_local(provider) && key.trim().len() == 0 {
+        let env_hint = provider_env_var(provider)
+        return (false, pname, pcfg.model, "No API key configured for $pname. Add it in Settings or set $env_hint.", [], [], [])
+    }
+
+    let req = ChatReq {
+        model: pcfg.model.clone(),
+        messages: [
+            ChatMsg { role: "system", content: system_prompt_markdown() },
+            ChatMsg { role: "user", content: user_prompt.clone() },
+        ],
+    }
+    let body_bytes = std.bytes.of_str(std.json.encode(req))
+    let url_bytes = std.bytes.of_str(pcfg.endpoint.trim())
+    let auth_str = if key.trim().len() > 0 {
+        "Authorization: Bearer ${key.trim()}\r\n"
+    } else {
+        ""
+    }
+    let auth_bytes = std.bytes.of_str(auth_str)
+    (true, pname, pcfg.model, "", url_bytes, auth_bytes, body_bytes)
+}
+
+/// Start a background OpenAI-compatible `/chat/completions` POST on a worker thread.
+pub fn start_chat_async(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    user_prompt: str,
+    label: str,
+) -> std.Result<AiJobHandle, str> needs { AiNative } {
+    let (ok, pname, model, err, url_bytes, auth_bytes, body_bytes) = encode_chat_request(cfg, sec, provider, user_prompt)
+    if !ok {
+        return .Err(err)
+    }
+    let job_id = AiNative.http_post_async_start(
+        url_bytes, url_bytes.len(),
+        auth_bytes, auth_bytes.len(),
+        body_bytes, body_bytes.len(),
+        60000i32,
+    )
+    if job_id == 0 {
+        return .Err("Failed to start background HTTP worker thread for $pname.")
+    }
+    .Ok(AiJobHandle { id: job_id, provider_name: pname, model: model, label: label.clone() })
+}
+
+/// Non-blocking poll of an in-flight background AI request.
+pub fn poll_chat_async(handle: AiJobHandle) -> AiPollResult needs { AiNative } {
+    let out_cap: u64 = 262144
+    let out_buf: Vec<u8> = Vec.filled(out_cap, 0u8)
+    let out_len: u64 = 0
+    let status: i32 = 0
+    let st = AiNative.http_post_async_poll(
+        handle.id,
+        mut status,
+        mut out_buf.items.slice_mut(0, out_cap),
+        out_cap,
+        mut out_len,
+    )
+    if st == 0i32 {
+        .Pending
+    } else if st == 1i32 {
+        .Done(finalize_http_response(handle.provider_name, handle.model, status, out_buf, out_len, out_cap))
+    } else {
+        .Missing
+    }
+}
+
+/// Best-effort cancel/discard of an in-flight background AI request.
+pub fn cancel_chat_async(job_id: u64) needs { AiNative } {
+    if job_id > 0 {
+        AiNative.http_post_async_cancel(job_id)
+    }
+}
+
+/// Execute a synchronous OpenAI-compatible `/chat/completions` POST request via OS WinHTTP (Schannel TLS).
+pub fn run_chat(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    user_prompt: str,
+) -> AiResponse needs { AiNative } {
+    let (ok, pname, model, err, url_bytes, auth_bytes, body_bytes) = encode_chat_request(cfg, sec, provider, user_prompt)
+    if !ok {
+        return AiResponse {
+            ok: false,
+            provider_name: pname,
+            model: model,
+            status_code: 0,
+            markdown: "",
+            error_message: err,
+        }
+    }
+
+    let out_cap: u64 = 262144
+    let out_buf: Vec<u8> = Vec.filled(out_cap, 0u8)
+    let out_len: u64 = 0
+
+    let status = AiNative.http_post_json(
+        url_bytes,
+        url_bytes.len(),
+        auth_bytes,
+        auth_bytes.len(),
+        body_bytes,
+        body_bytes.len(),
+        60000i32,
+        mut out_buf.items.slice_mut(0, out_cap),
+        out_cap,
+        mut out_len,
+    )
+    finalize_http_response(pname, model, status, out_buf, out_len, out_cap)
+}
+
+/// Build the forensic capture-explanation prompt.
+pub fn capture_prompt(report: argus_core.AnalysisReport, redact: bool) -> str {
+    let ev = build_evidence_bundle(report, redact)
+    "Provide a concise, evidence-grounded forensic explanation of this capture:\n1. Overall health & key observations\n2. Most important findings & candidate causal chains (cite exact pkt # and rule IDs)\n3. Coverage gaps & alternative explanations\n4. Concrete next diagnostic steps\n\n$ev"
+}
+
+/// Build the forensic single-finding prompt.
+pub fn finding_prompt(report: argus_core.AnalysisReport, finding_idx: u64, redact: bool) -> Option<str> {
+    if finding_idx >= report.findings.len() {
+        return .None
+    }
+    let f = report.findings[finding_idx]
+    let ev = build_evidence_bundle(report, redact)
+    .Some("Explain ONLY this specific finding in detail using the Evidence Bundle below:\n- Rule: ${f.rule_id} (${f.severity})\n- Title: ${f.title}\n- Summary: ${f.summary}\n- Known limitation: ${f.limitation}\n\nCover: (a) what was actually observed, (b) plausible causes vs alternative explanations, (c) what cannot be proven from this capture, and (d) what to verify next.\n\n$ev")
+}
+
+/// Build the free-form investigation Q&A prompt.
+pub fn question_prompt(report: argus_core.AnalysisReport, question: str, redact: bool) -> Option<str> {
+    let q = question.trim()
+    if q.len() == 0 {
+        return .None
+    }
+    let ev = build_evidence_bundle(report, redact)
+    .Some("User investigation question:\n$q\n\nAnswer concisely in standard Markdown citing exact packet IDs, flow IDs, and rule IDs. If the evidence below is insufficient, state explicitly what is missing.\n\n$ev")
+}
+
+/// Start a background capture explanation job.
+pub fn explain_capture_async(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    report: argus_core.AnalysisReport,
+    redact: bool,
+) -> std.Result<AiJobHandle, str> needs { AiNative } {
+    start_chat_async(cfg, sec, provider, capture_prompt(report, redact), "redacted=$redact")
+}
+
+/// Start a background single-finding explanation job.
+pub fn explain_finding_async(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    report: argus_core.AnalysisReport,
+    finding_idx: u64,
+    redact: bool,
+) -> std.Result<AiJobHandle, str> needs { AiNative } {
+    if finding_prompt(report, finding_idx, redact) is .Some(p) {
+        start_chat_async(cfg, sec, provider, p, "finding #$finding_idx")
+    } else {
+        .Err("No finding selected to explain.")
+    }
+}
+
+/// Start a background Q&A job.
+pub fn ask_question_async(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    report: argus_core.AnalysisReport,
+    question: str,
+    redact: bool,
+) -> std.Result<AiJobHandle, str> needs { AiNative } {
+    if question_prompt(report, question, redact) is .Some(p) {
+        start_chat_async(cfg, sec, provider, p, "Q&A")
+    } else {
+        .Err("Enter a question first.")
+    }
+}
+
+/// Ask the configured LLM to explain the entire capture strictly from deterministic evidence.
+pub fn explain_capture(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    report: argus_core.AnalysisReport,
+    redact: bool,
+) -> AiResponse needs { AiNative } {
+    run_chat(cfg, sec, provider, capture_prompt(report, redact))
+}
+
+/// Ask the configured LLM to explain one selected finding strictly from deterministic evidence.
+pub fn explain_finding(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    report: argus_core.AnalysisReport,
+    finding_idx: u64,
+    redact: bool,
+) -> AiResponse needs { AiNative } {
+    if finding_prompt(report, finding_idx, redact) is .Some(p) {
+        run_chat(cfg, sec, provider, p)
+    } else {
+        AiResponse {
+            ok: false,
+            provider_name: provider_display_name(provider),
+            model: get_provider_config(cfg, provider).model,
+            status_code: 0,
+            markdown: "",
+            error_message: "No finding selected to explain.",
+        }
+    }
+}
+
+/// Ask a free-form investigation question grounded strictly in the Evidence Bundle.
+pub fn ask_question(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    report: argus_core.AnalysisReport,
+    question: str,
+    redact: bool,
+) -> AiResponse needs { AiNative } {
+    if question_prompt(report, question, redact) is .Some(p) {
+        run_chat(cfg, sec, provider, p)
+    } else {
+        AiResponse {
+            ok: false,
+            provider_name: provider_display_name(provider),
+            model: get_provider_config(cfg, provider).model,
+            status_code: 0,
+            markdown: "",
+            error_message: "Enter a question first.",
+        }
+    }
+}

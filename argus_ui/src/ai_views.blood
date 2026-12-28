@@ -1,0 +1,177 @@
+namespace argus_ui
+
+priv fn ai_key_revealed(s: AppState, p: argus_ai.ProviderId) -> bool {
+    match p {
+        .OpenAI => s.reveal_openai,
+        .OpenRouter => s.reveal_openrouter,
+        .DeepSeek => s.reveal_deepseek,
+        .Gemini => s.reveal_gemini,
+        .Ollama => s.reveal_ollama,
+    }
+}
+
+priv fn render_markdown_blocks(blocks: [argus_ai.MdBlock], mut v: ui.View<Msg>) {
+    let st_h1 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 15.0 } })
+    let st_h2 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 13.0 } })
+    let st_h3 = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: 12.0 } })
+    let st_body = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
+    let st_bullet = v.style(ui.Style { color: .Some(c_text()), pad: ui.Insets { left: 10.0, top: 1.0, right: 0.0, bottom: 1.0, specified: true }, font: ui.Font { size_pt: 11.5 } })
+    let st_quote = v.style(ui.Style { bg: .Some(c_card_hi()), border: .Some(c_cyan().with_alpha(0.5)), border_w: 1.0, color: .Some(c_muted()), radius: 3.0, pad: ui.Insets.xy(10.0, 4.0), font: ui.Font { size_pt: 11.0 } })
+    let st_code = v.style(ui.Style { bg: .Some(c_bg()), color: .Some(c_cyan()), pad: ui.Insets.xy(8.0, 2.0), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
+
+    for i in 0..blocks.len() {
+        let bk = blocks[i]
+        match bk.kind {
+            .H1 => v.text("md_$i", bk.text, st_h1),
+            .H2 => v.text("md_$i", bk.text, st_h2),
+            .H3 => v.text("md_$i", bk.text, st_h3),
+            .Bullet => v.text("md_$i", bk.text, st_bullet),
+            .Quote => v.text("md_$i", bk.text, st_quote),
+            .CodeLine => v.text("md_$i", bk.text, st_code),
+            .Paragraph => v.text("md_$i", bk.text, st_body),
+        }
+    }
+}
+
+/// Render the `AI Analyze` tab: adaptive non-authoritative explainer with standardized Markdown display.
+pub fn draw_ai_tab(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(9.0) })
+    let st_warn = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.14)), border: .Some(c_amber().with_alpha(0.6)), border_w: 1.0, color: .Some(c_amber()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
+    let st_err = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.14)), border: .Some(c_red().with_alpha(0.6)), border_w: 1.0, color: .Some(c_red()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(10.0, 4.0), font: ui.Font { size_pt: 11.0 } })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(10.0, 4.0), font: ui.Font { size_pt: 11.0 } })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+    let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(9.0, 5.0), font: ui.Font { size_pt: 11.5 } })
+
+    let active_p = argus_ai.provider_from_slug(s.ai_config.active_provider)
+    let pcfg = argus_ai.get_provider_config(s.ai_config, active_p)
+    let has_key = argus_ai.provider_is_local(active_p) || argus_ai.get_provider_key(s.ai_secrets, active_p).len() > 0
+    let is_busy = s.ai_pending_job is .Some(_)
+
+    v.col("ai_root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        // Non-authoritative safety banner
+        v.text("ai_banner", "AI-Generated Explanation (NOT authoritative) — every claim must be verified against cited pkt # / rule IDs in Analysis & Diagnostics.", st_warn)
+
+        // Controls & Provider switcher
+        v.col("ai_ctrl", ui.Box { w: .Fill, h: .Hug, gap: 7.0, style: st_panel }) { mut v =>
+            v.row("ai_prov_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("ap_lbl", "Provider:", st_muted)
+                v.button_styled("ap_oa", "OpenAI", if active_p == .OpenAI { st_tab_on } else { st_tab }, .SelectAiProvider(.OpenAI))
+                v.button_styled("ap_or", "OpenRouter", if active_p == .OpenRouter { st_tab_on } else { st_tab }, .SelectAiProvider(.OpenRouter))
+                v.button_styled("ap_ds", "DeepSeek", if active_p == .DeepSeek { st_tab_on } else { st_tab }, .SelectAiProvider(.DeepSeek))
+                v.button_styled("ap_gm", "Gemini", if active_p == .Gemini { st_tab_on } else { st_tab }, .SelectAiProvider(.Gemini))
+                v.button_styled("ap_ol", "Ollama (Local)", if active_p == .Ollama { st_tab_on } else { st_tab }, .SelectAiProvider(.Ollama))
+                v.button_styled("ap_red", if s.ai_config.redact_cloud { "Redaction: ON" } else { "Redaction: OFF" }, if s.ai_config.redact_cloud { st_tab_on } else { st_tab }, .ToggleAiRedact)
+                v.button_styled("ap_set", "BYOK Settings...", st_tab, .SelectTab(.Settings))
+            }
+            v.text("ai_meta", "Model: ${pcfg.model}  •  Endpoint: ${pcfg.endpoint}  •  Key: ${if has_key { "ready" } else { "missing (open Settings)" }}  •  Exec: background worker", st_muted)
+            v.row("ai_act_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.button_styled("ai_exp_cap", if is_busy { "Running..." } else { "Explain Capture" }, st_tab_on, .AiExplainCapture)
+                v.button_styled("ai_exp_fnd", "Explain Selected Finding", st_tab, .AiExplainFinding)
+                if is_busy {
+                    v.button_styled("ai_cancel", "Cancel Request", st_err, .AiCancel)
+                }
+                v.button_styled("ai_clr", "Clear Output", st_tab, .AiClearOutput)
+            }
+            v.row("ai_q_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                v.field("ai_q_in", "Ask a question about this capture...", s.ai_question, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st_field }, { move q => .SetAiQuestion(q) })
+                v.button_styled("ai_ask", "Ask AI", st_tab_on, .AiAskQuestion)
+            }
+        }
+
+        // Adaptive Markdown Output Section (expands to fill all remaining space!)
+        v.col("ai_out", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: st_panel }) { mut v =>
+            v.text("ao_hdr", if is_busy { "RUNNING IN BACKGROUND  •  ${s.ai_last_meta}" } else if s.ai_last_meta.len() > 0 { "RESPONSE  •  ${s.ai_last_meta}" } else { "RESPONSE (STANDARD MARKDOWN)" }, st_title)
+            if is_busy {
+                v.text("ao_busy", "Waiting for ${pcfg.model} on a background worker thread — you can switch tabs or inspect packets while it runs.", st_muted)
+            }
+            if s.ai_error.len() > 0 {
+                v.text("ao_err", s.ai_error, st_err)
+            }
+            v.scroll("ao_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_card }) { mut v =>
+                if s.ai_md_blocks.len() == 0 {
+                    v.text("ao_empty", if is_busy { "Request in flight..." } else if s.has_capture { "Click 'Explain Capture', 'Explain Selected Finding', or ask a question above. Responses are requested in standard Markdown." } else { "Load a capture first, then ask AI to explain findings & causal chains." }, st_muted)
+                } else {
+                    render_markdown_blocks(s.ai_md_blocks, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_provider_card(s: AppState, p: argus_ai.ProviderId, key_prefix: str, mut v: ui.View<Msg>) {
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(10.0) })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 12.0 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 } })
+    let st_btn = v.style(ui.Style { bg: .Some(c_card_hi()), hover_bg: .Some(c_cyan().with_alpha(0.22)), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(10.0, 4.0), font: ui.Font { size_pt: 10.5 } })
+    let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font { size_pt: 11.0, tabular_digits: true } })
+
+    let pcfg = argus_ai.get_provider_config(s.ai_config, p)
+    let raw_key = argus_ai.get_provider_key(s.ai_secrets, p)
+    let revealed = ai_key_revealed(s, p)
+    let env_name = argus_ai.provider_env_var(p)
+
+    v.col("${key_prefix}_card", ui.Box { w: .Fill, h: .Hug, gap: 5.0, style: st_card }) { mut v =>
+        v.row("${key_prefix}_hr", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.text("${key_prefix}_t", argus_ai.provider_display_name(p), st_title)
+            if env_name.len() > 0 {
+                v.text("${key_prefix}_ev", "env fallback: $env_name", st_muted)
+            } else {
+                v.text("${key_prefix}_ev", "local server (key optional)", st_muted)
+            }
+        }
+        // API Key row with reveal/hide toggle right beside it
+        v.row("${key_prefix}_kr", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("${key_prefix}_kl", "API Key:", st_muted)
+            if revealed {
+                v.field("${key_prefix}_kin", "Paste API key", raw_key, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st_field }, { move val => .SetProviderKey(p, val) })
+            } else {
+                v.text("${key_prefix}_kmask", argus_ai.mask_api_key(raw_key), st_field)
+            }
+            v.button_styled("${key_prefix}_rev", if revealed { "Hide" } else { "Show / Edit" }, st_btn, .ToggleRevealKey(p))
+        }
+        // Custom endpoint URL & model row
+        v.row("${key_prefix}_er", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.text("${key_prefix}_el", "Endpoint:", st_muted)
+            v.field("${key_prefix}_ein", "Custom endpoint URL", pcfg.endpoint, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st_field }, { move val => .SetProviderEndpoint(p, val) })
+            v.text("${key_prefix}_ml", "Model:", st_muted)
+            v.field("${key_prefix}_min", "Model name", pcfg.model, ui.FieldSpec { w: .Fixed { pt: 190.0 }, h: .Fixed { pt: 28.0 }, style: st_field }, { move val => .SetProviderModel(p, val) })
+        }
+    }
+}
+
+/// Render the `Settings` tab: BYOK API keys (DPAPI-encrypted on disk), reveal/hide toggles, & custom endpoints.
+pub fn draw_settings_tab(s: AppState, mut v: ui.View<Msg>) {
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+    let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.32)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font { size_pt: 11.5 } })
+    let st_btn_del = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.18)), hover_bg: .Some(c_red().with_alpha(0.30)), border: .Some(c_red().with_alpha(0.7)), border_w: 1.0, color: .Some(c_red()), radius: 4.0, pad: ui.Insets.xy(12.0, 6.0), font: ui.Font { size_pt: 11.5 } })
+
+    v.col("set_root", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
+        v.row("set_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("set_hdr", "BYOK AI SETTINGS  (Windows DPAPI-encrypted at rest)", st_title)
+            v.button_styled("set_save", "Save Encrypted (DPAPI)", st_btn, .SaveAiSettings)
+            v.button_styled("set_clr", "Clear Stored Keys", st_btn_del, .ClearAiSecrets)
+        }
+        v.text("set_note", "API keys are encrypted with Windows DPAPI (bound to your Windows user account) in %APPDATA%\\Argus\\secrets.dpapi. Keys are never written to analysis reports or logs. TLS uses OS WinHTTP/Schannel.", st_muted)
+        if s.status_msg.len() > 0 {
+            v.text("set_st", s.status_msg, st_muted)
+        }
+        v.scroll("set_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+            draw_provider_card(s, .OpenAI, "sv_oa", mut v)
+            draw_provider_card(s, .OpenRouter, "sv_or", mut v)
+            draw_provider_card(s, .DeepSeek, "sv_ds", mut v)
+            draw_provider_card(s, .Gemini, "sv_gm", mut v)
+            draw_provider_card(s, .Ollama, "sv_ol", mut v)
+            let st_about = v.style(ui.Style { bg: .Some(c_card_hi()), border: .Some(c_cyan().with_alpha(0.55)), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(10.0) })
+            v.col("set_about", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_about }) { mut v =>
+                v.text("sa_t", "ABOUT ARGUS  •  Made with Blood", st_title)
+                v.text("sa_b", "This software is made with Blood (toolchain 0.0.25) — featuring a pure zero-capability packet forensics engine, native GPU-accelerated Windows UI, OS WinHTTP/Schannel TLS, and DPAPI-encrypted secret storage.", st_muted)
+                v.text("sa_e", "Engine ${s.report.engine_version}  •  Rule Set ${s.report.rule_set_version}", st_muted)
+            }
+        }
+    }
+}

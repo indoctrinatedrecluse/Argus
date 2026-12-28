@@ -1,0 +1,309 @@
+namespace argus_core
+
+priv fn hex_byte_2(b: u8) -> str {
+    let hi = hex_nibble((b >> 4) & 0x0fu8)
+    let lo = hex_nibble(b & 0x0fu8)
+    "$hi$lo"
+}
+
+/// Deterministic FNV-1a 64-bit capture fingerprint (pins exact input bytes in the replay manifest).
+@overflow(wrap)
+pub fn fnv1a_64_hex(data: [u8]) -> str {
+    let hash: u64 = 0xcbf29ce484222325u64
+    let prime: u64 = 0x100000001b3u64
+    for b in data {
+        hash = hash ^ b.to_u64()
+        hash = hash * prime
+    }
+    let out = ""
+    for i in 0..8u64 {
+        let shift = (7 - i) * 8
+        out.push(hex_byte_2(((hash >> shift) & 0xff).to_u8()))
+    }
+    out
+}
+
+priv fn ip_from_ep(ep: str) -> str {
+    let parts = ep.split(":")
+    if parts.len() == 2 {
+        parts[0].clone()
+    } else {
+        ep.clone()
+    }
+}
+
+/// Compute explicit coverage gaps so humans and future AI explainers never overclaim unobservable state.
+pub fn compute_coverage_gaps(
+    packets: [PacketRecord],
+    flows: [FlowSummary],
+    tls_sessions: [TlsSession],
+    tcp_streams: [TcpStreamSummary],
+) -> Vec<str> {
+    let gaps: Vec<str> = []
+    let truncated_count: u64 = 0
+    let frag_count: u64 = 0
+    let zero_ts: u64 = 0
+    for p in packets {
+        if p.is_truncated { truncated_count = truncated_count + 1 }
+        if p.is_fragment { frag_count = frag_count + 1 }
+        if p.ts_ns == 0 { zero_ts = zero_ts + 1 }
+    }
+    if truncated_count > 0 {
+        gaps.push("$truncated_count packet(s) truncated by snaplen or EOF; missing payload bytes cannot be analyzed.")
+    }
+    if frag_count > 0 {
+        gaps.push("$frag_count IPv4 fragment(s) observed; full IP fragment reassembly is not yet performed.")
+    }
+    if zero_ts > 0 {
+        gaps.push("$zero_ts packet(s) lack timestamps; latency attribution is unavailable for those packets.")
+    }
+    let encrypted_pkts: u64 = 0
+    for ts in tls_sessions {
+        encrypted_pkts = encrypted_pkts + ts.app_data_packets
+    }
+    if encrypted_pkts > 0 {
+        gaps.push("$encrypted_pkts TLS application-data packet(s) remain encrypted (no key log supplied; payload contents unobservable).")
+    }
+    let uni_tcp: u64 = 0
+    for fl in flows {
+        if fl.protocol == "TCP" && fl.syn_count > 0 && fl.syn_ack_count == 0 {
+            uni_tcp = uni_tcp + 1
+        }
+    }
+    if uni_tcp > 0 {
+        gaps.push("$uni_tcp TCP flow(s) contain SYN without observed SYN-ACK (possible asymmetric routing or capture drop).")
+    }
+    let unresolved_gaps: u64 = 0
+    for st in tcp_streams {
+        unresolved_gaps = unresolved_gaps + st.unresolved_gap_count
+    }
+    if unresolved_gaps > 0 {
+        gaps.push("$unresolved_gaps TCP stream sequence gap(s) remained open at end of capture.")
+    }
+    gaps
+}
+
+/// Build a versioned, deterministic `ReplayManifest` for reproducible analysis.
+pub fn build_replay_manifest(
+    data: [u8],
+    packets: [PacketRecord],
+    flows: [FlowSummary],
+    tls_sessions: [TlsSession],
+    tcp_streams: [TcpStreamSummary],
+) -> ReplayManifest {
+    ReplayManifest {
+        engine_version: engine_version(),
+        rule_set_version: rule_set_version(),
+        capture_fingerprint_fnv1a64: fnv1a_64_hex(data),
+        capture_bytes: data.len(),
+        dns_latency_threshold_us: 200000,
+        http_latency_threshold_us: 500000,
+        tcp_stream_cap_bytes: 65536,
+        keylog_loaded: false,
+        crypto_disclaimer: "",
+        coverage_gaps: compute_coverage_gaps(packets, flows, tls_sessions, tcp_streams),
+        determinism_note: "Pure deterministic analysis: no wall-clock reads, RNG, external enrichment, or LLM calls affect findings.",
+    }
+}
+
+/// Correlate multiple time-ordered symptoms into candidate causal explanation chains
+/// with explicit support levels and alternative explanations.
+pub fn build_causal_chains(
+    packets: [PacketRecord],
+    flows: [FlowSummary],
+    dns_txns: [DnsTransaction],
+    tls_sessions: [TlsSession],
+    http_txns: [HttpTransaction],
+    tcp_streams: [TcpStreamSummary],
+) -> Vec<CausalChain> {
+    let chains: Vec<CausalChain> = []
+
+    // 1. Slow DNS -> Subsequent Connection Delay (time + host + optional SNI/Host match)
+    for tx in dns_txns {
+        if !tx.has_response || !tx.latency_known || tx.latency_us <= 200000 {
+            continue
+        }
+        let client_ip = ip_from_ep(tx.client)
+        let resp_ts = if tx.response_packet_id > 0 && tx.response_packet_id <= packets.len() {
+            packets[tx.response_packet_id - 1].ts_ns
+        } else {
+            0
+        }
+        if resp_ts == 0 { continue }
+
+        // Look for a TCP flow initiated by the same client within 5s after the slow DNS reply.
+        let matched_flow_id: u64 = 0
+        let matched_pkt_id: u64 = 0
+        let name_matched = for ts in tls_sessions {
+            if ip_from_ep(ts.client) == client_ip && ts.client_hello_packet_id > 0 && ts.client_hello_packet_id <= packets.len() {
+                let ch_ts = packets[ts.client_hello_packet_id - 1].ts_ns
+                if ch_ts >= resp_ts && ch_ts - resp_ts <= 5000000000 {
+                    matched_flow_id = ts.flow_id
+                    matched_pkt_id = ts.client_hello_packet_id
+                    if ts.sni.len() > 0 && ts.sni == tx.qname {
+                        break true
+                    }
+                }
+            }
+        } else {
+            false
+        }
+        if matched_flow_id == 0 {
+            let http_hit = for ht in http_txns {
+                if ip_from_ep(ht.client) == client_ip && ht.req_packet_id > 0 && ht.req_packet_id <= packets.len() {
+                    let rq_ts = packets[ht.req_packet_id - 1].ts_ns
+                    if rq_ts >= resp_ts && rq_ts - resp_ts <= 5000000000 {
+                        matched_flow_id = ht.flow_id
+                        matched_pkt_id = ht.req_packet_id
+                        if ht.host.len() > 0 && ht.host.starts_with(tx.qname) {
+                            break true
+                        }
+                    }
+                }
+            } else {
+                false
+            }
+            if http_hit { name_matched = true }
+        }
+        if matched_flow_id == 0 {
+            for p in packets {
+                if p.transport_proto == "TCP" && p.src_ip == client_ip && (p.tcp_flags & 0x02u8) != 0u8 {
+                    if p.ts_ns >= resp_ts && p.ts_ns - resp_ts <= 5000000000 {
+                        matched_pkt_id = p.id
+                        break
+                    }
+                }
+            }
+        }
+
+        if matched_pkt_id > 0 {
+            let mp = packets[matched_pkt_id - 1]
+            let qp = if tx.query_packet_id > 0 && tx.query_packet_id <= packets.len() { packets[tx.query_packet_id - 1] } else { mp }
+            let rp = packets[tx.response_packet_id - 1]
+            let support = if name_matched { "Strong (host + name + time match)" } else { "Moderate (host + time window match)" }
+            let steps: Vec<CausalStep> = [
+                CausalStep { order: 1, packet_id: qp.id, ts_ns: qp.ts_ns, layer: "DNS", observation: "Client queried '${tx.qname}' (${tx.qtype})", span: tx.query_span },
+                CausalStep { order: 2, packet_id: rp.id, ts_ns: rp.ts_ns, layer: "DNS", observation: "Response arrived after ${tx.latency_us / 1000} ms (${tx.rcode})", span: tx.response_span },
+                CausalStep { order: 3, packet_id: mp.id, ts_ns: mp.ts_ns, layer: "Connection", observation: "Client initiated ${mp.src_ip}:${mp.src_port} -> ${mp.dst_ip}:${mp.dst_port} (+${(mp.ts_ns - rp.ts_ns) / 1000000} ms after DNS)", span: mp.data_span },
+            ]
+            chains.push(CausalChain {
+                chain_id: "CHAIN-DNS-DELAY-${chains.len() + 1}",
+                title: "Slow DNS Lookup Preceding Connection Setup",
+                support_level: support,
+                summary: "A ${tx.latency_us / 1000} ms DNS lookup for '${tx.qname}' completed shortly before client $client_ip opened a new connection.",
+                steps: steps,
+                related_rule_ids: ["RULE-DNS-LATENCY"],
+                alternative_explanations: [
+                    "The connection may have targeted a cached or unrelated IP address unless SNI/Host matched the DNS name.",
+                    "DNS latency cannot be split between local network RTT, resolver load, and upstream recursion from a single capture point.",
+                ],
+            })
+        }
+    }
+
+    // 2. TCP Impairment -> Application/Stream Impact
+    for fl in flows {
+        if fl.protocol != "TCP" || (fl.retransmissions == 0 && fl.dup_acks == 0) {
+            continue
+        }
+        let has_gap = false
+        for st in tcp_streams {
+            if st.flow_id == fl.id && st.unresolved_gap_count > 0 { has_gap = true }
+        }
+        let impacted_tls = false
+        let tls_alert_pkt: u64 = 0
+        for ts in tls_sessions {
+            if ts.flow_id == fl.id && (ts.alert_count > 0 || (ts.has_client_hello && !ts.has_server_hello)) {
+                impacted_tls = true
+                tls_alert_pkt = ts.last_alert_packet_id
+            }
+        }
+        let slow_http_pkt: u64 = 0
+        for ht in http_txns {
+            if ht.flow_id == fl.id && (!ht.has_response || ht.latency_us > 500000) {
+                slow_http_pkt = if ht.resp_packet_id > 0 { ht.resp_packet_id } else { ht.req_packet_id }
+            }
+        }
+
+        if has_gap || impacted_tls || slow_http_pkt > 0 {
+            let steps: Vec<CausalStep> = []
+            let rules: Vec<str> = []
+            if fl.retransmissions > 0 { rules.push("RULE-TCP-RETRANS") }
+            if fl.dup_acks > 0 { rules.push("RULE-TCP-DUP-ACK") }
+            if has_gap { rules.push("RULE-TCP-STREAM-GAP") }
+            if impacted_tls { rules.push("RULE-TLS-ALERT") }
+            if slow_http_pkt > 0 { rules.push("RULE-HTTP-LATENCY") }
+
+            let ord: u64 = 1
+            for p in packets {
+                if p.transport_proto == "TCP" && "${p.src_ip}:${p.src_port}" == fl.endpoint_a && "${p.dst_ip}:${p.dst_port}" == fl.endpoint_b {
+                    steps.push(CausalStep { order: ord, packet_id: p.id, ts_ns: p.ts_ns, layer: "TCP", observation: "Flow #${fl.id}: ${fl.retransmissions} retrans, ${fl.dup_acks} dup-ACKs observed", span: p.l4_span })
+                    ord = ord + 1
+                    break
+                }
+            }
+            if tls_alert_pkt > 0 && tls_alert_pkt <= packets.len() {
+                let tp = packets[tls_alert_pkt - 1]
+                steps.push(CausalStep { order: ord, packet_id: tp.id, ts_ns: tp.ts_ns, layer: "TLS", observation: "TLS alert or incomplete handshake on same flow", span: tp.payload_span })
+                ord = ord + 1
+            }
+            if slow_http_pkt > 0 && slow_http_pkt <= packets.len() {
+                let hp = packets[slow_http_pkt - 1]
+                steps.push(CausalStep { order: ord, packet_id: hp.id, ts_ns: hp.ts_ns, layer: "HTTP", observation: "Slow or unanswered HTTP transaction on same flow", span: hp.payload_span })
+            }
+
+            chains.push(CausalChain {
+                chain_id: "CHAIN-TCP-IMPACT-${chains.len() + 1}",
+                title: "TCP Transport Impairment Affecting Flow #${fl.id}",
+                support_level: if impacted_tls || slow_http_pkt > 0 { "Strong (same TCP flow)" } else { "Moderate (transport symptoms only)" },
+                summary: "Flow ${fl.endpoint_a} <-> ${fl.endpoint_b} experienced ${fl.retransmissions} retransmission(s) and ${fl.dup_acks} duplicate ACK(s) alongside higher-layer or stream symptoms.",
+                steps: steps,
+                related_rule_ids: rules,
+                alternative_explanations: [
+                    "Retransmissions and duplicate ACKs may be triggered by packet reordering or capture-point drops rather than true wire loss.",
+                    "Application timeouts can also originate from overloaded server processes independent of transport loss.",
+                ],
+            })
+        }
+    }
+
+    // 3. TLS Alert / Downgrade
+    for ts in tls_sessions {
+        if ts.downgrade_observed || (ts.alert_count > 0 && ts.last_alert_level == "fatal") {
+            let steps: Vec<CausalStep> = []
+            let rules: Vec<str> = []
+            let ord: u64 = 1
+            if ts.client_hello_packet_id > 0 && ts.client_hello_packet_id <= packets.len() {
+                let ch = packets[ts.client_hello_packet_id - 1]
+                steps.push(CausalStep { order: ord, packet_id: ch.id, ts_ns: ch.ts_ns, layer: "TLS", observation: "ClientHello offered max ${ts.client_max_version} (SNI='${ts.sni}')", span: ch.payload_span })
+                ord = ord + 1
+            }
+            if ts.server_hello_packet_id > 0 && ts.server_hello_packet_id <= packets.len() {
+                let sh = packets[ts.server_hello_packet_id - 1]
+                steps.push(CausalStep { order: ord, packet_id: sh.id, ts_ns: sh.ts_ns, layer: "TLS", observation: "ServerHello selected ${ts.negotiated_version} (${ts.cipher_suite})", span: sh.payload_span })
+                ord = ord + 1
+            }
+            if ts.last_alert_packet_id > 0 && ts.last_alert_packet_id <= packets.len() {
+                let ap = packets[ts.last_alert_packet_id - 1]
+                steps.push(CausalStep { order: ord, packet_id: ap.id, ts_ns: ap.ts_ns, layer: "TLS", observation: "TLS ${ts.last_alert_level} alert: ${ts.last_alert_desc}", span: ts.last_alert_span })
+            }
+            if ts.downgrade_observed { rules.push("RULE-TLS-DOWNGRADE") }
+            if ts.alert_count > 0 { rules.push("RULE-TLS-ALERT") }
+
+            chains.push(CausalChain {
+                chain_id: "CHAIN-TLS-${chains.len() + 1}",
+                title: "TLS Negotiation Anomaly (${if ts.sni.len() > 0 { ts.sni.clone() } else { ts.server.clone() }})",
+                support_level: "Strong (observed plaintext handshake/alert)",
+                summary: "Observed TLS negotiation issue on flow #${ts.flow_id}: offered ${ts.client_max_version}, negotiated '${ts.negotiated_version}', alert='${ts.last_alert_desc}'.",
+                steps: steps,
+                related_rule_ids: rules,
+                alternative_explanations: [
+                    "TLS 1.2 fallback can reflect intentional server compatibility policy rather than a downgrade attack.",
+                    "Encrypted TLS 1.3 handshake alerts are not visible in plaintext.",
+                ],
+            })
+        }
+    }
+
+    chains
+}

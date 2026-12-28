@@ -1,0 +1,185 @@
+namespace argus_ui
+
+priv fn draw_topo_with_labels(
+    key_prefix: str,
+    w: f32,
+    h: f32,
+    layout: TopoLayout,
+    mut v: ui.View<Msg>,
+) {
+    let st_lbl = v.style(ui.Style {
+        bg: .Some(c_bg().with_alpha(0.84)),
+        hover_bg: .Some(c_cyan().with_alpha(0.24)),
+        border: .Some(c_border()),
+        border_w: 1.0,
+        color: .Some(c_text()),
+        radius: 3.0,
+        pad: ui.Insets.xy(5.0, 2.0),
+        font: ui.Font { size_pt: 9.5, tabular_digits: true },
+    })
+    let st_lbl_hi = v.style(ui.Style {
+        bg: .Some(c_red().with_alpha(0.24)),
+        hover_bg: .Some(c_red().with_alpha(0.38)),
+        border: .Some(c_red().with_alpha(0.75)),
+        border_w: 1.0,
+        color: .Some(c_text()),
+        radius: 3.0,
+        pad: ui.Insets.xy(5.0, 2.0),
+        font: ui.Font { size_pt: 9.5, tabular_digits: true },
+    })
+
+    v.stack("${key_prefix}_stk", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        v.canvas_static("${key_prefix}_cv", ui.Size { w: w, h: h }) { mut c =>
+            paint_topology_layout(mut c, layout)
+        }
+        // Real host IP + role hint overlays anchored at computed node coordinates.
+        for i in 0..layout.nodes.len() {
+            let nd = layout.nodes[i]
+            let ip = layout.node_ips[i]
+            let role = layout.node_roles[i]
+            let tag = if role.len() > 0 { "$ip ($role)" } else { ip.clone() }
+            let left = if nd.x > 46.0 { nd.x - 46.0 } else { 2.0 }
+            let clamped_left = if left + 120.0 > w { (if w > 122.0 { w - 122.0 } else { 0.0 }) } else { left }
+            let top = if nd.y + nd.radius + 2.0 + 18.0 < h { nd.y + nd.radius + 2.0 } else { (if nd.y > 22.0 { nd.y - nd.radius - 20.0 } else { 2.0 }) }
+            v.col("${key_prefix}_np_$i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: clamped_left, top: top, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                v.button_styled(
+                    "${key_prefix}_nb_$i",
+                    tag,
+                    if nd.severity >= 2u8 { st_lbl_hi } else { st_lbl },
+                    .FilterByHost(ip.clone()),
+                )
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct LadderStep {
+    packet_id: u64
+    a_to_b: bool
+    flags: u8
+    seq: u32
+    ack: u32
+    payload_len: u64
+    is_anomaly: bool
+}
+
+priv fn collect_tcp_ladder(s: AppState) -> (str, str, Vec<LadderStep>) {
+    let target_fid: u64 = 0
+    if s.flow_filter > 0 && s.flow_filter <= s.report.flows.len() && s.report.flows[s.flow_filter - 1].protocol == "TCP" {
+        target_fid = s.flow_filter
+    } else if s.selected_packet > 0 && s.selected_packet <= s.report.packets.len() {
+        let sp = s.report.packets[s.selected_packet - 1]
+        if sp.transport_proto == "TCP" {
+            let src_ep = "${sp.src_ip}:${sp.src_port}"
+            let dst_ep = "${sp.dst_ip}:${sp.dst_port}"
+            for fl in s.report.flows {
+                if fl.protocol == "TCP" && ((src_ep == fl.endpoint_a && dst_ep == fl.endpoint_b) || (src_ep == fl.endpoint_b && dst_ep == fl.endpoint_a)) {
+                    target_fid = fl.id
+                    break
+                }
+            }
+        }
+    }
+    if target_fid == 0 {
+        for fl in s.report.flows {
+            if fl.protocol == "TCP" {
+                target_fid = fl.id
+                break
+            }
+        }
+    }
+    if target_fid == 0 {
+        return ("", "", [])
+    }
+
+    let fl = s.report.flows[target_fid - 1]
+    let steps: Vec<LadderStep> = []
+    let max_steps: u64 = 24
+    for p in s.report.packets {
+        if p.transport_proto != "TCP" { continue }
+        let src_ep = "${p.src_ip}:${p.src_port}"
+        let dst_ep = "${p.dst_ip}:${p.dst_port}"
+        let fwd = src_ep == fl.endpoint_a && dst_ep == fl.endpoint_b
+        let rev = src_ep == fl.endpoint_b && dst_ep == fl.endpoint_a
+        if !fwd && !rev { continue }
+        steps.push(LadderStep {
+            packet_id: p.id,
+            a_to_b: fwd,
+            flags: p.tcp_flags,
+            seq: p.tcp_seq,
+            ack: p.tcp_ack,
+            payload_len: p.payload_len,
+            is_anomaly: s.caches.finding_pkts.contains(p.id),
+        })
+        if steps.len() >= max_steps { break }
+    }
+    (fl.endpoint_a.clone(), fl.endpoint_b.clone(), steps)
+}
+
+/// Render a real TCP Sequence/ACK ladder diagram from decoded flow packets.
+pub fn draw_tcp_sequence_view(s: AppState, mut v: ui.View<Msg>) {
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 } })
+    let st_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 10.0, tabular_digits: true } })
+    let st_row_sel = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.22)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 10.0, tabular_digits: true } })
+
+    let (ep_a, ep_b, steps) = collect_tcp_ladder(s)
+    if steps.len() == 0 {
+        v.text("seq_empty", "No TCP flow found in this capture to render a sequence ladder.", st_muted)
+        return
+    }
+
+    let sel_id = s.selected_packet
+    v.row("seq_wrap", ui.Box { w: .Fill, h: .Fixed { pt: 166.0 }, gap: 8.0 }) { mut v =>
+        v.col("seq_cv_col", ui.Box { w: .Fixed { pt: 290.0 }, h: .Fill, gap: 2.0 }) { mut v =>
+            v.text("seq_ep", "$ep_a   ⟷   $ep_b", st_text)
+            v.canvas_static("seq_cv", ui.Size { w: 280.0, h: 146.0 }) { mut c =>
+                let lx: f32 = 34.0
+                let rx: f32 = c.bounds.w - 34.0
+                let top_y: f32 = 10.0
+                let bot_y: f32 = c.bounds.h - 8.0
+                // Lifelines
+                c.line(ui.canvas.Pt.new(lx, top_y), ui.canvas.Pt.new(lx, bot_y), ui.canvas.StrokeStyle { width: 2.0, ink: c_cyan().with_alpha(0.7) })
+                c.line(ui.canvas.Pt.new(rx, top_y), ui.canvas.Pt.new(rx, bot_y), ui.canvas.StrokeStyle { width: 2.0, ink: c_green().with_alpha(0.7) })
+
+                let n = steps.len()
+                let dy = if n > 1 { (bot_y - top_y - 10.0) / (n - 1).to_f32() } else { 0.0 }
+                for i in 0..n {
+                    let st = steps[i]
+                    let y = top_y + 5.0 + i.to_f32() * dy
+                    let x0 = if st.a_to_b { lx } else { rx }
+                    let x1 = if st.a_to_b { rx } else { lx }
+                    let col = if st.is_anomaly || (st.flags & 0x04u8) != 0u8 {
+                        c_red()
+                    } else if (st.flags & 0x02u8) != 0u8 {
+                        c_cyan()
+                    } else if st.payload_len > 0 {
+                        c_amber()
+                    } else {
+                        c_green().with_alpha(0.8)
+                    }
+                    let lw = if st.packet_id == sel_id { 3.0 } else { 1.6 }
+                    c.line(ui.canvas.Pt.new(x0, y), ui.canvas.Pt.new(x1, y + 3.0), ui.canvas.StrokeStyle { width: lw, ink: col })
+                    // Arrowhead triangle
+                    let dir: f32 = if st.a_to_b { 1.0 } else { -1.0 }
+                    let tip = ui.canvas.Pt.new(x1, y + 3.0)
+                    c.tri_solid(tip, ui.canvas.Pt.new(x1 - dir * 7.0, y - 1.5), ui.canvas.Pt.new(x1 - dir * 7.0, y + 7.5), col, 0u32)
+                }
+            }
+        }
+        v.scroll("seq_list", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
+            for i in 0..steps.len() {
+                let st = steps[i]
+                let arrow = if st.a_to_b { "→" } else { "←" }
+                let mark = if st.is_anomaly { "★ " } else { "" }
+                v.button_styled(
+                    "sq_$i",
+                    "$mark#${st.packet_id} $arrow [${fmt_tcp_flags(st.flags)}] Seq=${st.seq} Ack=${st.ack} Len=${st.payload_len}",
+                    if st.packet_id == sel_id { st_row_sel } else { st_row },
+                    .SelectPacket(st.packet_id),
+                )
+            }
+        }
+    }
+}

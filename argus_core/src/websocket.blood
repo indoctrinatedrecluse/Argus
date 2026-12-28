@@ -1,0 +1,390 @@
+namespace argus_core
+
+/// Parsed RFC 6455 WebSocket frame summary (header + optional unmasked preview).
+@derive(Eq, std.Json)
+pub struct WsFrameRecord {
+    pub packet_id: u64
+    pub direction: str
+    pub fin: bool
+    pub rsv_bits: u8
+    pub opcode: u8
+    pub opcode_name: str
+    pub masked: bool
+    pub payload_len: u64
+    pub close_code: u16
+    pub close_reason: str
+    pub preview: str
+    pub is_malformed: bool
+    pub error_note: str
+    pub span: ByteSpan
+}
+
+/// Aggregated WebSocket session per upgraded TCP flow.
+@derive(Eq, std.Json)
+pub struct WsSession {
+    pub id: u64
+    pub flow_id: u64
+    pub client: str
+    pub server: str
+    pub subprotocol: str
+    pub upgrade_req_packet_id: u64
+    pub upgrade_resp_packet_id: u64
+    pub handshake_complete: bool
+    pub total_frames: u64
+    pub text_frames: u64
+    pub binary_frames: u64
+    pub ping_frames: u64
+    pub pong_frames: u64
+    pub close_frames: u64
+    pub unmasked_client_frames: u64
+    pub rsv_violation_frames: u64
+    pub malformed_frames: u64
+    pub last_close_code: u16
+    pub last_close_reason: str
+    pub frames: Vec<WsFrameRecord>
+}
+
+priv fn ws_opcode_name(op: u8) -> str {
+    match op {
+        0 => "continuation",
+        1 => "text",
+        2 => "binary",
+        8 => "close",
+        9 => "ping",
+        10 => "pong",
+        _ => "reserved_$op",
+    }
+}
+
+priv fn ws_close_desc(code: u16) -> str {
+    match code {
+        1000 => "normal",
+        1001 => "going_away",
+        1002 => "protocol_error",
+        1003 => "unsupported_data",
+        1005 => "no_status",
+        1006 => "abnormal",
+        1007 => "invalid_payload",
+        1008 => "policy_violation",
+        1009 => "message_too_big",
+        1010 => "mandatory_ext",
+        1011 => "internal_error",
+        1015 => "tls_handshake_fail",
+        _ => "code_$code",
+    }
+}
+
+priv fn is_ws_upgrade_header(line: str) -> bool {
+    if line.starts_with("Upgrade:") || line.starts_with("upgrade:") {
+        let low = line.replace("WebSocket", "websocket").replace("WEBSOCKET", "websocket")
+        return low.contains("websocket")
+    }
+    false
+}
+
+priv fn header_val_ws(line: str, prefix_t: str, prefix_l: str) -> Option<str> {
+    if line.starts_with(prefix_t) {
+        return .Some(line[prefix_t.len()..line.len()].trim())
+    }
+    if line.starts_with(prefix_l) {
+        return .Some(line[prefix_l.len()..line.len()].trim())
+    }
+    .None
+}
+
+priv fn unmask_preview(data: [u8], payload_start: u64, payload_len: u64, masked: bool, mask_start: u64, is_text: bool) -> str {
+    let cap = if payload_len < 120 { payload_len } else { 120 }
+    if cap == 0 || !is_text {
+        return ""
+    }
+    let tmp = std.bytes.Bytes.new()
+    for i in 0..cap {
+        let raw_b = data[payload_start + i]
+        let b = if masked {
+            raw_b ^ data[mask_start + (i % 4)]
+        } else {
+            raw_b
+        }
+        if b >= 32u8 && b <= 126u8 {
+            tmp.push_byte(b)
+        } else if b == 10u8 || b == 13u8 || b == 9u8 {
+            tmp.push_byte(32u8)
+        } else {
+            tmp.push_byte(46u8)
+        }
+    }
+    std.text.from_utf8_lossy(tmp.view_of())
+}
+
+priv fn parse_ws_frame(
+    data: [u8],
+    pkt: PacketRecord,
+    move direction: str,
+    is_client: bool,
+) -> WsFrameRecord {
+    let s = pkt.payload_span.start
+    let e = pkt.payload_span.end
+    let avail = e - s
+    if avail < 2 {
+        return WsFrameRecord {
+            packet_id: pkt.id, direction: direction, fin: false, rsv_bits: 0, opcode: 0,
+            opcode_name: "truncated", masked: false, payload_len: 0, close_code: 0,
+            close_reason: "", preview: "", is_malformed: true,
+            error_note: "websocket frame header truncated", span: pkt.payload_span,
+        }
+    }
+
+    let b0 = data[s]
+    let b1 = data[s + 1]
+    let fin = (b0 & 0x80u8) != 0u8
+    let rsv_bits = (b0 >> 4) & 0x07u8
+    let opcode = b0 & 0x0fu8
+    let masked = (b1 & 0x80u8) != 0u8
+    let len7 = (b1 & 0x7fu8).to_u64()
+
+    let pos = s + 2
+    let plen: u64 = len7
+    if len7 == 126 {
+        if pos + 2 > e {
+            return WsFrameRecord {
+                packet_id: pkt.id, direction: direction, fin: fin, rsv_bits: rsv_bits, opcode: opcode,
+                opcode_name: ws_opcode_name(opcode), masked: masked, payload_len: 0, close_code: 0,
+                close_reason: "", preview: "", is_malformed: true,
+                error_note: "websocket 16-bit length truncated", span: pkt.payload_span,
+            }
+        }
+        plen = read_u16_be(data, pos).to_u64()
+        pos = pos + 2
+    } else if len7 == 127 {
+        if pos + 8 > e {
+            return WsFrameRecord {
+                packet_id: pkt.id, direction: direction, fin: fin, rsv_bits: rsv_bits, opcode: opcode,
+                opcode_name: ws_opcode_name(opcode), masked: masked, payload_len: 0, close_code: 0,
+                close_reason: "", preview: "", is_malformed: true,
+                error_note: "websocket 64-bit length truncated", span: pkt.payload_span,
+            }
+        }
+        plen = read_u64_end(data, pos, true)
+        pos = pos + 8
+    }
+
+    let mask_start = pos
+    if masked {
+        if pos + 4 > e {
+            return WsFrameRecord {
+                packet_id: pkt.id, direction: direction, fin: fin, rsv_bits: rsv_bits, opcode: opcode,
+                opcode_name: ws_opcode_name(opcode), masked: true, payload_len: plen, close_code: 0,
+                close_reason: "", preview: "", is_malformed: true,
+                error_note: "websocket masking key truncated", span: pkt.payload_span,
+            }
+        }
+        pos = pos + 4
+    }
+
+    let is_control = opcode >= 8u8
+    let malformed = false
+    let note = ""
+    if opcode > 2u8 && opcode < 8u8 {
+        malformed = true
+        note = "reserved non-control opcode $opcode"
+    } else if opcode > 10u8 {
+        malformed = true
+        note = "reserved control opcode $opcode"
+    } else if is_control && !fin {
+        malformed = true
+        note = "fragmented control frame violates RFC 6455"
+    } else if is_control && plen > 125 {
+        malformed = true
+        note = "control frame payload > 125 bytes violates RFC 6455"
+    } else if is_client && !masked {
+        note = "unmasked client frame violates RFC 6455 §5.1"
+    }
+
+    let usable_len = if pos < e { (if plen < e - pos { plen } else { e - pos }) } else { 0 }
+    let close_code: u16 = 0
+    let close_reason = ""
+    if opcode == 8u8 && usable_len >= 2 {
+        let c0 = if masked { data[pos] ^ data[mask_start] } else { data[pos] }
+        let c1 = if masked { data[pos + 1] ^ data[mask_start + 1] } else { data[pos + 1] }
+        close_code = (c0.to_u16() << 8) | c1.to_u16()
+        if usable_len > 2 {
+            close_reason = unmask_preview(data, pos + 2, usable_len - 2, masked, mask_start, true)
+        } else {
+            close_reason = ws_close_desc(close_code)
+        }
+    }
+
+    let preview = if opcode == 1u8 {
+        unmask_preview(data, pos, usable_len, masked, mask_start, true)
+    } else {
+        ""
+    }
+
+    WsFrameRecord {
+        packet_id: pkt.id,
+        direction: direction,
+        fin: fin,
+        rsv_bits: rsv_bits,
+        opcode: opcode,
+        opcode_name: ws_opcode_name(opcode),
+        masked: masked,
+        payload_len: plen,
+        close_code: close_code,
+        close_reason: close_reason,
+        preview: preview,
+        is_malformed: malformed,
+        error_note: note,
+        span: pkt.payload_span,
+    }
+}
+
+/// Detect RFC 6455 WebSocket upgrade handshakes and decode subsequent frames per TCP flow.
+pub fn analyze_websocket_sessions(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<WsSession> {
+    let sessions: Vec<WsSession> = []
+    let flow_to_idx: Map<u64, u64> = Map.new()
+
+    for idx in 0..packets.len() {
+        let pkt = packets[idx]
+        if pkt.transport_proto != "TCP" || !pkt.has_payload_span {
+            continue
+        }
+        let s = pkt.payload_span.start
+        let e = pkt.payload_span.end
+        if e - s < 2 {
+            continue
+        }
+        let fid = packet_flow_ids[idx]
+
+        // Already upgraded flow -> decode as RFC 6455 WebSocket frame
+        if flow_to_idx.lookup(fid) is .Some(sidx) {
+            if sessions[sidx].handshake_complete {
+                let is_cli = fmt_endpoint(pkt.src_ip, pkt.src_port) == sessions[sidx].client
+                let dir = if is_cli { "C->S" } else { "S->C" }
+                let fr = parse_ws_frame(data, pkt, move dir, is_cli)
+                sessions[sidx].total_frames = sessions[sidx].total_frames + 1
+                if fr.opcode == 1u8 { sessions[sidx].text_frames = sessions[sidx].text_frames + 1 }
+                else if fr.opcode == 2u8 { sessions[sidx].binary_frames = sessions[sidx].binary_frames + 1 }
+                else if fr.opcode == 8u8 {
+                    sessions[sidx].close_frames = sessions[sidx].close_frames + 1
+                    sessions[sidx].last_close_code = fr.close_code
+                    sessions[sidx].last_close_reason = fr.close_reason.clone()
+                } else if fr.opcode == 9u8 { sessions[sidx].ping_frames = sessions[sidx].ping_frames + 1 }
+                else if fr.opcode == 10u8 { sessions[sidx].pong_frames = sessions[sidx].pong_frames + 1 }
+                if is_cli && !fr.masked {
+                    sessions[sidx].unmasked_client_frames = sessions[sidx].unmasked_client_frames + 1
+                }
+                if fr.rsv_bits != 0u8 {
+                    sessions[sidx].rsv_violation_frames = sessions[sidx].rsv_violation_frames + 1
+                }
+                if fr.is_malformed {
+                    sessions[sidx].malformed_frames = sessions[sidx].malformed_frames + 1
+                }
+                if sessions[sidx].frames.len() < 64 {
+                    sessions[sidx].frames.push(fr)
+                }
+                continue
+            }
+        }
+
+        // Check for HTTP/1.1 Upgrade: websocket handshake request or 101 Switching Protocols response
+        let cap = if e - s < 512 { e - s } else { 512 }
+        let text = std.text.from_utf8_lossy(data[s..s + cap])
+        let lines = text.lines()
+        if lines.len() == 0 {
+            continue
+        }
+        let first = lines[0].trim()
+
+        if first.starts_with("GET ") {
+            let is_ws_upgrade = false
+            let subproto = ""
+            for li in 1..lines.len() {
+                let ln = lines[li].trim()
+                if ln.len() == 0 { break }
+                if is_ws_upgrade_header(ln) {
+                    is_ws_upgrade = true
+                }
+                if header_val_ws(ln, "Sec-WebSocket-Protocol:", "sec-websocket-protocol:") is .Some(sp) {
+                    subproto = sp
+                }
+            }
+            if is_ws_upgrade && !(flow_to_idx.lookup(fid) is .Some(_)) {
+                let sidx = sessions.len()
+                flow_to_idx.insert(fid, sidx)
+                sessions.push(WsSession {
+                    id: sidx + 1,
+                    flow_id: fid,
+                    client: fmt_endpoint(pkt.src_ip, pkt.src_port),
+                    server: fmt_endpoint(pkt.dst_ip, pkt.dst_port),
+                    subprotocol: subproto,
+                    upgrade_req_packet_id: pkt.id,
+                    upgrade_resp_packet_id: 0,
+                    handshake_complete: false,
+                    total_frames: 0,
+                    text_frames: 0,
+                    binary_frames: 0,
+                    ping_frames: 0,
+                    pong_frames: 0,
+                    close_frames: 0,
+                    unmasked_client_frames: 0,
+                    rsv_violation_frames: 0,
+                    malformed_frames: 0,
+                    last_close_code: 0,
+                    last_close_reason: "",
+                    frames: [],
+                })
+            }
+        } else if first.starts_with("HTTP/1.1 101") {
+            let is_ws_accept = false
+            let subproto = ""
+            for li in 1..lines.len() {
+                let ln = lines[li].trim()
+                if ln.len() == 0 { break }
+                if is_ws_upgrade_header(ln) {
+                    is_ws_accept = true
+                }
+                if header_val_ws(ln, "Sec-WebSocket-Protocol:", "sec-websocket-protocol:") is .Some(sp) {
+                    subproto = sp
+                }
+            }
+            if is_ws_accept {
+                if flow_to_idx.lookup(fid) is .Some(sidx) {
+                    sessions[sidx].upgrade_resp_packet_id = pkt.id
+                    sessions[sidx].handshake_complete = true
+                    if subproto.len() > 0 { sessions[sidx].subprotocol = subproto }
+                } else {
+                    let sidx = sessions.len()
+                    flow_to_idx.insert(fid, sidx)
+                    sessions.push(WsSession {
+                        id: sidx + 1,
+                        flow_id: fid,
+                        client: fmt_endpoint(pkt.dst_ip, pkt.dst_port),
+                        server: fmt_endpoint(pkt.src_ip, pkt.src_port),
+                        subprotocol: subproto,
+                        upgrade_req_packet_id: 0,
+                        upgrade_resp_packet_id: pkt.id,
+                        handshake_complete: true,
+                        total_frames: 0,
+                        text_frames: 0,
+                        binary_frames: 0,
+                        ping_frames: 0,
+                        pong_frames: 0,
+                        close_frames: 0,
+                        unmasked_client_frames: 0,
+                        rsv_violation_frames: 0,
+                        malformed_frames: 0,
+                        last_close_code: 0,
+                        last_close_reason: "",
+                        frames: [],
+                    })
+                }
+            }
+        }
+    }
+
+    sessions
+}

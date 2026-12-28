@@ -1,0 +1,80 @@
+namespace argus_core
+
+/// Analyze an offline PCAP or PCAPNG buffer deterministically without decryption keys.
+pub fn analyze_capture(data: [u8]) -> AnalysisReport fails { std.Malformed } {
+    analyze_capture_with_keylog(data, "")?
+}
+
+/// Analyze an offline PCAP or PCAPNG buffer with an optional NSS `SSLKEYLOGFILE` string
+/// to decrypt matching TLS 1.3 records using Blood `std.crypto` (experimental, unaudited).
+pub fn analyze_capture_with_keylog(data: [u8], keylog_text: str) -> AnalysisReport fails { std.Malformed } {
+    let idx = read_capture(data)?
+    let packets: Vec<PacketRecord> = []
+    let min_ts: u64 = 0
+    let max_ts: u64 = 0
+    let has_ts = false
+    for raw in idx.packets {
+        if raw.ts_ns > 0 {
+            if !has_ts {
+                min_ts = raw.ts_ns
+                max_ts = raw.ts_ns
+                has_ts = true
+            } else {
+                if raw.ts_ns < min_ts { min_ts = raw.ts_ns }
+                if raw.ts_ns > max_ts { max_ts = raw.ts_ns }
+            }
+        }
+        packets.push(dissect_packet(data, raw.linktype, raw))
+    }
+    let meta = idx.meta
+    if has_ts && max_ts >= min_ts {
+        meta.duration_ns = max_ts - min_ts
+    }
+    let tracked = track_flows(packets)
+    let dns_txns = correlate_dns(data, packets, tracked.packet_flow_ids)
+    let tls_sessions = analyze_tls_sessions(data, packets, tracked.packet_flow_ids)
+    let decrypted = if keylog_text.len() > 0 {
+        decrypt_tls_sessions(data, packets, tracked.packet_flow_ids, tls_sessions, keylog_text)
+    } else {
+        []
+    }
+    let http_txns = analyze_http_transactions(data, packets, tracked.packet_flow_ids)
+    let ws_sessions = analyze_websocket_sessions(data, packets, tracked.packet_flow_ids)
+    let dhcp_txns = analyze_dhcp_transactions(data, packets, tracked.packet_flow_ids)
+    let tcp_streams = reassemble_tcp_streams(data, packets, tracked.flows, tracked.packet_flow_ids)
+    let manifest = build_replay_manifest(data, packets, tracked.flows, tls_sessions, tcp_streams)
+    if keylog_text.len() > 0 {
+        manifest.keylog_loaded = true
+        manifest.crypto_disclaimer = tls_crypto_disclaimer()
+    }
+    let findings = run_rules(packets, tracked, dns_txns, tls_sessions, http_txns, ws_sessions, dhcp_txns, tcp_streams)
+    let chains = build_causal_chains(packets, tracked.flows, dns_txns, tls_sessions, http_txns, tcp_streams)
+    AnalysisReport {
+        engine_version: engine_version(),
+        rule_set_version: rule_set_version(),
+        manifest: manifest,
+        capture: meta,
+        packets: packets,
+        flows: tracked.flows,
+        dns_transactions: dns_txns,
+        tls_sessions: tls_sessions,
+        decrypted_tls_records: decrypted,
+        http_transactions: http_txns,
+        ws_sessions: ws_sessions,
+        dhcp_transactions: dhcp_txns,
+        tcp_streams: tcp_streams,
+        findings: findings,
+        causal_chains: chains,
+    }
+}
+
+/// Alias kept for callers specifically referencing PCAP inputs; auto-detects PCAPNG as well.
+pub fn analyze_pcap(data: [u8]) -> AnalysisReport fails { std.Malformed } {
+    analyze_capture(data)?
+}
+
+/// Encode an `AnalysisReport` as deterministic pretty-printed JSON.
+pub fn report_to_json(report: AnalysisReport) -> str fails { std.json.Bad } {
+    let compact = std.json.encode(report)
+    std.json.format_pretty(compact)?
+}

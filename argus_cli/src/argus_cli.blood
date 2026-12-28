@@ -1,0 +1,178 @@
+namespace argus_cli
+
+fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(
+        "ARGUS Network Forensics CLI (${argus_core.engine_version()})\n"
+    )?
+    std.sys.Stdio.write_out("usage:\n")?
+    std.sys.Stdio.write_out("  argus [--keylog <sslkeylog.txt>] <capture.pcap|pcapng>  Analyze capture & emit JSON\n")?
+    std.sys.Stdio.write_out("  argus --diff <baseline.pcap|ng> <compare.pcap|ng>       Diff two captures & emit JSON\n")?
+    std.sys.Stdio.write_out("  argus --mcp                                             Run stdio MCP server (JSON-RPC 2.0)\n")?
+    std.sys.Stdio.write_out("  argus --devices                                         List live capture interfaces (Npcap)\n")?
+    std.sys.Stdio.write_out("  argus --pktmon-status                                   Show built-in Windows pktmon status\n")?
+    std.sys.Stdio.write_out("  argus --etl2pcap <in.etl> <out.pcapng>                  Convert pktmon ETL trace to PCAPNG\n")?
+    std.sys.Stdio.write_out("  argus --version                                         Print version\n")?
+}
+
+fn print_devices() -> u8 needs { std.sys.Stdio, argus_capture.NativePcap } fails { std.sys.IoError } {
+    let avail = argus_capture.is_available()
+    let ver = argus_capture.version_string()
+    std.sys.Stdio.write_out("npcap_available: $avail\n")?
+    std.sys.Stdio.write_out("library_version: $ver\n")?
+    if !avail {
+        std.sys.Stdio.write_out("hint: install Npcap separately (https://npcap.com), or use built-in Windows pktmon.\n")?
+        return 0u8
+    }
+    let devs = argus_capture.list_devices()
+    std.sys.Stdio.write_out("interfaces (${devs.len()}):\n")?
+    for d in devs {
+        std.sys.Stdio.write_out("  ${d.name}\t${d.description}\n")?
+    }
+    0u8
+}
+
+fn print_pktmon_status() -> u8 needs { std.sys.Stdio, argus_capture.NativePcap } fails { std.sys.IoError } {
+    let avail = argus_capture.pktmon_available()
+    let elev = argus_capture.is_elevated()
+    let st = argus_capture.pktmon_status()
+    std.sys.Stdio.write_out("pktmon_available: $avail\n")?
+    std.sys.Stdio.write_out("is_elevated: $elev\n")?
+    std.sys.Stdio.write_out("status:\n$st\n")?
+    0u8
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, argus_capture.NativePcap } {
+        let args = std.os.args()
+        if args.len() == 0 {
+            print_usage()?
+            return 1u8
+        }
+        let first = args[0].clone()
+        if first == "-h" || first == "--help" {
+            print_usage()?
+            return 0u8
+        }
+        if first == "-V" || first == "--version" {
+            std.sys.Stdio.write_out("argus ${argus_core.engine_version()}\n")?
+            return 0u8
+        }
+        if first == "--devices" {
+            return print_devices()?
+        }
+        if first == "--mcp" {
+            return run_mcp_server()?
+        }
+        if first == "--pktmon-status" {
+            return print_pktmon_status()?
+        }
+        if first == "--etl2pcap" {
+            if args.len() < 3 {
+                std.sys.Stdio.eprintln("usage: argus --etl2pcap <in.etl> <out.pcapng>")
+                return 1u8
+            }
+            let rc = argus_capture.pktmon_etl2pcap(args[1], args[2])
+            if rc == 0i32 {
+                std.sys.Stdio.write_out("converted ${args[1]} -> ${args[2]}\n")?
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("argus: ${argus_capture.pktmon_error_text(rc)}")
+            return 5u8
+        }
+        if first == "--diff" {
+            if args.len() < 3 {
+                std.sys.Stdio.eprintln("usage: argus --diff <baseline.pcap|ng> <compare.pcap|ng>")
+                return 1u8
+            }
+            try {
+                let raw_a = std.sys.Fs.read(args[1])?
+                let raw_b = std.sys.Fs.read(args[2])?
+                let rep_a = argus_core.analyze_capture(raw_a)?
+                let rep_b = argus_core.analyze_capture(raw_b)?
+                let d = argus_core.diff_reports(rep_a, rep_b)
+                let dj = argus_core.diff_to_json(d)?
+                std.sys.Stdio.write_out(dj)?
+                std.sys.Stdio.write_out("\n")?
+                return 0u8
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("argus: failed to read one or both capture files")
+                    return 2u8
+                }
+                std.Malformed { at } => {
+                    std.sys.Stdio.eprintln("argus: invalid PCAP/PCAPNG file at byte offset $at")
+                    return 3u8
+                }
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("argus: failed to format diff JSON")
+                    return 4u8
+                }
+            }
+        }
+
+        let keylog_path = ""
+        let path = ""
+        let ai: u64 = 0
+        while ai < args.len() {
+            if args[ai] == "--keylog" {
+                if ai + 1 >= args.len() {
+                    std.sys.Stdio.eprintln("argus: --keylog requires a file path")
+                    return 1u8
+                }
+                keylog_path = args[ai + 1].clone()
+                ai = ai + 2
+            } else {
+                path = args[ai].clone()
+                ai = ai + 1
+            }
+        }
+        if path.len() == 0 {
+            print_usage()?
+            return 1u8
+        }
+
+        let keylog_text = ""
+        if keylog_path.len() > 0 {
+            try {
+                keylog_text = std.sys.Fs.read_text(keylog_path)?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("argus: failed to read keylog '$keylog_path'")
+                    return 2u8
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("argus: keylog '$keylog_path' is not valid UTF-8")
+                    return 2u8
+                }
+            }
+        }
+
+        let data: Vec<u8> = []
+        try {
+            data = std.sys.Fs.read(path)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("argus: failed to read capture '$path': $e")
+                return 2u8
+            }
+        }
+
+        try {
+            let report = argus_core.analyze_capture_with_keylog(data, keylog_text)?
+            let json = argus_core.report_to_json(report)?
+            std.sys.Stdio.write_out(json)?
+            std.sys.Stdio.write_out("\n")?
+            0u8
+        } catch {
+            std.Malformed { at } => {
+                std.sys.Stdio.eprintln("argus: invalid PCAP/PCAPNG file at byte offset $at")
+                return 3u8
+            }
+            std.json.Bad { .. } => {
+                std.sys.Stdio.eprintln("argus: failed to format JSON report")
+                return 4u8
+            }
+            _ => ?
+        }
+    }
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "argus_core"
+    version: "0.1.0"
+    caps: []
+}

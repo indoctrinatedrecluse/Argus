@@ -1,0 +1,217 @@
+namespace argus_core
+
+/// Parsed X.509 leaf certificate metadata extracted from a plaintext TLS `Certificate` handshake message.
+@derive(Eq, std.Json)
+pub struct X509CertMeta {
+    pub chain_len: u64
+    pub serial_hex: str
+    pub subject_cn: str
+    pub issuer_cn: str
+    pub not_before: str
+    pub not_after: str
+    pub san_dns: str
+    pub is_self_signed: bool
+}
+
+/// Bounds-checked ASN.1 DER TLV reader returning `(tag, body_start, body_end, next_pos)`.
+priv fn read_der_tlv(data: [u8], pos: u64, end: u64) -> Option<(u8, u64, u64, u64)> {
+    if pos + 2 > end {
+        return .None
+    }
+    let tag = data[pos]
+    let len_byte = data[pos + 1]
+    let cur = pos + 2
+    let len: u64 = 0
+    if (len_byte & 0x80u8) == 0u8 {
+        len = len_byte.to_u64()
+    } else {
+        let num_bytes = (len_byte & 0x7fu8).to_u64()
+        if num_bytes == 0 || num_bytes > 4 || cur + num_bytes > end {
+            return .None
+        }
+        for i in 0..num_bytes {
+            len = (len << 8) | data[cur + i].to_u64()
+        }
+        cur = cur + num_bytes
+    }
+    if len > end - cur {
+        return .None
+    }
+    .Some((tag, cur, cur + len, cur + len))
+}
+
+priv fn match_oid_cn(data: [u8], s: u64, e: u64) -> bool {
+    e - s == 3 && data[s] == 0x55u8 && data[s + 1] == 0x04u8 && data[s + 2] == 0x03u8
+}
+
+priv fn match_oid_san(data: [u8], s: u64, e: u64) -> bool {
+    e - s == 3 && data[s] == 0x55u8 && data[s + 1] == 0x1du8 && data[s + 2] == 0x11u8
+}
+
+/// Extract Common Name (OID 2.5.4.3) from an X.509 Name (`SEQUENCE` of `SET` of `SEQUENCE{OID, val}`).
+priv fn extract_cn(data: [u8], name_start: u64, name_end: u64) -> str {
+    let pos = name_start
+    while pos < name_end {
+        let .Some((set_tag, set_s, set_e, set_next)) = read_der_tlv(data, pos, name_end) else { break }
+        pos = set_next
+        if set_tag != 0x31u8 { continue }
+        let sp = set_s
+        while sp < set_e {
+            let .Some((seq_tag, q_s, q_e, q_next)) = read_der_tlv(data, sp, set_e) else { break }
+            sp = q_next
+            if seq_tag != 0x30u8 { continue }
+            let .Some((oid_tag, o_s, o_e, o_next)) = read_der_tlv(data, q_s, q_e) else { continue }
+            if oid_tag == 0x06u8 && match_oid_cn(data, o_s, o_e) {
+                if read_der_tlv(data, o_next, q_e) is .Some((_, v_s, v_e, _)) {
+                    return std.text.from_utf8_lossy(data[v_s..v_e])
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Extract comma-separated dNSName entries from an X.509 Subject Alternative Name extension value.
+priv fn extract_san_dns(data: [u8], ext_val_s: u64, ext_val_e: u64) -> str {
+    let .Some((seq_tag, s, e, _)) = read_der_tlv(data, ext_val_s, ext_val_e) else { return "" }
+    if seq_tag != 0x30u8 { return "" }
+    let out = ""
+    let pos = s
+    while pos < e {
+        let .Some((tag, vs, ve, next)) = read_der_tlv(data, pos, e) else { break }
+        pos = next
+        if tag == 0x82u8 && ve > vs {
+            if out.len() > 0 { out.push(",") }
+            out.push(std.text.from_utf8_lossy(data[vs..ve]))
+        }
+    }
+    out
+}
+
+/// Parse leaf X.509 metadata from a TLS 1.2 `Certificate` handshake body (`hs_type == 11`).
+pub fn parse_tls_certificate_body(data: [u8], body_start: u64, body_end: u64) -> Option<X509CertMeta> {
+    if body_end - body_start < 6 {
+        return .None
+    }
+    let list_len = (data[body_start].to_u64() << 16)
+        | (data[body_start + 1].to_u64() << 8)
+        | data[body_start + 2].to_u64()
+    let pos = body_start + 3
+    let list_end = if pos + list_len < body_end { pos + list_len } else { body_end }
+
+    // Count all certificates in chain and capture leaf cert span.
+    let chain_len: u64 = 0
+    let leaf_s: u64 = 0
+    let leaf_e: u64 = 0
+    while pos + 3 <= list_end {
+        let clen = (data[pos].to_u64() << 16) | (data[pos + 1].to_u64() << 8) | data[pos + 2].to_u64()
+        pos = pos + 3
+        if clen == 0 || pos + clen > list_end {
+            break
+        }
+        if chain_len == 0 {
+            leaf_s = pos
+            leaf_e = pos + clen
+        }
+        chain_len = chain_len + 1
+        pos = pos + clen
+    }
+    if chain_len == 0 {
+        return .None
+    }
+
+    // Outer Certificate SEQUENCE -> first child is TBSCertificate SEQUENCE.
+    let .Some((cert_tag, c_s, c_e, _)) = read_der_tlv(data, leaf_s, leaf_e) else { return .None }
+    if cert_tag != 0x30u8 { return .None }
+    let .Some((tbs_tag, t_s, t_e, _)) = read_der_tlv(data, c_s, c_e) else { return .None }
+    if tbs_tag != 0x30u8 { return .None }
+
+    let tp = t_s
+    // Optional explicit [0] version tag
+    if tp < t_e && data[tp] == 0xa0u8 {
+        let .Some((_, _, _, vnext)) = read_der_tlv(data, tp, t_e) else { return .None }
+        tp = vnext
+    }
+    // SerialNumber (INTEGER)
+    let .Some((ser_tag, ser_s, ser_e, ser_next)) = read_der_tlv(data, tp, t_e) else { return .None }
+    let serial_hex = ""
+    if ser_tag == 0x02u8 {
+        let cap = if ser_e - ser_s < 20 { ser_e - ser_s } else { 20 }
+        for i in 0..cap {
+            serial_hex.push(fmt_hex_byte(data[ser_s + i]))
+        }
+    }
+    tp = ser_next
+
+    // Signature AlgorithmIdentifier
+    let .Some((_, _, _, sig_next)) = read_der_tlv(data, tp, t_e) else { return .None }
+    tp = sig_next
+
+    // Issuer Name
+    let .Some((iss_tag, iss_s, iss_e, iss_next)) = read_der_tlv(data, tp, t_e) else { return .None }
+    let issuer_cn = if iss_tag == 0x30u8 { extract_cn(data, iss_s, iss_e) } else { "" }
+    tp = iss_next
+
+    // Validity (SEQUENCE of two ASN.1 times)
+    let .Some((val_tag, val_s, val_e, val_next)) = read_der_tlv(data, tp, t_e) else { return .None }
+    let not_before = ""
+    let not_after = ""
+    if val_tag == 0x30u8 {
+        if read_der_tlv(data, val_s, val_e) is .Some((_, nb_s, nb_e, nb_next)) {
+            not_before = std.text.from_utf8_lossy(data[nb_s..nb_e])
+            if read_der_tlv(data, nb_next, val_e) is .Some((_, na_s, na_e, _)) {
+                not_after = std.text.from_utf8_lossy(data[na_s..na_e])
+            }
+        }
+    }
+    tp = val_next
+
+    // Subject Name
+    let .Some((sub_tag, sub_s, sub_e, sub_next)) = read_der_tlv(data, tp, t_e) else { return .None }
+    let subject_cn = if sub_tag == 0x30u8 { extract_cn(data, sub_s, sub_e) } else { "" }
+    tp = sub_next
+
+    // Scan remaining fields for [3] extensions -> SAN (OID 2.5.29.17)
+    let san_dns = ""
+    while tp < t_e {
+        let .Some((ftag, fs, fe, fnext)) = read_der_tlv(data, tp, t_e) else { break }
+        tp = fnext
+        if ftag == 0xa3u8 {
+            if read_der_tlv(data, fs, fe) is .Some((es_tag, es_s, es_e, _)) {
+                if es_tag == 0x30u8 {
+                    let ep = es_s
+                    while ep < es_e {
+                        let .Some((et, ex_s, ex_e, ex_next)) = read_der_tlv(data, ep, es_e) else { break }
+                        ep = ex_next
+                        if et != 0x30u8 { continue }
+                        let .Some((ot, os, oe, onext)) = read_der_tlv(data, ex_s, ex_e) else { continue }
+                        if ot == 0x06u8 && match_oid_san(data, os, oe) {
+                            let vp = onext
+                            // Skip optional critical BOOLEAN (0x01)
+                            if vp < ex_e && data[vp] == 0x01u8 {
+                                if read_der_tlv(data, vp, ex_e) is .Some((_, _, _, bn)) { vp = bn }
+                            }
+                            if read_der_tlv(data, vp, ex_e) is .Some((oct_tag, oct_s, oct_e, _)) {
+                                if oct_tag == 0x04u8 {
+                                    san_dns = extract_san_dns(data, oct_s, oct_e)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_self_signed = subject_cn.len() > 0 && subject_cn == issuer_cn
+    .Some(X509CertMeta {
+        chain_len: chain_len,
+        serial_hex: serial_hex,
+        subject_cn: subject_cn,
+        issuer_cn: issuer_cn,
+        not_before: not_before,
+        not_after: not_after,
+        san_dns: san_dns,
+        is_self_signed: is_self_signed,
+    })
+}

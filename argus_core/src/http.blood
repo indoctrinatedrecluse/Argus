@@ -1,0 +1,153 @@
+namespace argus_core
+
+priv fn is_http_method_line(line: str) -> bool {
+    line.starts_with("GET ") || line.starts_with("POST ") || line.starts_with("PUT ")
+        || line.starts_with("DELETE ") || line.starts_with("HEAD ")
+        || line.starts_with("OPTIONS ") || line.starts_with("PATCH ")
+}
+
+priv fn parse_status_code(line: str) -> (u16, str) {
+    let parts = line.split(" ")
+    if parts.len() < 2 {
+        return (0u16, "")
+    }
+    let code: u16 = try {
+        let v = std.num.parse_u64(parts[1])?
+        if v <= 999 { v.to_u16() } else { 0u16 }
+    } catch {
+        std.Malformed { .. } => 0u16
+        std.Overflow { .. } => 0u16
+    }
+    let reason = if parts.len() >= 3 { parts[2].clone() } else { "" }
+    (code, reason)
+}
+
+priv fn header_value_ci(line: str, prefix_lower: str, prefix_title: str) -> Option<str> {
+    if line.starts_with(prefix_title) {
+        let rest = line[prefix_title.len()..line.len()].trim()
+        return .Some(rest)
+    }
+    if line.starts_with(prefix_lower) {
+        let rest = line[prefix_lower.len()..line.len()].trim()
+        return .Some(rest)
+    }
+    .None
+}
+
+/// Extract and correlate HTTP/1.x request/response pairs per TCP flow and check CL/TE framing invariants.
+pub fn analyze_http_transactions(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<HttpTransaction> {
+    let txns: Vec<HttpTransaction> = []
+    // FIFO pending request index per flow ID.
+    let pending: Map<u64, u64> = Map.new()
+
+    for idx in 0..packets.len() {
+        let pkt = packets[idx]
+        if pkt.transport_proto != "TCP" || !pkt.has_payload_span {
+            continue
+        }
+        let p_start = pkt.payload_span.start
+        let p_end = pkt.payload_span.end
+        if p_end - p_start < 8 {
+            continue
+        }
+        let cap = if p_end - p_start < 1024 { p_end - p_start } else { 1024 }
+        let raw_text = std.text.from_utf8_lossy(data[p_start..p_start + cap])
+        let lines = raw_text.lines()
+        if lines.len() == 0 {
+            continue
+        }
+        let first = lines[0].trim()
+        let fid = packet_flow_ids[idx]
+
+        let has_cl = false
+        let has_te = false
+        let host = ""
+        let ctype = ""
+        for li in 1..lines.len() {
+            let ln = lines[li].trim()
+            if ln.len() == 0 { break }
+            if header_value_ci(ln, "host:", "Host:") is .Some(v) { host = v }
+            if header_value_ci(ln, "content-type:", "Content-Type:") is .Some(v) { ctype = v }
+            if header_value_ci(ln, "content-length:", "Content-Length:") is .Some(_) { has_cl = true }
+            if header_value_ci(ln, "transfer-encoding:", "Transfer-Encoding:") is .Some(_) { has_te = true }
+        }
+
+        if is_http_method_line(first) {
+            let parts = first.split(" ")
+            let method = if parts.len() > 0 { parts[0].clone() } else { "" }
+            let target = if parts.len() > 1 { parts[1].clone() } else { "" }
+            let ver = if parts.len() > 2 { parts[2].clone() } else { "HTTP/1.x" }
+            let tid = txns.len() + 1
+            pending.insert(fid, txns.len())
+            txns.push(HttpTransaction {
+                id: tid,
+                flow_id: fid,
+                client: fmt_endpoint(pkt.src_ip, pkt.src_port),
+                server: fmt_endpoint(pkt.dst_ip, pkt.dst_port),
+                method: method,
+                target: target,
+                host: host,
+                req_version: ver,
+                has_response: false,
+                status_code: 0,
+                reason: "",
+                content_type: "",
+                req_packet_id: pkt.id,
+                resp_packet_id: 0,
+                req_span: pkt.payload_span,
+                resp_span: ByteSpan { start: pkt.payload_span.start, end: pkt.payload_span.start },
+                latency_us: 0,
+                latency_known: false,
+                has_cl_te_conflict: has_cl && has_te,
+            })
+        } else if first.starts_with("HTTP/1.") {
+            let (code, reason) = parse_status_code(first)
+            if pending.lookup(fid) is .Some(tidx) {
+                let req_pid = txns[tidx].req_packet_id
+                let req_ts: u64 = if req_pid > 0 && req_pid <= packets.len() { packets[req_pid - 1].ts_ns } else { 0 }
+                let lat_ok = pkt.ts_ns >= req_ts && req_ts > 0
+                txns[tidx].has_response = true
+                txns[tidx].status_code = code
+                txns[tidx].reason = reason
+                txns[tidx].content_type = ctype
+                txns[tidx].resp_packet_id = pkt.id
+                txns[tidx].resp_span = pkt.payload_span
+                txns[tidx].latency_known = lat_ok
+                txns[tidx].latency_us = if lat_ok { (pkt.ts_ns - req_ts) / 1000 } else { 0 }
+                if has_cl && has_te {
+                    txns[tidx].has_cl_te_conflict = true
+                }
+                let _ = pending.remove(fid)
+            } else {
+                let tid = txns.len() + 1
+                txns.push(HttpTransaction {
+                    id: tid,
+                    flow_id: fid,
+                    client: fmt_endpoint(pkt.dst_ip, pkt.dst_port),
+                    server: fmt_endpoint(pkt.src_ip, pkt.src_port),
+                    method: "",
+                    target: "",
+                    host: "",
+                    req_version: first,
+                    has_response: true,
+                    status_code: code,
+                    reason: reason,
+                    content_type: ctype,
+                    req_packet_id: 0,
+                    resp_packet_id: pkt.id,
+                    req_span: ByteSpan { start: pkt.payload_span.start, end: pkt.payload_span.start },
+                    resp_span: pkt.payload_span,
+                    latency_us: 0,
+                    latency_known: false,
+                    has_cl_te_conflict: has_cl && has_te,
+                })
+            }
+        }
+    }
+
+    txns
+}

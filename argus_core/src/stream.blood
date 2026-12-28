@@ -1,0 +1,344 @@
+namespace argus_core
+
+// Bound per-direction reassembly buffer and OOO queue so hostile captures cannot exhaust memory.
+priv fn max_stream_bytes() -> u64 { 65536 }
+priv fn max_ooo_segments() -> u64 { 32 }
+priv fn max_preview_bytes() -> u64 { 128 }
+
+@derive(Copy)
+priv struct OooEntry {
+    packet_id: u64
+    seq: u32
+    p_start: u64
+    p_end: u64
+    span: ByteSpan
+}
+
+@derive(Copy)
+priv struct StreamDirCursor {
+    initialized: bool = false
+    next_seq: u32 = 0
+    total_bytes: u64 = 0
+    gap_count: u64 = 0
+    reordered_segments: u64 = 0
+    overlap_bytes: u64 = 0
+    truncated: bool = false
+}
+
+priv struct PendingStream {
+    flow_id: u64
+    endpoint_a: str
+    endpoint_b: str
+    a_cur: StreamDirCursor
+    b_cur: StreamDirCursor
+    a_buf: std.bytes.Bytes
+    b_buf: std.bytes.Bytes
+    a_ooo: Vec<OooEntry>
+    b_ooo: Vec<OooEntry>
+    segments: Vec<StreamSegment>
+}
+
+/// Signed distance `(a - b)` modulo 2^32 for TCP sequence ordering.
+@overflow(wrap)
+priv fn seq_diff_u32(a: u32, b: u32) -> i64 {
+    let d: u32 = a - b
+    if d >= 0x80000000u32 {
+        d.to_i64() - 4294967296
+    } else {
+        d.to_i64()
+    }
+}
+
+priv fn make_safe_preview(b: std.bytes.Bytes) -> str {
+    let view = b.view_of()
+    let cap = if view.len() < max_preview_bytes() { view.len() } else { max_preview_bytes() }
+    if cap == 0 {
+        return ""
+    }
+    let out = ""
+    for i in 0..cap {
+        let ch = view[i]
+        if ch >= 32u8 && ch <= 126u8 {
+            out.push(std.text.from_utf8_lossy(view[i..i + 1]))
+        } else if ch == 10u8 {
+            out.push("\\n")
+        } else if ch == 13u8 {
+            out.push("\\r")
+        } else if ch == 9u8 {
+            out.push("\\t")
+        } else {
+            out.push(".")
+        }
+    }
+    out
+}
+
+priv fn write_contiguous(
+    mut cur: StreamDirCursor,
+    mut buf: std.bytes.Bytes,
+    mut segments: Vec<StreamSegment>,
+    data: [u8],
+    packet_id: u64,
+    start_seq: u32,
+    p_start: u64,
+    p_end: u64,
+    span: ByteSpan,
+    direction: str,
+    was_reordered: bool,
+) {
+    if p_end <= p_start || p_end > data.len() {
+        return
+    }
+    let p_len = p_end - p_start
+    let delta = seq_diff_u32(start_seq, cur.next_seq)
+
+    if delta < 0 {
+        let overlap = (0 - delta).to_u64()
+        if overlap >= p_len {
+            cur.overlap_bytes = cur.overlap_bytes + p_len
+            segments.push(StreamSegment {
+                packet_id: packet_id,
+                direction: direction.clone(),
+                seq: start_seq,
+                stream_offset: cur.total_bytes,
+                length: p_len,
+                span: span,
+                is_overlap: true,
+                was_reordered: was_reordered,
+            })
+            return
+        }
+        cur.overlap_bytes = cur.overlap_bytes + overlap
+        let trim_start = p_start + overlap
+        let new_len = p_end - trim_start
+        let offset = cur.total_bytes
+        if new_len <= max_stream_bytes() && buf.len() <= max_stream_bytes() - new_len {
+            buf.push_bytes(data[trim_start..p_end])
+        } else {
+            cur.truncated = true
+        }
+        cur.total_bytes = cur.total_bytes + new_len
+        cur.next_seq = wrap_add_u32(start_seq, p_len.to_u32())
+        segments.push(StreamSegment {
+            packet_id: packet_id,
+            direction: direction.clone(),
+            seq: start_seq,
+            stream_offset: offset,
+            length: new_len,
+            span: ByteSpan { start: trim_start, end: p_end },
+            is_overlap: true,
+            was_reordered: was_reordered,
+        })
+        return
+    }
+
+    let offset = cur.total_bytes
+    if p_len <= max_stream_bytes() && buf.len() <= max_stream_bytes() - p_len {
+        buf.push_bytes(data[p_start..p_end])
+    } else {
+        cur.truncated = true
+    }
+    cur.total_bytes = cur.total_bytes + p_len
+    cur.next_seq = wrap_add_u32(start_seq, p_len.to_u32())
+    if was_reordered {
+        cur.reordered_segments = cur.reordered_segments + 1
+    }
+    segments.push(StreamSegment {
+        packet_id: packet_id,
+        direction: direction.clone(),
+        seq: start_seq,
+        stream_offset: offset,
+        length: p_len,
+        span: span,
+        is_overlap: false,
+        was_reordered: was_reordered,
+    })
+}
+
+priv fn drain_ooo_queue(
+    mut cur: StreamDirCursor,
+    mut buf: std.bytes.Bytes,
+    mut ooo: Vec<OooEntry>,
+    mut segments: Vec<StreamSegment>,
+    data: [u8],
+    direction: str,
+) {
+    let progressed = true
+    while progressed && ooo.len() > 0 {
+        progressed = false
+        let best_ix: u64 = 0
+        let found = for i in 0..ooo.len() {
+            let d = seq_diff_u32(ooo[i].seq, cur.next_seq)
+            if d <= 0 {
+                best_ix = i
+                break true
+            }
+        } else {
+            false
+        }
+        if found {
+            let entry = ooo[best_ix]
+            // Swap-remove cleanly.
+            let last = ooo.len() - 1
+            if best_ix != last {
+                ooo[best_ix] = ooo[last]
+            }
+            let _ = try { ooo.pop()? } catch { std.NotFound { .. } => entry }
+            write_contiguous(
+                mut cur,
+                mut buf,
+                mut segments,
+                data,
+                entry.packet_id,
+                entry.seq,
+                entry.p_start,
+                entry.p_end,
+                entry.span,
+                direction,
+                true,
+            )
+            progressed = true
+        }
+    }
+}
+
+priv fn append_stream_payload(
+    mut cur: StreamDirCursor,
+    mut buf: std.bytes.Bytes,
+    mut ooo: Vec<OooEntry>,
+    mut segments: Vec<StreamSegment>,
+    data: [u8],
+    pkt: PacketRecord,
+    direction: str,
+) {
+    let is_syn = tcp_flag(pkt.tcp_flags, 0x02u8)
+    let start_seq = if is_syn { wrap_add_u32(pkt.tcp_seq, 1u32) } else { pkt.tcp_seq }
+
+    if !cur.initialized {
+        cur.initialized = true
+        cur.next_seq = start_seq
+    }
+
+    if pkt.payload_len == 0 || !pkt.has_payload_span {
+        return
+    }
+
+    let delta = seq_diff_u32(start_seq, cur.next_seq)
+    if delta > 0 {
+        // Queue out-of-order segment; only report unresolved gap if queue never drains!
+        cur.gap_count = cur.gap_count + 1
+        if ooo.len() < max_ooo_segments() {
+            ooo.push(OooEntry {
+                packet_id: pkt.id,
+                seq: start_seq,
+                p_start: pkt.payload_span.start,
+                p_end: pkt.payload_span.end,
+                span: pkt.payload_span,
+            })
+        } else {
+            cur.truncated = true
+        }
+        return
+    }
+
+    write_contiguous(
+        mut cur,
+        mut buf,
+        mut segments,
+        data,
+        pkt.id,
+        start_seq,
+        pkt.payload_span.start,
+        pkt.payload_span.end,
+        pkt.payload_span,
+        direction,
+        false,
+    )
+    drain_ooo_queue(mut cur, mut buf, mut ooo, mut segments, data, direction)
+}
+
+/// Perform bounded, deterministic TCP stream reassembly with out-of-order reordering and provenance.
+pub fn reassemble_tcp_streams(
+    data: [u8],
+    packets: [PacketRecord],
+    flows: [FlowSummary],
+    packet_flow_ids: [u64],
+) -> Vec<TcpStreamSummary> {
+    let flow_to_sidx: Map<u64, u64> = Map.new()
+    let pending: Vec<PendingStream> = []
+
+    for flow in flows {
+        if flow.protocol == "TCP" {
+            let sidx = pending.len()
+            flow_to_sidx.insert(flow.id, sidx)
+            pending.push(PendingStream {
+                flow_id: flow.id,
+                endpoint_a: flow.endpoint_a.clone(),
+                endpoint_b: flow.endpoint_b.clone(),
+                a_cur: StreamDirCursor {},
+                b_cur: StreamDirCursor {},
+                a_buf: std.bytes.Bytes.new(),
+                b_buf: std.bytes.Bytes.new(),
+                a_ooo: [],
+                b_ooo: [],
+                segments: [],
+            })
+        }
+    }
+
+    for idx in 0..packets.len() {
+        let pkt = packets[idx]
+        if pkt.transport_proto != "TCP" || pkt.is_malformed || !pkt.has_l4_span {
+            continue
+        }
+        let fid = packet_flow_ids[idx]
+        let .Some(sidx) = flow_to_sidx.lookup(fid) else { continue }
+        let src_ep = fmt_endpoint(pkt.src_ip, pkt.src_port)
+        let is_fwd = src_ep == pending[sidx].endpoint_a
+
+        if is_fwd {
+            append_stream_payload(
+                mut pending[sidx].a_cur,
+                mut pending[sidx].a_buf,
+                mut pending[sidx].a_ooo,
+                mut pending[sidx].segments,
+                data,
+                pkt,
+                "A->B",
+            )
+        } else {
+            append_stream_payload(
+                mut pending[sidx].b_cur,
+                mut pending[sidx].b_buf,
+                mut pending[sidx].b_ooo,
+                mut pending[sidx].segments,
+                data,
+                pkt,
+                "B->A",
+            )
+        }
+    }
+
+    let out: Vec<TcpStreamSummary> = []
+    for st in move pending {
+        let unresolved = st.a_ooo.len() + st.b_ooo.len()
+        let a_prev = make_safe_preview(st.a_buf)
+        let b_prev = make_safe_preview(st.b_buf)
+        out.push(TcpStreamSummary {
+            flow_id: st.flow_id,
+            endpoint_a: st.endpoint_a,
+            endpoint_b: st.endpoint_b,
+            a_to_b_bytes: st.a_cur.total_bytes,
+            b_to_a_bytes: st.b_cur.total_bytes,
+            gap_count: st.a_cur.gap_count + st.b_cur.gap_count,
+            unresolved_gap_count: unresolved,
+            reordered_segments: st.a_cur.reordered_segments + st.b_cur.reordered_segments,
+            overlap_bytes: st.a_cur.overlap_bytes + st.b_cur.overlap_bytes,
+            truncated_by_cap: st.a_cur.truncated || st.b_cur.truncated,
+            a_to_b_preview: a_prev,
+            b_to_a_preview: b_prev,
+            segments: st.segments,
+        })
+    }
+    out
+}

@@ -1,0 +1,148 @@
+namespace argus_core
+
+/// Internal per-flow tracking state for deterministic TCP retransmission and dup-ACK detection.
+@derive(Eq)
+pub struct FlowTrackResult {
+    pub flows: Vec<FlowSummary>
+    pub packet_flow_ids: Vec<u64>
+    pub retransmit_packet_ids: Vec<u64>
+    pub dup_ack_packet_ids: Vec<u64>
+}
+
+@derive(Copy)
+priv struct DirState {
+    has_seq: bool = false
+    next_seq: u32 = 0
+    has_ack: bool = false
+    last_ack: u32 = 0
+    last_win: u16 = 0
+}
+
+priv fn fmt_endpoint(ip: str, port: u16) -> str {
+    if port == 0u16 { ip.clone() } else { "$ip:$port" }
+}
+
+priv fn canonical_flow_key(proto: str, a: str, b: str) -> (str, str, str) {
+    match std.bytes.cmp(a, b) {
+        .Greater => ("$proto|$b|$a", b.clone(), a.clone()),
+        _ => ("$proto|$a|$b", a.clone(), b.clone()),
+    }
+}
+
+@overflow(wrap)
+priv fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+priv fn tcp_flag(flags: u8, mask: u8) -> bool {
+    (flags & mask) != 0u8
+}
+
+/// Group decoded packets into deterministic bidirectional flows and flag basic TCP anomalies.
+pub fn track_flows(packets: [PacketRecord]) -> FlowTrackResult {
+    let key_to_idx: Map<str, u64> = Map.new()
+    let flows: Vec<FlowSummary> = []
+    let fwd_states: Vec<DirState> = []
+    let rev_states: Vec<DirState> = []
+    let packet_flow_ids: Vec<u64> = []
+    let retransmit_packet_ids: Vec<u64> = []
+    let dup_ack_packet_ids: Vec<u64> = []
+
+    for pkt in packets {
+        let proto = if pkt.transport_proto.len() > 0 {
+            pkt.transport_proto.clone()
+        } else if pkt.net_proto.len() > 0 {
+            pkt.net_proto.clone()
+        } else {
+            pkt.link_proto.clone()
+        }
+
+        let src_ep = fmt_endpoint(pkt.src_ip, pkt.src_port)
+        let dst_ep = fmt_endpoint(pkt.dst_ip, pkt.dst_port)
+        let (key, ep_a, ep_b) = canonical_flow_key(proto, src_ep, dst_ep)
+
+        let flow_idx: u64 = 0
+        if key_to_idx.lookup(key.clone()) is .Some(existing) {
+            flow_idx = existing
+        } else {
+            flow_idx = flows.len()
+            key_to_idx.insert(key, flow_idx)
+            flows.push(FlowSummary {
+                id: flow_idx + 1,
+                protocol: proto,
+                endpoint_a: ep_a.clone(),
+                endpoint_b: ep_b,
+                packets: 0,
+                bytes: 0,
+                first_ts_ns: pkt.ts_ns,
+                last_ts_ns: pkt.ts_ns,
+                syn_count: 0,
+                syn_ack_count: 0,
+                fin_count: 0,
+                rst_count: 0,
+                retransmissions: 0,
+                dup_acks: 0,
+            })
+            fwd_states.push(DirState {})
+            rev_states.push(DirState {})
+        }
+
+        flows[flow_idx].packets = flows[flow_idx].packets + 1
+        flows[flow_idx].bytes = flows[flow_idx].bytes + pkt.origlen.to_u64()
+        flows[flow_idx].last_ts_ns = pkt.ts_ns
+
+        let is_forward = src_ep == flows[flow_idx].endpoint_a
+        let st = if is_forward { fwd_states[flow_idx] } else { rev_states[flow_idx] }
+
+        if pkt.transport_proto == "TCP" && !pkt.is_malformed && pkt.has_l4_span {
+            let is_syn = tcp_flag(pkt.tcp_flags, 0x02u8)
+            let is_ack = tcp_flag(pkt.tcp_flags, 0x10u8)
+            let is_fin = tcp_flag(pkt.tcp_flags, 0x01u8)
+            let is_rst = tcp_flag(pkt.tcp_flags, 0x04u8)
+
+            if is_syn && is_ack {
+                flows[flow_idx].syn_ack_count = flows[flow_idx].syn_ack_count + 1
+            } else if is_syn {
+                flows[flow_idx].syn_count = flows[flow_idx].syn_count + 1
+            }
+            if is_fin { flows[flow_idx].fin_count = flows[flow_idx].fin_count + 1 }
+            if is_rst { flows[flow_idx].rst_count = flows[flow_idx].rst_count + 1 }
+
+            let seg_len = pkt.payload_len
+            if is_syn { seg_len = seg_len + 1 }
+            if is_fin { seg_len = seg_len + 1 }
+
+            if seg_len > 0 {
+                if st.has_seq && pkt.tcp_seq < st.next_seq {
+                    flows[flow_idx].retransmissions = flows[flow_idx].retransmissions + 1
+                    retransmit_packet_ids.push(pkt.id)
+                } else {
+                    st.has_seq = true
+                    st.next_seq = wrap_add_u32(pkt.tcp_seq, seg_len.to_u32())
+                }
+            } else if is_ack && !is_syn && !is_fin && !is_rst {
+                if st.has_ack && pkt.tcp_ack == st.last_ack && pkt.tcp_window == st.last_win {
+                    flows[flow_idx].dup_acks = flows[flow_idx].dup_acks + 1
+                    dup_ack_packet_ids.push(pkt.id)
+                }
+                st.has_ack = true
+                st.last_ack = pkt.tcp_ack
+                st.last_win = pkt.tcp_window
+            }
+        }
+
+        if is_forward {
+            fwd_states[flow_idx] = st
+        } else {
+            rev_states[flow_idx] = st
+        }
+        packet_flow_ids.push(flows[flow_idx].id)
+    }
+
+    FlowTrackResult {
+        flows: flows,
+        packet_flow_ids: packet_flow_ids,
+        retransmit_packet_ids: retransmit_packet_ids,
+        dup_ack_packet_ids: dup_ack_packet_ids,
+    }
+}

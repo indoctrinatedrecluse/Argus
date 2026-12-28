@@ -1,0 +1,194 @@
+namespace argus_cli
+
+priv fn write_jsonrpc_result(id_raw: str, result_json: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result_json}\n")?
+}
+
+priv fn write_jsonrpc_error(id_raw: str, code: i64, msg: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let esc_msg = std.json.encode(msg)
+    std.sys.Stdio.write_out("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":$esc_msg}}\n")?
+}
+
+priv fn write_mcp_tool_text(id_raw: str, text: str, is_error: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let esc_text = std.json.encode(text)
+    let err_s = if is_error { "true" } else { "false" }
+    write_jsonrpc_result(id_raw, "{\"content\":[{\"type\":\"text\",\"text\":$esc_text}],\"isError\":$err_s}")?
+}
+
+priv fn mcp_tools_payload() -> str {
+    let s = "{\"tools\":["
+    s.push("{\"name\":\"argus_analyze_capture\",\"description\":\"Deterministically dissect and diagnose a PCAP/PCAPNG file and return the full JSON report (with ReplayManifest, CoverageGaps, CausalChains, TLS/HTTP/WS/DNS/DHCP, and EvidenceRefs).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"keylog_path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"argus_summarize_evidence\",\"description\":\"Build a compact, citation-ready Markdown Evidence Bundle from a PCAP/PCAPNG file with optional IP/domain redaction.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"redact\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}},")
+    s.push("{\"name\":\"argus_diff_captures\",\"description\":\"Compare baseline capture A against capture B and return host, rule, TLS, and DNS latency diffs as JSON.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"baseline_path\":{\"type\":\"string\"},\"compare_path\":{\"type\":\"string\"}},\"required\":[\"baseline_path\",\"compare_path\"]}},")
+    s.push("{\"name\":\"argus_list_devices\",\"description\":\"List optional Npcap adapters available for live capture on Windows.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
+    s.push("{\"name\":\"argus_pktmon_status\",\"description\":\"Check built-in Windows pktmon availability, Administrator elevation status, and current driver state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
+    s.push("]}")
+    s
+}
+
+priv fn opt_str_field(cur: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        let v = cur.field(key)?.as_str()?
+        .Some(v)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn opt_bool_field(cur: std.json.Cursor, key: str) -> bool {
+    try {
+        cur.field(key)?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn opt_raw_field(cur: std.json.Cursor, key: str) -> Option<str> {
+    try {
+        let c = cur.field(key)?
+        .Some(std.text.from_utf8_lossy(c.raw()?))
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+priv fn handle_mcp_tool_call(
+    id_raw: str,
+    name: str,
+    args_cursor: std.json.Cursor,
+) needs { std.sys.Stdio, std.sys.Fs, argus_capture.NativePcap } fails { std.sys.IoError } {
+    if name == "argus_pktmon_status" {
+        let out = "pktmon_available: ${argus_capture.pktmon_available()}\nis_elevated: ${argus_capture.is_elevated()}\nstatus:\n${argus_capture.pktmon_status()}"
+        write_mcp_tool_text(id_raw, out, false)?
+        return
+    }
+    if name == "argus_list_devices" {
+        let avail = argus_capture.is_available()
+        let out = "npcap_available: $avail\nlibrary_version: ${argus_capture.version_string()}\n"
+        if avail {
+            for d in argus_capture.list_devices() {
+                out.push("${d.name}\t${d.description}\n")
+            }
+        }
+        write_mcp_tool_text(id_raw, out, false)?
+        return
+    }
+    if name == "argus_analyze_capture" {
+        let path = if opt_str_field(args_cursor, "path") is .Some(p) { p } else {
+            write_mcp_tool_text(id_raw, "missing required argument: path", true)?
+            return
+        }
+        let kp = if opt_str_field(args_cursor, "keylog_path") is .Some(k) { k } else { "" }
+        try {
+            let raw = std.sys.Fs.read(path)?
+            let kl = if kp.len() > 0 { std.sys.Fs.read_text(kp)? } else { "" }
+            let rep = argus_core.analyze_capture_with_keylog(raw, kl)?
+            let j = argus_core.report_to_json(rep)?
+            write_mcp_tool_text(id_raw, j, false)?
+        } catch {
+            std.sys.IoError { .. } => write_mcp_tool_text(id_raw, "failed to read capture or keylog file", true)?
+            std.Malformed { at } => write_mcp_tool_text(id_raw, "invalid PCAP/PCAPNG at offset $at", true)?
+            std.json.Bad { .. } => write_mcp_tool_text(id_raw, "failed to encode report JSON", true)?
+        }
+        return
+    }
+    if name == "argus_summarize_evidence" {
+        let path = if opt_str_field(args_cursor, "path") is .Some(p) { p } else {
+            write_mcp_tool_text(id_raw, "missing required argument: path", true)?
+            return
+        }
+        let redact = opt_bool_field(args_cursor, "redact")
+        try {
+            let raw = std.sys.Fs.read(path)?
+            let rep = argus_core.analyze_capture(raw)?
+            let ev = argus_ai.build_evidence_bundle(rep, redact)
+            write_mcp_tool_text(id_raw, ev, false)?
+        } catch {
+            std.sys.IoError { .. } => write_mcp_tool_text(id_raw, "failed to read capture file", true)?
+            std.Malformed { at } => write_mcp_tool_text(id_raw, "invalid PCAP/PCAPNG at offset $at", true)?
+        }
+        return
+    }
+    if name == "argus_diff_captures" {
+        let pa = if opt_str_field(args_cursor, "baseline_path") is .Some(p) { p } else {
+            write_mcp_tool_text(id_raw, "missing baseline_path or compare_path", true)?
+            return
+        }
+        let pb = if opt_str_field(args_cursor, "compare_path") is .Some(p) { p } else {
+            write_mcp_tool_text(id_raw, "missing baseline_path or compare_path", true)?
+            return
+        }
+        try {
+            let raw_a = std.sys.Fs.read(pa)?
+            let raw_b = std.sys.Fs.read(pb)?
+            let rep_a = argus_core.analyze_capture(raw_a)?
+            let rep_b = argus_core.analyze_capture(raw_b)?
+            let d = argus_core.diff_reports(rep_a, rep_b)
+            let dj = argus_core.diff_to_json(d)?
+            write_mcp_tool_text(id_raw, dj, false)?
+        } catch {
+            std.sys.IoError { .. } => write_mcp_tool_text(id_raw, "failed to read one or both captures", true)?
+            std.Malformed { at } => write_mcp_tool_text(id_raw, "invalid PCAP/PCAPNG at offset $at", true)?
+            std.json.Bad { .. } => write_mcp_tool_text(id_raw, "failed to encode diff JSON", true)?
+        }
+        return
+    }
+    write_jsonrpc_error(id_raw, -32601, "unknown tool: $name")?
+}
+
+/// Run a newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout (Option C).
+pub fn run_mcp_server() -> u8 needs { std.sys.Stdio, std.sys.Fs, argus_capture.NativePcap } fails { std.sys.IoError } {
+    let chunk = std.bytes.Bytes.new()
+    let pending = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        let got = std.sys.Stdio.read_in(mut chunk)?
+        if got == 0 {
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        while true {
+            let view = pending.view_of()
+            let nl = view.find_byte(0, view.len(), 10u8)
+            if nl >= view.len() {
+                break
+            }
+            let line = std.text.from_utf8_lossy(view[0..nl]).trim()
+            pending.consume(nl + 1)
+            if line.len() == 0 {
+                continue
+            }
+            let cur = std.json.Cursor.new(std.bytes.of_str(line))
+            let method = if opt_str_field(cur, "method") is .Some(m) { m } else {
+                write_jsonrpc_error("null", -32600, "missing method field")?
+                continue
+            }
+            let id_raw = if opt_raw_field(cur, "id") is .Some(r) { r } else {
+                // Notification (no id) such as notifications/initialized
+                continue
+            }
+            if method == "notifications/initialized" {
+                continue
+            }
+            if method == "initialize" {
+                let res = "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"argus\",\"version\":\"${argus_core.engine_version()}\"}}"
+                write_jsonrpc_result(id_raw, res)?
+            } else if method == "ping" {
+                write_jsonrpc_result(id_raw, "{}")?
+            } else if method == "tools/list" {
+                write_jsonrpc_result(id_raw, mcp_tools_payload())?
+            } else if method == "tools/call" {
+                let params = try { cur.field("params")? } catch { std.json.Bad { .. } => cur }
+                let tname = if opt_str_field(params, "name") is .Some(n) { n } else {
+                    write_jsonrpc_error(id_raw, -32602, "missing tool name")?
+                    continue
+                }
+                let targs = try { params.field("arguments")? } catch { std.json.Bad { .. } => params }
+                handle_mcp_tool_call(id_raw, tname, targs)?
+            } else {
+                write_jsonrpc_error(id_raw, -32601, "method not found: $method")?
+            }
+        }
+    }
+    0u8
+}

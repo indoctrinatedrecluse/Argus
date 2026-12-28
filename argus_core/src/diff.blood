@@ -1,0 +1,184 @@
+namespace argus_core
+
+/// Diff between two TLS sessions matching the same SNI or endpoint.
+@derive(Eq, std.Json)
+pub struct TlsDiffEntry {
+    pub target: str
+    pub version_a: str
+    pub version_b: str
+    pub cipher_a: str
+    pub cipher_b: str
+    pub alpn_a: str
+    pub alpn_b: str
+}
+
+/// Diff between two DNS query names (average latency delta).
+@derive(Eq, std.Json)
+pub struct DnsDiffEntry {
+    pub qname: str
+    pub avg_latency_us_a: u64
+    pub avg_latency_us_b: u64
+    pub delta_us: i64
+    pub rcode_a: str
+    pub rcode_b: str
+}
+
+/// Structured, deterministic comparison between two `AnalysisReport`s (`A` baseline vs `B` comparison).
+@derive(Eq, std.Json)
+pub struct CaptureDiff {
+    pub engine_version: str
+    pub fingerprint_a: str
+    pub fingerprint_b: str
+    pub packets_a: u64
+    pub packets_b: u64
+    pub packet_delta: i64
+    pub flows_a: u64
+    pub flows_b: u64
+    pub flow_delta: i64
+    pub duration_ns_a: u64
+    pub duration_ns_b: u64
+    pub bytes_a: u64
+    pub bytes_b: u64
+    pub byte_delta: i64
+    pub hosts_added: Vec<str>
+    pub hosts_removed: Vec<str>
+    pub rules_added: Vec<str>
+    pub rules_removed: Vec<str>
+    pub tls_changes: Vec<TlsDiffEntry>
+    pub dns_changes: Vec<DnsDiffEntry>
+    pub summary: str
+}
+
+priv fn rule_id_set(report: AnalysisReport) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for f in report.findings {
+        out.insert(f.rule_id.clone())
+    }
+    out
+}
+
+priv fn avg_dns_latency_by_name(txns: [DnsTransaction]) -> Map<str, (u64, u64, str)> {
+    let sums: Map<str, (u64, u64, str)> = Map.new()
+    for tx in txns {
+        if tx.qname.len() == 0 { continue }
+        let (sum, cnt, last_rc) = sums.lookup(tx.qname) ?? (0, 0, "")
+        let n_sum = if tx.has_response && tx.latency_known { sum + tx.latency_us } else { sum }
+        let n_cnt = if tx.has_response && tx.latency_known { cnt + 1 } else { cnt }
+        let n_rc = if tx.has_response { tx.rcode.clone() } else { last_rc }
+        sums.insert(tx.qname.clone(), (n_sum, n_cnt, n_rc))
+    }
+    sums
+}
+
+/// Compare two deterministic `AnalysisReport`s and return structured host, rule, TLS, and DNS diffs.
+pub fn diff_reports(a: AnalysisReport, b: AnalysisReport) -> CaptureDiff {
+    let hosts_a = compute_host_stats(a)
+    let hosts_b = compute_host_stats(b)
+    let set_ha: Set<str> = Set.new()
+    let set_hb: Set<str> = Set.new()
+    for h in hosts_a { set_ha.insert(h.ip.clone()) }
+    for h in hosts_b { set_hb.insert(h.ip.clone()) }
+
+    let hosts_added: Vec<str> = []
+    let hosts_removed: Vec<str> = []
+    for h in hosts_b {
+        if !set_ha.contains(h.ip) { hosts_added.push(h.ip.clone()) }
+    }
+    for h in hosts_a {
+        if !set_hb.contains(h.ip) { hosts_removed.push(h.ip.clone()) }
+    }
+
+    let rules_a = rule_id_set(a)
+    let rules_b = rule_id_set(b)
+    let rules_added: Vec<str> = []
+    let rules_removed: Vec<str> = []
+    for r in rules_b.items_view() {
+        if !rules_a.contains(r) { rules_added.push(r.clone()) }
+    }
+    for r in rules_a.items_view() {
+        if !rules_b.contains(r) { rules_removed.push(r.clone()) }
+    }
+
+    // TLS negotiation diffs keyed by SNI (or server endpoint when SNI absent)
+    let tls_a_map: Map<str, (str, str, str)> = Map.new()
+    for ts in a.tls_sessions {
+        let key = if ts.sni.len() > 0 { ts.sni.clone() } else { ts.server.clone() }
+        tls_a_map.insert(key, (ts.negotiated_version.clone(), ts.cipher_suite.clone(), ts.server_alpn.clone()))
+    }
+    let tls_changes: Vec<TlsDiffEntry> = []
+    for ts in b.tls_sessions {
+        let key = if ts.sni.len() > 0 { ts.sni.clone() } else { ts.server.clone() }
+        if tls_a_map.lookup(key) is .Some((va, ca, aa)) {
+            if va != ts.negotiated_version || ca != ts.cipher_suite || aa != ts.server_alpn {
+                tls_changes.push(TlsDiffEntry {
+                    target: key,
+                    version_a: va,
+                    version_b: ts.negotiated_version.clone(),
+                    cipher_a: ca,
+                    cipher_b: ts.cipher_suite.clone(),
+                    alpn_a: aa,
+                    alpn_b: ts.server_alpn.clone(),
+                })
+            }
+        }
+    }
+
+    // DNS latency & RCODE diffs
+    let dns_a = avg_dns_latency_by_name(a.dns_transactions)
+    let dns_b = avg_dns_latency_by_name(b.dns_transactions)
+    let dns_changes: Vec<DnsDiffEntry> = []
+    for qn in dns_b.keys_view() {
+        if dns_a.lookup(qn) is .Some((sa, ca, rca)) {
+            if dns_b.lookup(qn) is .Some((sb, cb, rcb)) {
+                let avg_a = if ca > 0 { sa / ca } else { 0 }
+                let avg_b = if cb > 0 { sb / cb } else { 0 }
+                let delta = avg_b.to_i64() - avg_a.to_i64()
+                if delta != 0 || rca != rcb {
+                    dns_changes.push(DnsDiffEntry {
+                        qname: qn.clone(),
+                        avg_latency_us_a: avg_a,
+                        avg_latency_us_b: avg_b,
+                        delta_us: delta,
+                        rcode_a: rca,
+                        rcode_b: rcb,
+                    })
+                }
+            }
+        }
+    }
+
+    let pkt_delta = b.capture.packet_count.to_i64() - a.capture.packet_count.to_i64()
+    let flow_delta = b.flows.len().to_i64() - a.flows.len().to_i64()
+    let byte_delta = b.capture.total_bytes.to_i64() - a.capture.total_bytes.to_i64()
+    let summary = "Δpackets=$pkt_delta, Δflows=$flow_delta, +${hosts_added.len()}/-${hosts_removed.len()} hosts, +${rules_added.len()}/-${rules_removed.len()} rule types, ${tls_changes.len()} TLS change(s), ${dns_changes.len()} DNS change(s)"
+
+    CaptureDiff {
+        engine_version: engine_version(),
+        fingerprint_a: a.manifest.capture_fingerprint_fnv1a64.clone(),
+        fingerprint_b: b.manifest.capture_fingerprint_fnv1a64.clone(),
+        packets_a: a.capture.packet_count,
+        packets_b: b.capture.packet_count,
+        packet_delta: pkt_delta,
+        flows_a: a.flows.len(),
+        flows_b: b.flows.len(),
+        flow_delta: flow_delta,
+        duration_ns_a: a.capture.duration_ns,
+        duration_ns_b: b.capture.duration_ns,
+        bytes_a: a.capture.total_bytes,
+        bytes_b: b.capture.total_bytes,
+        byte_delta: byte_delta,
+        hosts_added: hosts_added,
+        hosts_removed: hosts_removed,
+        rules_added: rules_added,
+        rules_removed: rules_removed,
+        tls_changes: tls_changes,
+        dns_changes: dns_changes,
+        summary: summary,
+    }
+}
+
+/// Encode a `CaptureDiff` as deterministic pretty-printed JSON.
+pub fn diff_to_json(diff: CaptureDiff) -> str fails { std.json.Bad } {
+    let compact = std.json.encode(diff)
+    std.json.format_pretty(compact)?
+}

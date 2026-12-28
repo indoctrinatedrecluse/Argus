@@ -1,0 +1,119 @@
+namespace argus_ui
+
+/// Derived, invalidated-on-change caches so `draw()` stays O(visible rows) even on large captures.
+pub struct UiCaches {
+    pub hosts: Vec<argus_core.HostStat> = []
+    pub protos: Vec<argus_core.ProtocolStat> = []
+    pub health: argus_core.HealthBreakdown = argus_core.HealthBreakdown {
+        normal_packets: 0,
+        warn_packets: 0,
+        anomaly_packets: 0,
+        total_packets: 0,
+    }
+    pub timeline: Vec<argus_core.TimelineBucket> = []
+    pub timeline_max: u64 = 1
+    pub topo_mini: TopoLayout = TopoLayout { nodes: [], edges: [], node_ips: [], node_roles: [] }
+    pub topo_full: TopoLayout = TopoLayout { nodes: [], edges: [], node_ips: [], node_roles: [] }
+    pub filtered: Vec<u64> = []
+    pub finding_pkts: Set<u64> = Set.new()
+    pub has_hl: bool = false
+    pub hl_start: u64 = 0
+    pub hl_end: u64 = 0
+    pub hl_label: str = "None"
+    pub hex_rows: Vec<HexRow> = []
+    pub ascii_dump: str = ""
+}
+
+pub fn empty_caches() -> UiCaches {
+    UiCaches {}
+}
+
+priv fn compute_filtered(s: AppState) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.report.packets.len() {
+        if matches_filters(s, s.report.packets[i]) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Recompute filtered packet indices (call only when filters or capture change).
+pub fn rebuild_filter_cache(mut s: AppState) {
+    let f = compute_filtered(s)
+    s.caches.filtered = f
+}
+
+/// Recompute active finding packet-ID set for O(1) row highlighting.
+pub fn rebuild_finding_cache(mut s: AppState) {
+    let pkts: Set<u64> = Set.new()
+    if s.selected_finding < s.report.findings.len() {
+        for ev in s.report.findings[s.selected_finding].evidence {
+            pkts.insert(ev.packet_id)
+        }
+    }
+    s.caches.finding_pkts = pkts
+}
+
+/// Recompute Hex/ASCII rows and active highlight span (call only when selection/layer changes).
+pub fn rebuild_inspector_cache(mut s: AppState) {
+    if s.report.packets.len() == 0 {
+        s.caches.has_hl = false
+        s.caches.hl_start = 0
+        s.caches.hl_end = 0
+        s.caches.hl_label = "None"
+        s.caches.hex_rows = []
+        s.caches.ascii_dump = ""
+        return
+    }
+    let idx: u64 = if s.selected_packet > 0 && s.selected_packet <= s.report.packets.len() {
+        s.selected_packet - 1
+    } else {
+        0
+    }
+    let p = s.report.packets[idx]
+    let (has_hl, hl_s, hl_e, hl_lbl) = active_highlight_span(s, p)
+    s.caches.has_hl = has_hl
+    s.caches.hl_start = hl_s
+    s.caches.hl_end = hl_e
+    s.caches.hl_label = hl_lbl
+    s.caches.hex_rows = format_hex_rows_for_packet(
+        s.capture_bytes,
+        p,
+        HighlightSpec {
+            active: has_hl,
+            start: hl_s,
+            end: hl_e,
+            is_evidence: s.hl_layer == .Evidence && s.has_evidence_hl,
+        },
+    )
+    s.caches.ascii_dump = format_ascii_dump(s.capture_bytes, p.data_span)
+}
+
+/// Recompute all capture-level caches after loading a new capture.
+pub fn rebuild_capture_caches(mut s: AppState) {
+    let hosts = argus_core.compute_host_stats(s.report)
+    let protos = argus_core.compute_protocol_stats(s.report)
+    let health = argus_core.compute_health(s.report)
+    let timeline = argus_core.compute_timeline_buckets(s.report, 40)
+    let tmax: u64 = 1
+    for bk in timeline {
+        if bk.packet_count > tmax {
+            tmax = bk.packet_count
+        }
+    }
+    let topo_mini = build_topology_layout(hosts, s.report.flows, s.report.findings, 520.0, 168.0)
+    let topo_full = build_topology_layout(hosts, s.report.flows, s.report.findings, 920.0, 320.0)
+
+    s.caches.hosts = hosts
+    s.caches.protos = protos
+    s.caches.health = health
+    s.caches.timeline = timeline
+    s.caches.timeline_max = tmax
+    s.caches.topo_mini = topo_mini
+    s.caches.topo_full = topo_full
+
+    rebuild_filter_cache(mut s)
+    rebuild_finding_cache(mut s)
+    rebuild_inspector_cache(mut s)
+}

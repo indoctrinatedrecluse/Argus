@@ -1,0 +1,269 @@
+namespace argus_core
+
+priv struct DnsHeaderInfo {
+    tx_id: u16
+    is_response: bool
+    rcode: str
+    qdcount: u16
+    ancount: u16
+    qname: str
+    qtype: str
+    is_malformed: bool
+    note: str
+}
+
+priv fn rcode_name(code: u8) -> str {
+    match code {
+        0 => "NOERROR",
+        1 => "FORMERR",
+        2 => "SERVFAIL",
+        3 => "NXDOMAIN",
+        4 => "NOTIMP",
+        5 => "REFUSED",
+        _ => "RCODE_${code}",
+    }
+}
+
+priv fn qtype_name(qt: u16) -> str {
+    match qt {
+        1 => "A",
+        2 => "NS",
+        5 => "CNAME",
+        6 => "SOA",
+        12 => "PTR",
+        15 => "MX",
+        16 => "TXT",
+        28 => "AAAA",
+        33 => "SRV",
+        65 => "HTTPS",
+        255 => "ANY",
+        _ => "TYPE_${qt}",
+    }
+}
+
+/// Safely decode a DNS QNAME starting at `offset` relative to `msg_start..msg_end`.
+/// Guards against compression pointer loops and out-of-bounds jumps on hostile input.
+priv fn decode_qname(
+    data: [u8],
+    msg_start: u64,
+    msg_end: u64,
+    start_off: u64,
+) -> (str, u64, bool, str) {
+    let out = ""
+    let pos = msg_start + start_off
+    let next_pos_after_qname: u64 = 0
+    let jumped = false
+    let jumps: u64 = 0
+    let steps: u64 = 0
+
+    while steps < 256 {
+        steps = steps + 1
+        if pos >= msg_end {
+            return (out, pos, true, "dns qname truncated")
+        }
+        let len_byte = data[pos]
+        if len_byte == 0u8 {
+            if !jumped {
+                next_pos_after_qname = pos + 1
+            }
+            return (out, next_pos_after_qname, false, "")
+        }
+        let top2 = len_byte & 0xc0u8
+        if top2 == 0xc0u8 {
+            // Compression pointer
+            if pos + 1 >= msg_end {
+                return (out, pos, true, "dns compression pointer truncated")
+            }
+            if !jumped {
+                next_pos_after_qname = pos + 2
+                jumped = true
+            }
+            jumps = jumps + 1
+            if jumps > 16 {
+                return (out, next_pos_after_qname, true, "dns compression pointer loop detected")
+            }
+            let ptr_off = (((len_byte & 0x3fu8).to_u64()) << 8) | data[pos + 1].to_u64()
+            if msg_start + ptr_off >= msg_end || ptr_off >= (pos - msg_start) && jumps > 8 {
+                return (out, next_pos_after_qname, true, "dns compression pointer out of bounds")
+            }
+            pos = msg_start + ptr_off
+        } else if top2 != 0u8 {
+            return (out, pos, true, "dns label uses reserved bits")
+        } else {
+            let label_len = len_byte.to_u64()
+            pos = pos + 1
+            if pos + label_len > msg_end {
+                return (out, pos, true, "dns label truncated")
+            }
+            if out.len() > 0 {
+                out.push(".")
+            }
+            let chunk = std.text.from_utf8_lossy(data[pos..pos + label_len])
+            out.push(chunk)
+            pos = pos + label_len
+            if out.len() > 255 {
+                return (out, pos, true, "dns qname exceeds 255 bytes")
+            }
+        }
+    }
+
+    (out, pos, true, "dns qname decode step limit exceeded")
+}
+
+priv fn parse_dns_message(data: [u8], span: ByteSpan, is_tcp: bool) -> DnsHeaderInfo {
+    let msg_start = span.start
+    let msg_end = span.end
+    if is_tcp {
+        if msg_end - msg_start < 2 {
+            return DnsHeaderInfo {
+                tx_id: 0, is_response: false, rcode: "", qdcount: 0, ancount: 0,
+                qname: "", qtype: "", is_malformed: true, note: "tcp dns length prefix truncated",
+            }
+        }
+        let tcp_dns_len = read_u16_be(data, msg_start).to_u64()
+        msg_start = msg_start + 2
+        if msg_start + tcp_dns_len < msg_end {
+            msg_end = msg_start + tcp_dns_len
+        }
+    }
+
+    if msg_end - msg_start < 12 {
+        return DnsHeaderInfo {
+            tx_id: 0, is_response: false, rcode: "", qdcount: 0, ancount: 0,
+            qname: "", qtype: "", is_malformed: true, note: "dns header truncated",
+        }
+    }
+
+    let tx_id = read_u16_be(data, msg_start)
+    let flags = read_u16_be(data, msg_start + 2)
+    let is_response = (flags & 0x8000u16) != 0u16
+    let rcode = rcode_name((flags & 0x000fu16).to_u8())
+    let qdcount = read_u16_be(data, msg_start + 4)
+    let ancount = read_u16_be(data, msg_start + 6)
+
+    if qdcount == 0u16 {
+        return DnsHeaderInfo {
+            tx_id: tx_id, is_response: is_response, rcode: rcode,
+            qdcount: qdcount, ancount: ancount, qname: "", qtype: "",
+            is_malformed: false, note: "",
+        }
+    }
+
+    let (qname, after_pos, bad, note) = decode_qname(data, msg_start, msg_end, 12)
+    if bad {
+        return DnsHeaderInfo {
+            tx_id: tx_id, is_response: is_response, rcode: rcode,
+            qdcount: qdcount, ancount: ancount, qname: qname, qtype: "",
+            is_malformed: true, note: note,
+        }
+    }
+    if after_pos + 4 > msg_end {
+        return DnsHeaderInfo {
+            tx_id: tx_id, is_response: is_response, rcode: rcode,
+            qdcount: qdcount, ancount: ancount, qname: qname, qtype: "",
+            is_malformed: true, note: "dns question qtype/qclass truncated",
+        }
+    }
+    let qt = qtype_name(read_u16_be(data, after_pos))
+    DnsHeaderInfo {
+        tx_id: tx_id, is_response: is_response, rcode: rcode,
+        qdcount: qdcount, ancount: ancount, qname: qname, qtype: qt,
+        is_malformed: false, note: "",
+    }
+}
+
+/// Extract and correlate DNS transactions across all port-53 UDP/TCP packets.
+pub fn correlate_dns(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<DnsTransaction> {
+    let txns: Vec<DnsTransaction> = []
+    let pending: Map<str, u64> = Map.new()
+
+    for idx in 0..packets.len() {
+        let pkt = packets[idx]
+        if pkt.app_proto != "DNS" || !pkt.has_payload_span {
+            continue
+        }
+        let is_tcp = pkt.transport_proto == "TCP"
+        let info = parse_dns_message(data, pkt.payload_span, is_tcp)
+        let flow_id = packet_flow_ids[idx]
+        let src_ep = fmt_endpoint(pkt.src_ip, pkt.src_port)
+        let dst_ep = fmt_endpoint(pkt.dst_ip, pkt.dst_port)
+        let key = "$flow_id|${info.tx_id}|${info.qname}"
+
+        if !info.is_response {
+            let tid = txns.len() + 1
+            pending.insert(key, txns.len())
+            txns.push(DnsTransaction {
+                id: tid,
+                tx_id: info.tx_id,
+                flow_id: flow_id,
+                client: src_ep,
+                server: dst_ep,
+                qname: info.qname,
+                qtype: info.qtype,
+                has_response: false,
+                rcode: "",
+                answer_count: 0,
+                query_packet_id: pkt.id,
+                response_packet_id: 0,
+                query_span: pkt.payload_span,
+                response_span: ByteSpan { start: pkt.payload_span.start, end: pkt.payload_span.start },
+                latency_us: 0,
+                latency_known: false,
+                is_malformed: info.is_malformed,
+                parse_note: info.note,
+            })
+        } else {
+            if pending.lookup(key) is .Some(tidx) {
+                let q_pkt_id = txns[tidx].query_packet_id
+                let q_ts_ns: u64 = 0
+                if q_pkt_id > 0 && q_pkt_id <= packets.len() {
+                    q_ts_ns = packets[q_pkt_id - 1].ts_ns
+                }
+                let lat_known = pkt.ts_ns >= q_ts_ns && q_ts_ns > 0
+                let lat_us = if lat_known { (pkt.ts_ns - q_ts_ns) / 1000 } else { 0 }
+
+                txns[tidx].has_response = true
+                txns[tidx].rcode = info.rcode
+                txns[tidx].answer_count = info.ancount
+                txns[tidx].response_packet_id = pkt.id
+                txns[tidx].response_span = pkt.payload_span
+                txns[tidx].latency_us = lat_us
+                txns[tidx].latency_known = lat_known
+                if info.is_malformed {
+                    txns[tidx].is_malformed = true
+                    txns[tidx].parse_note = info.note
+                }
+                let _ = pending.remove(key)
+            } else {
+                // Orphan response (query not observed in capture)
+                let tid = txns.len() + 1
+                txns.push(DnsTransaction {
+                    id: tid,
+                    tx_id: info.tx_id,
+                    flow_id: flow_id,
+                    client: dst_ep,
+                    server: src_ep,
+                    qname: info.qname,
+                    qtype: info.qtype,
+                    has_response: true,
+                    rcode: info.rcode,
+                    answer_count: info.ancount,
+                    query_packet_id: 0,
+                    response_packet_id: pkt.id,
+                    query_span: ByteSpan { start: pkt.payload_span.start, end: pkt.payload_span.start },
+                    response_span: pkt.payload_span,
+                    latency_us: 0,
+                    latency_known: false,
+                    is_malformed: info.is_malformed,
+                    parse_note: info.note,
+                })
+            }
+        }
+    }
+
+    txns
+}

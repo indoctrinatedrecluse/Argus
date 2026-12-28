@@ -1,0 +1,315 @@
+namespace argus_core
+
+priv fn build_tls_client_hello(sni: str, alpn: str, offer_tls13: bool) -> Vec<u8> {
+    let ext = std.bytes.Bytes.new()
+    // SNI extension (0x0000)
+    let sni_bytes = std.bytes.of_str(sni)
+    ext.push_u16_be(0x0000u16)
+    ext.push_u16_be((sni_bytes.len() + 5).to_u16())
+    ext.push_u16_be((sni_bytes.len() + 3).to_u16())
+    ext.push_byte(0u8)
+    ext.push_u16_be(sni_bytes.len().to_u16())
+    ext.push_bytes(sni_bytes)
+
+    // ALPN extension (0x0010)
+    let alpn_bytes = std.bytes.of_str(alpn)
+    ext.push_u16_be(0x0010u16)
+    ext.push_u16_be((alpn_bytes.len() + 3).to_u16())
+    ext.push_u16_be((alpn_bytes.len() + 1).to_u16())
+    ext.push_byte(alpn_bytes.len().to_u8())
+    ext.push_bytes(alpn_bytes)
+
+    // Supported versions extension (0x002b)
+    if offer_tls13 {
+        ext.push_u16_be(0x002bu16)
+        ext.push_u16_be(5u16)
+        ext.push_byte(4u8)
+        ext.push_u16_be(0x0304u16)
+        ext.push_u16_be(0x0303u16)
+    }
+
+    let ext_v = ext.into_vec()
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303u16) // legacy_version TLS 1.2
+    for _ in 0..32 { body.push_byte(0x11u8) }
+    body.push_byte(0u8) // session_id_len
+    // Cipher suites: TLS_AES_256_GCM_SHA384 + legacy RC4 (0x0005)
+    body.push_u16_be(4u16)
+    body.push_u16_be(0x1302u16)
+    body.push_u16_be(0x0005u16)
+    body.push_byte(1u8) // comp_len
+    body.push_byte(0u8) // null comp
+    body.push_u16_be(ext_v.len().to_u16())
+    body.push_bytes(ext_v)
+    let body_v = body.into_vec()
+
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22u8) // Handshake
+    rec.push_u16_be(0x0301u16)
+    rec.push_u16_be((4 + body_v.len()).to_u16())
+    rec.push_byte(1u8) // ClientHello
+    rec.push_byte(((body_v.len() >> 16) & 0xff).to_u8())
+    rec.push_byte(((body_v.len() >> 8) & 0xff).to_u8())
+    rec.push_byte((body_v.len() & 0xff).to_u8())
+    rec.push_bytes(body_v)
+    rec.into_vec()
+}
+
+priv fn build_tls_server_hello(cipher: u16, alpn: str) -> Vec<u8> {
+    let ext = std.bytes.Bytes.new()
+    let alpn_b = std.bytes.of_str(alpn)
+    ext.push_u16_be(0x0010u16)
+    ext.push_u16_be((alpn_b.len() + 3).to_u16())
+    ext.push_u16_be((alpn_b.len() + 1).to_u16())
+    ext.push_byte(alpn_b.len().to_u8())
+    ext.push_bytes(alpn_b)
+    let ext_v = ext.into_vec()
+
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(0x0303u16) // TLS 1.2 (no supported_versions 1.3 -> downgrade!)
+    for _ in 0..32 { body.push_byte(0x22u8) }
+    body.push_byte(0u8)
+    body.push_u16_be(cipher)
+    body.push_byte(0u8)
+    body.push_u16_be(ext_v.len().to_u16())
+    body.push_bytes(ext_v)
+    let body_v = body.into_vec()
+
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(22u8)
+    rec.push_u16_be(0x0303u16)
+    rec.push_u16_be((4 + body_v.len()).to_u16())
+    rec.push_byte(2u8) // ServerHello
+    rec.push_byte(((body_v.len() >> 16) & 0xff).to_u8())
+    rec.push_byte(((body_v.len() >> 8) & 0xff).to_u8())
+    rec.push_byte((body_v.len() & 0xff).to_u8())
+    rec.push_bytes(body_v)
+    rec.into_vec()
+}
+
+priv fn build_tls_fatal_alert(code: u8) -> Vec<u8> {
+    let rec = std.bytes.Bytes.new()
+    rec.push_byte(21u8)
+    rec.push_u16_be(0x0303u16)
+    rec.push_u16_be(2u16)
+    rec.push_byte(2u8) // fatal
+    rec.push_byte(code)
+    rec.into_vec()
+}
+
+priv fn build_eth_ipv4_tcp_ips(
+    src_ip: [u8],
+    dst_ip: [u8],
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: [u8],
+) -> Vec<u8> {
+    let f = std.bytes.Bytes.new()
+    let ip_total: u16 = (20 + 20 + payload.len()).to_u16()
+    f.push_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    f.push_u16_be(0x0800u16)
+    f.push_byte(0x45u8); f.push_byte(0u8); f.push_u16_be(ip_total)
+    f.push_u16_be(1u16); f.push_u16_be(0u16); f.push_byte(64u8); f.push_byte(6u8); f.push_u16_be(0u16)
+    f.push_bytes(src_ip); f.push_bytes(dst_ip)
+    f.push_u16_be(src_port); f.push_u16_be(dst_port)
+    f.push_u32_be(seq); f.push_u32_be(ack)
+    f.push_byte(0x50u8); f.push_byte(flags); f.push_u16_be(64240u16); f.push_u16_be(0u16); f.push_u16_be(0u16)
+    f.push_bytes(payload)
+    f.into_vec()
+}
+
+test "tls handshake sni alpn downgrade legacy cipher and fatal alert" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    let cli: [u8; 4] = [10, 0, 1, 24]
+    let srv: [u8; 4] = [198, 51, 100, 27]
+
+    let ch = build_tls_client_hello("api.example", "h2", true)
+    let sh = build_tls_server_hello(0xc02fu16, "http/1.1")
+    let al = build_tls_fatal_alert(40u8) // handshake_failure
+
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 51000u16, 443u16, 100u32, 0u32, 0x18u8, ch))
+    push_pcapng_epb_le(mut b, 0u32, 1050000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51000u16, 200u32, 100u32, 0x18u8, sh))
+    push_pcapng_epb_le(mut b, 0u32, 1060000, build_eth_ipv4_tcp_ips(srv, cli, 443u16, 51000u16, 250u32, 100u32, 0x18u8, al))
+
+    let r = analyze_capture(b.view_of())?
+    assert r.tls_sessions.len() == 1
+    let ts = r.tls_sessions[0]
+    assert ts.sni == "api.example"
+    assert ts.client_alpn == "h2"
+    assert ts.server_alpn == "http/1.1"
+    assert ts.client_max_version == "TLS 1.3"
+    assert ts.negotiated_version == "TLS 1.2"
+    assert ts.cipher_suite == "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
+    assert ts.legacy_cipher_offered
+    assert ts.downgrade_observed
+    assert ts.alert_count == 1
+    assert ts.last_alert_level == "fatal"
+    assert ts.last_alert_desc == "handshake_failure"
+    assert ts.handshake_latency_us == 50000
+    assert r.causal_chains.len() >= 1
+}
+
+test "http1 pairing latency error and cl-te conflict" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    let cli: [u8; 4] = [10, 0, 1, 24]
+    let srv: [u8; 4] = [203, 0, 113, 10]
+    let req = b"POST /upload HTTP/1.1\r\nHost: api.example\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let resp = b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\n\r\nerr"
+
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_tcp_ips(cli, srv, 52000u16, 80u16, 1u32, 0u32, 0x18u8, req))
+    push_pcapng_epb_le(mut b, 0u32, 1750000, build_eth_ipv4_tcp_ips(srv, cli, 80u16, 52000u16, 1u32, 1u32, 0x18u8, resp))
+
+    let r = analyze_capture(b.view_of())?
+    assert r.http_transactions.len() == 1
+    let ht = r.http_transactions[0]
+    assert ht.method == "POST"
+    assert ht.target == "/upload"
+    assert ht.host == "api.example"
+    assert ht.has_response
+    assert ht.status_code == 502u16
+    assert ht.has_cl_te_conflict
+    assert ht.latency_us == 750000
+
+    let saw_clte = false
+    let saw_err = false
+    let saw_lat = false
+    for f in r.findings {
+        if f.rule_id == "RULE-HTTP-CL-TE-CONFLICT" { saw_clte = true }
+        if f.rule_id == "RULE-HTTP-ERROR" { saw_err = true }
+        if f.rule_id == "RULE-HTTP-LATENCY" { saw_lat = true }
+    }
+    assert saw_clte
+    assert saw_err
+    assert saw_lat
+}
+
+test "tcp out-of-order reordering stitches cleanly without unresolved gap" {
+    let b = std.bytes.Bytes.new()
+    push_pcap_header(mut b)
+    // Send segment 1 ("AAA", seq 100..103), segment 3 ("CCC", seq 106..109), then missing segment 2 ("BBB", seq 103..106)
+    push_eth_ipv4_tcp(mut b, 1000u32, 50000u16, 80u16, 100u32, 0u32, 0x18u8, b"AAA")
+    push_eth_ipv4_tcp(mut b, 1001u32, 50000u16, 80u16, 106u32, 0u32, 0x18u8, b"CCC")
+    push_eth_ipv4_tcp(mut b, 1002u32, 50000u16, 80u16, 103u32, 0u32, 0x18u8, b"BBB")
+
+    let r = analyze_capture(b.view_of())?
+    assert r.tcp_streams.len() == 1
+    let st = r.tcp_streams[0]
+    assert st.reordered_segments == 1
+    assert st.unresolved_gap_count == 0
+    assert st.a_to_b_bytes == 9
+    assert st.a_to_b_preview == "AAABBBCCC"
+}
+
+test "causal chain links slow dns to matching tls sni clienthello" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    let cli: [u8; 4] = [10, 0, 1, 24]
+    let dns_ip: [u8; 4] = [10, 0, 0, 53]
+    let web: [u8; 4] = [198, 51, 100, 27]
+
+    let q = build_dns_query(0x7777u16, false, 0u8)
+    let resp = build_dns_query(0x7777u16, true, 0u8)
+    let ch = build_tls_client_hello("api.example", "h2", true)
+
+    push_pcapng_epb_le(mut b, 0u32, 1000000, build_eth_ipv4_udp_frame(cli, dns_ip, 55000u16, 53u16, q))
+    push_pcapng_epb_le(mut b, 0u32, 1842000, build_eth_ipv4_udp_frame(dns_ip, cli, 53u16, 55000u16, resp))
+    push_pcapng_epb_le(mut b, 0u32, 1900000, build_eth_ipv4_tcp_ips(cli, web, 51234u16, 443u16, 100u32, 0u32, 0x18u8, ch))
+
+    let r = analyze_capture(b.view_of())?
+    assert r.manifest.capture_fingerprint_fnv1a64.len() == 16
+    assert r.causal_chains.len() >= 1
+    let found_strong = false
+    for c in r.causal_chains {
+        if c.support_level.starts_with("Strong") && c.steps.len() == 3 {
+            found_strong = true
+        }
+    }
+    assert found_strong
+}
+
+priv fn make_ipv4_frag_frame(id: u16, flags_off: u16, payload: [u8]) -> Vec<u8> {
+    let f = std.bytes.Bytes.new()
+    let ip_total: u16 = (20 + payload.len()).to_u16()
+    f.push_bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    f.push_u16_be(0x0800u16)
+    f.push_byte(0x45u8)
+    f.push_byte(0u8)
+    f.push_u16_be(ip_total)
+    f.push_u16_be(id)
+    f.push_u16_be(flags_off)
+    f.push_byte(64u8)
+    f.push_byte(17u8)
+    f.push_u16_be(0u16)
+    f.push_bytes([10, 0, 0, 1, 10, 0, 0, 2])
+    f.push_bytes(payload)
+    f.into_vec()
+}
+
+priv fn make_dhcp_payload(xid: u32, msg_type: u8, yiaddr: [u8]) -> Vec<u8> {
+    let d = std.bytes.Bytes.new()
+    d.push_byte(if msg_type == 1u8 { 1u8 } else { 2u8 }) // op
+    d.push_byte(1u8)
+    d.push_byte(6u8)
+    d.push_byte(0u8)
+    d.push_u32_be(xid)
+    d.push_u32_be(0u32) // secs + flags
+    d.push_bytes([0, 0, 0, 0]) // ciaddr
+    d.push_bytes(yiaddr)
+    d.push_bytes([0, 0, 0, 0]) // siaddr
+    d.push_bytes([0, 0, 0, 0]) // giaddr
+    for _ in 0..208 { d.push_byte(0u8) } // chaddr + sname + file
+    d.push_u32_be(0x63825363u32) // magic cookie
+    d.push_bytes([53, 1, msg_type])
+    d.push_bytes([12, 4, 104, 111, 115, 116]) // hostname "host"
+    d.push_bytes([51, 4, 0, 0, 0x0e, 0x10]) // lease 3600s
+    d.push_byte(255u8)
+    d.into_vec()
+}
+
+test "ipv4 overlapping fragment detection" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    // Frag 1: offset 0, MF=1, len 16 -> [0, 16)
+    push_pcapng_epb_le(mut b, 0u32, 1000, make_ipv4_frag_frame(0x1234u16, 0x2000u16, b"0123456789abcdef"))
+    // Frag 2: offset 8 (flags_off = 1), MF=0, len 16 -> [8, 24) overlaps!
+    push_pcapng_epb_le(mut b, 0u32, 2000, make_ipv4_frag_frame(0x1234u16, 0x0001u16, b"ABCDEFGHijklmnop"))
+
+    let r = analyze_capture(b.view_of())?
+    let saw_frag = false
+    let saw_ov = false
+    for f in r.findings {
+        if f.rule_id == "RULE-IP-FRAGMENTATION" { saw_frag = true }
+        if f.rule_id == "RULE-IP-FRAG-OVERLAP" { saw_ov = true }
+    }
+    assert saw_frag
+    assert saw_ov
+}
+
+test "dhcp discover and nak correlation" {
+    let b = std.bytes.Bytes.new()
+    push_pcapng_shb_le(mut b)
+    push_pcapng_idb_le(mut b, 6u8)
+    push_pcapng_epb_le(mut b, 0u32, 1000, build_eth_ipv4_udp_frame([0, 0, 0, 0], [255, 255, 255, 255], 68u16, 67u16, make_dhcp_payload(0xdeadbeefu32, 1u8, [0, 0, 0, 0])))
+    push_pcapng_epb_le(mut b, 0u32, 2000, build_eth_ipv4_udp_frame([10, 0, 0, 1], [255, 255, 255, 255], 67u16, 68u16, make_dhcp_payload(0xdeadbeefu32, 6u8, [10, 0, 0, 50])))
+
+    let r = analyze_capture(b.view_of())?
+    assert r.dhcp_transactions.len() == 1
+    assert r.dhcp_transactions[0].hostname == "host"
+    assert r.dhcp_transactions[0].offered_ip == "10.0.0.50"
+    assert r.dhcp_transactions[0].lease_time_sec == 3600u32
+    assert r.dhcp_transactions[0].saw_nak
+    let saw_nak = false
+    for f in r.findings {
+        if f.rule_id == "RULE-DHCP-NAK" { saw_nak = true }
+    }
+    assert saw_nak
+}
