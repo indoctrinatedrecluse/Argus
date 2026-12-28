@@ -11,6 +11,7 @@
 ![Protocols](https://img.shields.io/badge/Protocols-TLS%201.3%20%7C%20WS%20%7C%20HTTP%20%7C%20DNS%20%7C%20DHCP-1f3652?style=for-the-badge)
 ![AI](https://img.shields.io/badge/AI-BYOK%20%2B%20MCP%20Server-f5b942?style=for-the-badge)
 ![Security](https://img.shields.io/badge/Secrets-Windows%20DPAPI%20%2B%20WinHTTP-ff5b6b?style=for-the-badge)
+![License](https://img.shields.io/badge/License-Apache%202.0-blue?style=for-the-badge)
 
 </div>
 

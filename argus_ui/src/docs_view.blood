@@ -152,7 +152,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("dar_l2", "• Lab TLS decryption relies on Blood's unaudited std.crypto implementation and requires a matching NSS SSLKEYLOGFILE.", st_body, mut v)
                         doc_para("dar_l3", "• Npcap free edition and Wireshark/tshark are intentionally not bundled due to licensing; use built-in Windows pktmon (elevated) for live capture.", st_body, mut v)
                         doc_para("dar_l4", "• AI responses are non-authoritative summaries; verify every claim against exact packet numbers and byte spans.", st_body, mut v)
-                        doc_para("dar_l5", "• Made with Blood (toolchain 0.0.25).", st_muted, mut v)
+                        doc_para("dar_l5", "• License: Apache License 2.0 (see LICENSE and NOTICE). Made with Blood (toolchain 0.0.25, MIT License).", st_muted, mut v)
                     }
                 }
             }

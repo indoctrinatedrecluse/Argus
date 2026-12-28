@@ -1,0 +1,10 @@
+ARGUS — Network Forensics & Intelligence Workbench
+Copyright 2026 indoctrinatedrecluse
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components:
+- Blood toolchain & packages (`abi`, `color`, `gpu`, `motion`, `ui`,
+  `ui.app`, `ui.authority`, `ui.doc`, `ui.handoff`, `ui.render_plan`,
+  `ui.tokens`) from https://github.com/anomalyco/blood
+  Copyright (c) 2026 Anomaly — MIT License.
