@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Check, lint, test, build (and optionally run) the ARGUS workspace.
+# Check, lint, test, build (with the ARGUS icon wired in), and optionally
+# package, install, and run the ARGUS workspace.
 # Cygwin-compatible and safe under `export SHELLOPTS; set -o igncr`.
 #
 # Usage:
-#   ./scripts/build.sh [-run|--run] [--skip-tests|-skip-tests] [capture.pcap|capture.pcapng]
+#   ./scripts/build.sh [-run|--run] [--skip-tests] [--release] [--installer]
+#                      [-v|--version X] [capture.pcap|capture.pcapng]
 
 set -euo pipefail
 
 RUN=0
 SKIP_TESTS=0
 RELEASE=0
+INSTALLER=0
+VERSION=""
 CAPTURE_PATH=""
 
 usage() {
@@ -17,10 +21,16 @@ usage() {
 Usage: ./scripts/build.sh [options] [capture.pcap|capture.pcapng]
 
 Options:
-  -run, --run                  Launch argus_ui after building
-  --skip-tests, -skip-tests    Skip `blood test`
-  --release, -release          Build with --release
-  -h, --help                   Show this help message
+  -run, --run            Launch argus_ui after building, optionally with a capture
+  --skip-tests           Skip `blood test`
+  --release              Build with --release and stage the dist/ portable bundle + zip
+  --installer            Build the Windows Setup installer (requires Inno Setup 6)
+  -v, --version X        Version used for bundle/installer names (default: engine_version)
+  -h, --help             Show this help message
+
+Icon: assets/argus.ico is embedded into both executables as RT_GROUP_ICON (generated
+by scripts/generate_icon.ps1 when missing) and staged at target/assets/argus.ico, the
+runtime fallback argus_capture.install_window_icon() uses for the window/taskbar icon.
 EOF
 }
 
@@ -37,6 +47,18 @@ while [ "$#" -gt 0 ]; do
         --release|-release)
             RELEASE=1
             shift
+            ;;
+        --installer|-installer|--setup|-setup)
+            INSTALLER=1
+            shift
+            ;;
+        --version|-version|-v|--ver)
+            if [ "$#" -lt 2 ]; then
+                echo "error: $1 requires a value" >&2
+                exit 2
+            fi
+            VERSION="$2"
+            shift 2
             ;;
         -h|--help)
             usage
@@ -145,10 +167,64 @@ ensure_clang() {
     exit 1
 }
 
+# Windows tooling is reached through PowerShell so POSIX shells never rewrite
+# `/Flag` style arguments (ISCC's /D define) into paths.
+PS=""
+if command -v powershell.exe >/dev/null 2>&1; then
+    PS="powershell.exe"
+elif command -v powershell >/dev/null 2>&1; then
+    PS="powershell"
+fi
+
+run_ps_file() {
+    if [ -z "$PS" ]; then
+        return 1
+    fi
+    "$PS" -NoProfile -ExecutionPolicy Bypass -File "$@"
+}
+
+run_ps_cmd() {
+    if [ -z "$PS" ]; then
+        return 1
+    fi
+    "$PS" -NoProfile -ExecutionPolicy Bypass -Command "$1"
+}
+
+find_iscc() {
+    if command -v ISCC.exe >/dev/null 2>&1; then
+        command -v ISCC.exe
+        return 0
+    fi
+    local la
+    la="$(to_posix_path "${LOCALAPPDATA:-}")"
+    local cand
+    for cand in "/cygdrive/c/Program Files (x86)/Inno Setup 6/ISCC.exe" \
+        "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" \
+        "/cygdrive/c/Program Files/Inno Setup 6/ISCC.exe" \
+        "$la/Programs/Inno Setup 6/ISCC.exe"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
 BLOOD="$(find_blood)"
 ensure_clang
 
-echo "ARGUS build (root: $REPO_ROOT)"
+if [ -z "$VERSION" ]; then
+    MODEL="$REPO_ROOT/argus_core/src/model.blood"
+    if [ -f "$MODEL" ]; then
+        VERSION="$(grep -oE 'engine_version\(\)[[:space:]]*->[[:space:]]*str[[:space:]]*\{[[:space:]]*"[^"]+"' "$MODEL" | head -1 | sed -E 's/.*"([^"]+)"$/\1/')"
+    fi
+fi
+if [ -z "$VERSION" ]; then
+    VERSION="0.3.0-poc"
+fi
+VERSION="${VERSION#v}"
+
+echo "ARGUS build (root: $REPO_ROOT, version: $VERSION)"
 echo "  blood: $BLOOD"
 
 cd "$REPO_ROOT"
@@ -168,15 +244,16 @@ fi
 
 mkdir -p "$REPO_ROOT/target"
 
+CLI_POSIX="$REPO_ROOT/target/argus.exe"
+UI_POSIX="$REPO_ROOT/target/argus_ui.exe"
 if [ "$HAS_CYGPATH" -eq 1 ] && [[ "$BLOOD" == *.exe ]]; then
-    CLI_OUT="$(to_native_path "$REPO_ROOT/target/argus.exe")"
-    UI_OUT="$(to_native_path "$REPO_ROOT/target/argus_ui.exe")"
-    UI_RUN="$REPO_ROOT/target/argus_ui.exe"
+    CLI_OUT="$(to_native_path "$CLI_POSIX")"
+    UI_OUT="$(to_native_path "$UI_POSIX")"
 else
-    CLI_OUT="$REPO_ROOT/target/argus.exe"
-    UI_OUT="$REPO_ROOT/target/argus_ui.exe"
-    UI_RUN="$UI_OUT"
+    CLI_OUT="$CLI_POSIX"
+    UI_OUT="$UI_POSIX"
 fi
+UI_RUN="$UI_POSIX"
 
 BUILD_MODE="--dev"
 if [ "$RELEASE" -eq 1 ]; then
@@ -189,17 +266,87 @@ echo "==> blood build argus_cli ($BUILD_MODE)"
 echo "==> blood build argus_ui ($BUILD_MODE)"
 "$BLOOD" build "$BUILD_MODE" argus_ui.main -o "$UI_OUT"
 
-if [ -f "$REPO_ROOT/assets/argus.ico" ] && command -v powershell.exe >/dev/null 2>&1; then
-    echo "==> embedding app icon into executables"
-    EMBED_PS="$(to_native_path "$REPO_ROOT/scripts/embed_icon.ps1")"
-    ICO_WIN="$(to_native_path "$REPO_ROOT/assets/argus.ico")"
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$EMBED_PS" -ExePath "$CLI_OUT" -IcoPath "$ICO_WIN"
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$EMBED_PS" -ExePath "$UI_OUT"  -IcoPath "$ICO_WIN"
+ICO="$REPO_ROOT/assets/argus.ico"
+if [ ! -f "$ICO" ]; then
+    echo "==> assets/argus.ico missing — generating it with scripts/generate_icon.ps1"
+    if ! run_ps_file "$(to_native_path "$REPO_ROOT/scripts/generate_icon.ps1")"; then
+        echo "warning: icon generation failed; icon wiring will be limited" >&2
+    fi
+fi
+
+if [ -f "$ICO" ]; then
+    # Runtime fallback for argus_capture.install_window_icon(): <exedir>/assets/argus.ico.
+    mkdir -p "$REPO_ROOT/target/assets"
+    cp -f "$ICO" "$REPO_ROOT/target/assets/argus.ico"
+    if [ -n "$PS" ]; then
+        echo "==> embedding app icon into executables"
+        EMBED_PS="$(to_native_path "$REPO_ROOT/scripts/embed_icon.ps1")"
+        ICO_WIN="$(to_native_path "$ICO")"
+        run_ps_file "$EMBED_PS" -ExePath "$CLI_OUT" -IcoPath "$ICO_WIN" -Verify
+        run_ps_file "$EMBED_PS" -ExePath "$UI_OUT" -IcoPath "$ICO_WIN" -Verify
+    else
+        echo "warning: PowerShell not found; RT_GROUP_ICON embedding skipped (staged file icon only)" >&2
+    fi
+else
+    echo "warning: no assets/argus.ico — icon embedding skipped (run scripts/generate_icon.ps1)" >&2
 fi
 
 echo "Build complete:"
-echo "  CLI: $CLI_OUT"
-echo "  UI:  $UI_OUT"
+echo "  CLI: $CLI_POSIX"
+echo "  UI:  $UI_POSIX"
+echo "  Icon: $([ -f "$REPO_ROOT/target/assets/argus.ico" ] && printf 'embedded + target/assets/argus.ico staged' || printf 'not available')"
+
+DIST_DIR="$REPO_ROOT/dist"
+
+if [ "$RELEASE" -eq 1 ]; then
+    STAGE="$DIST_DIR/argus-v$VERSION-windows-x64-portable"
+    ZIP="$DIST_DIR/argus-v$VERSION-windows-x64-portable.zip"
+    echo "==> staging portable bundle"
+    rm -rf "$STAGE"
+    rm -f "$ZIP"
+    mkdir -p "$STAGE/assets" "$STAGE/fixtures"
+    cp -f "$CLI_POSIX" "$STAGE/argus.exe"
+    cp -f "$UI_POSIX" "$STAGE/argus_ui.exe"
+    cp -f "$REPO_ROOT/LICENSE" "$STAGE/"
+    cp -f "$REPO_ROOT/NOTICE" "$STAGE/"
+    cp -f "$REPO_ROOT/README.md" "$STAGE/"
+    if [ -f "$ICO" ]; then
+        cp -f "$ICO" "$STAGE/assets/argus.ico"
+    fi
+    cp -f "$REPO_ROOT/fixtures/mixed_protocols.pcap" "$STAGE/fixtures/"
+    cp -f "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
+    if run_ps_cmd "Compress-Archive -Path '$(to_native_path "$STAGE")\*' -DestinationPath '$(to_native_path "$ZIP")' -Force"; then
+        :
+    elif command -v zip >/dev/null 2>&1; then
+        (cd "$STAGE" && zip -qr "$(to_native_path "$ZIP")" .)
+    else
+        echo "error: neither PowerShell nor zip is available to build the portable bundle" >&2
+        exit 1
+    fi
+    echo "Portable bundle: $ZIP"
+    echo "  SHA-256: $(sha256sum "$ZIP" | cut -d' ' -f1)"
+fi
+
+if [ "$INSTALLER" -eq 1 ]; then
+    ISCC="$(find_iscc || true)"
+    if [ -z "$ISCC" ]; then
+        echo "error: Inno Setup 6 (ISCC.exe) not found. Install it with: winget install JRSoftware.InnoSetup" >&2
+        exit 1
+    fi
+    if [ -z "$PS" ]; then
+        echo "error: PowerShell is required to drive ISCC.exe without POSIX argument rewriting." >&2
+        exit 1
+    fi
+    echo "==> building Windows Setup installer (Inno Setup)"
+    ISCC_WIN="$(to_native_path "$ISCC")"
+    ISS_WIN="$(to_native_path "$REPO_ROOT/installer/argus.iss")"
+    run_ps_cmd "& '$ISCC_WIN' /DMyAppVersion=$VERSION '$ISS_WIN'; exit \$LASTEXITCODE"
+    SETUP="$DIST_DIR/argus-v$VERSION-windows-x64-setup.exe"
+    if [ -f "$SETUP" ]; then
+        echo "Setup installer: $SETUP"
+        echo "  SHA-256: $(sha256sum "$SETUP" | cut -d' ' -f1)"
+    fi
+fi
 
 if [ "$RUN" -eq 1 ]; then
     echo "==> launching argus_ui"

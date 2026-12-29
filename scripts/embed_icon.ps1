@@ -3,11 +3,16 @@
     Embed a multi-resolution Windows .ico file into an executable as RT_GROUP_ICON (ID 1)
     and RT_ICON (IDs 1..N) using pure Win32 BeginUpdateResourceW/UpdateResourceW APIs.
     Requires no external rc.exe, llvm-rc, or windres tool.
+
+.PARAMETER Verify
+    After embedding, re-open the executable as a data file and confirm RT_GROUP_ICON id 1
+    is present, reporting how many icon images it references.
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$ExePath,
-    [Parameter(Mandatory = $true)][string]$IcoPath
+    [Parameter(Mandatory = $true)][string]$IcoPath,
+    [switch]$Verify
 )
 
 $ErrorActionPreference = "Stop"
@@ -85,5 +90,60 @@ public static class ArgusIconEmbed {
 }
 "@
 
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+
+public static class ArgusIconProbe {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr LoadLibraryExW(string fileName, IntPtr fileHandle, uint flags);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindResourceW(IntPtr hModule, IntPtr name, IntPtr type);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr hModule, IntPtr hResInfo);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr hModule, IntPtr hResInfo);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool FreeLibrary(IntPtr hModule);
+
+    private const uint LOAD_LIBRARY_AS_DATAFILE = 0x00000002;
+    private const int RT_GROUP_ICON = 14;
+
+    /// Returns the number of images in RT_GROUP_ICON id 1, 0 when absent, -1 when the file cannot be loaded.
+    public static int GroupIconImages(string exePath) {
+        IntPtr h = LoadLibraryExW(exePath, IntPtr.Zero, LOAD_LIBRARY_AS_DATAFILE);
+        if (h == IntPtr.Zero) return -1;
+        try {
+            IntPtr info = FindResourceW(h, (IntPtr)1, (IntPtr)RT_GROUP_ICON);
+            if (info == IntPtr.Zero) return 0;
+            uint size = SizeofResource(h, info);
+            if (size < 6) return 0;
+            IntPtr data = LoadResource(h, info);
+            if (data == IntPtr.Zero) return 0;
+            byte[] header = new byte[6];
+            Marshal.Copy(data, header, 0, 6);
+            return (int)BitConverter.ToUInt16(header, 4);
+        } finally {
+            FreeLibrary(h);
+        }
+    }
+}
+"@
+
 [ArgusIconEmbed]::Embed($ExeFull, $IcoFull)
 Write-Host "Embedded icon into: $ExeFull"
+
+if ($Verify) {
+    $images = [ArgusIconProbe]::GroupIconImages($ExeFull)
+    if ($images -gt 0) {
+        Write-Host "Verified RT_GROUP_ICON id 1 ($images image(s)) in: $ExeFull"
+    } elseif ($images -eq 0) {
+        throw "Icon verification failed: RT_GROUP_ICON id 1 is absent from $ExeFull"
+    } else {
+        throw "Icon verification failed: could not reload $ExeFull as a data file"
+    }
+}
