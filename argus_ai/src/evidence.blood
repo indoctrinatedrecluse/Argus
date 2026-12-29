@@ -177,7 +177,9 @@ pub fn build_evidence_bundle(report: argus_core.AnalysisReport, redact: bool) ->
             let tx = report.dns_transactions[d_order[k]]
             let qn = if redact { "<redacted-domain>" } else { tx.qname.clone() }
             let lat = if tx.latency_known { "${tx.latency_us / 1000}ms" } else { "n/a" }
-            let line = "- tx ${tx.tx_id}: $qn (${tx.qtype}) -> ${tx.rcode} latency=$lat q=#${tx.query_packet_id} r=#${tx.response_packet_id}\n"
+            let ttl_s = if tx.has_low_ttl { " low_ttl=${tx.min_ttl_sec}s" } else { "" }
+            let ans_s = if !redact && tx.answers.len() > 0 { " ans=${tx.answers[0].rtype}:${tx.answers[0].value}" } else { "" }
+            let line = "- tx ${tx.tx_id}: $qn (${tx.qtype}) -> ${tx.rcode} latency=$lat$ttl_s$ans_s q=#${tx.query_packet_id} r=#${tx.response_packet_id}\n"
             let _ = push_budgeted(mut out, line, max_bytes, mut omitted)
         }
     }
@@ -188,7 +190,9 @@ pub fn build_evidence_bundle(report: argus_core.AnalysisReport, redact: bool) ->
         for i in 0..t_cap {
             let ts = report.tls_sessions[i]
             let sni = if redact { "<redacted-sni>" } else { ts.sni.clone() }
-            let line = "- flow #${ts.flow_id}: SNI='$sni' offered=${ts.client_max_version} neg=${ts.negotiated_version} cipher=${ts.cipher_suite} alpn=${ts.server_alpn} alert=${ts.last_alert_level}:${ts.last_alert_desc}\n"
+            let ja3_s = if ts.ja3.len() > 0 { " ja3=${ts.ja3}" } else { "" }
+            let ja3s_s = if ts.ja3s.len() > 0 { " ja3s=${ts.ja3s}" } else { "" }
+            let line = "- flow #${ts.flow_id}: SNI='$sni' offered=${ts.client_max_version} neg=${ts.negotiated_version} cipher=${ts.cipher_suite} alpn=${ts.server_alpn}$ja3_s$ja3s_s alert=${ts.last_alert_level}:${ts.last_alert_desc}\n"
             let _ = push_budgeted(mut out, line, max_bytes, mut omitted)
         }
     }
@@ -203,6 +207,18 @@ pub fn build_evidence_bundle(report: argus_core.AnalysisReport, redact: bool) ->
             let line = "- flow #${ht.flow_id}: ${ht.method} $tgt -> ${ht.status_code} ${ht.reason} cl_te_conflict=${ht.has_cl_te_conflict}$chunk_s req=#${ht.req_packet_id} resp=#${ht.resp_packet_id}\n"
             let _ = push_budgeted(mut out, line, max_bytes, mut omitted)
         }
+    }
+
+    if report.arp_conflicts.len() > 0 {
+        let _ = push_budgeted(mut out, "\n## ARP Conflicts (${report.arp_conflicts.len()})\n", max_bytes, mut omitted)
+        for ac in report.arp_conflicts {
+            let ip_s = redact_text_if(ac.ip, redact, ip_map)
+            let _ = push_budgeted(mut out, "- $ip_s: ${ac.first_mac} (pkt #${ac.first_packet_id}) -> ${ac.conflicting_mac} (pkt #${ac.conflict_packet_id})\n", max_bytes, mut omitted)
+        }
+    }
+
+    if report.http2_frames.len() > 0 {
+        let _ = push_budgeted(mut out, "\n## HTTP/2 Frames Observed: ${report.http2_frames.len()}\n", max_bytes, mut omitted)
     }
 
     if report.ws_sessions.len() > 0 {

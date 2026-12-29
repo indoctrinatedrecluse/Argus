@@ -64,20 +64,20 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
         200.0
     } else if main_h >= 540.0 {
         176.0
-    } else if main_h >= 430.0 {
-        150.0
+    } else if main_h >= 400.0 {
+        136.0
     } else {
-        122.0
+        104.0
     }
-    let graph_h = if topo_h - 48.0 > 74.0 { topo_h - 48.0 } else { 74.0 }
+    let graph_h = if topo_h - 48.0 > 58.0 { topo_h - 48.0 } else { 58.0 }
     let tl_h = if main_h >= 740.0 {
         106.0
     } else if main_h >= 540.0 {
         84.0
-    } else if main_h >= 430.0 {
-        72.0
+    } else if main_h >= 400.0 {
+        68.0
     } else {
-        60.0
+        62.0
     }
     let tl_w = if center_w - 12.0 > 200.0 { center_w - 12.0 } else { 200.0 }
     let bot_raw = main_h - topo_h - tl_h - 14.0
@@ -91,7 +91,9 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
     } else if bot_h >= 240.0 {
         98.0
     } else if bot_h >= 190.0 {
-        84.0
+        76.0
+    } else if bot_h >= 150.0 {
+        56.0
     } else {
         50.0
     }
@@ -193,11 +195,24 @@ priv fn draw_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
             }
         }
 
-        v.text("flt_hdr", "FILTERS (Ctrl+F)", st_muted)
-        v.field("flt_input", "tcp && tls", s.filter_text, ui.FieldSpec { h: .Fixed { pt: 24.0 }, style: st_field }, { move txt => .SetFilterText(txt) })
+        v.text("flt_hdr", "FILTERS (Ctrl+F) / GOTO (Ctrl+G)", st_muted)
+        v.field("flt_input", "tcp && tls", s.filter_text, ui.FieldSpec { h: .Fixed { pt: 22.0 }, style: st_field }, { move txt => .SetFilterText(txt) })
         if s.caches.filter_error.len() > 0 {
             let st_err = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 8.5 } })
             v.text("flt_err", s.caches.filter_error, st_err)
+        }
+        v.row("srch_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            v.field("srch_in", "Payload / 0xhex", s.search_query, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: st_field }, { move q => .SetSearchQuery(q) })
+            v.button_styled("srch_btn", "Find", st_tab_on, .RunPayloadSearch)
+        }
+        v.row("goto_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            v.field("goto_in", "pkt #", s.goto_input, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: st_field }, { move g => .SetGotoInput(g) })
+            v.button_styled("goto_btn", "Go", st_tab_on, .GotoPacket)
+            v.button_styled("zm_s", "[", st_nav_row, .ZoomSetStart)
+            v.button_styled("zm_e", "]", st_nav_row, .ZoomSetEnd)
+            if s.zoom_active {
+                v.button_styled("zm_r", "×", st_tab_on, .ZoomReset)
+            }
         }
         v.text("sf_hdr", "SAVED FILTERS", st_muted)
         v.row("sf_add_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
@@ -232,8 +247,9 @@ priv fn draw_topo_wrap(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
             v.button_styled("cv_topo", if compact { "Topo" } else { "Topology" }, if s.center_view == .Topology { st_tab_on } else { st_tab }, .SelectCenterView(.Topology))
             v.button_styled("cv_fg", if compact { "Flows" } else { "Flow Graph" }, if s.center_view == .FlowGraph { st_tab_on } else { st_tab }, .SelectCenterView(.FlowGraph))
             v.button_styled("cv_seq", if compact { "Seq" } else { "Seq (TCP)" }, if s.center_view == .SequenceTcp { st_tab_on } else { st_tab }, .SelectCenterView(.SequenceTcp))
-            v.button_styled("cv_sm", if compact { "Services" } else { "Service Map" }, if s.center_view == .ServiceMap { st_tab_on } else { st_tab }, .SelectCenterView(.ServiceMap))
-            if g_w >= 380.0 {
+            v.button_styled("cv_tm", if compact { "Win" } else { "TCP Win" }, if s.center_view == .TcpMetrics { st_tab_on } else { st_tab }, .SelectCenterView(.TcpMetrics))
+            v.button_styled("cv_sm", if compact { "Svc" } else { "Service Map" }, if s.center_view == .ServiceMap { st_tab_on } else { st_tab }, .SelectCenterView(.ServiceMap))
+            if g_w >= 540.0 {
                 v.text("topo_lbl", "${s.caches.hosts.len()}h • ${s.report.flows.len()}f", st_muted)
             }
         }
@@ -241,6 +257,7 @@ priv fn draw_topo_wrap(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
             .Topology => draw_topo_scaled("top_mini", 492.0, 140.0, g_w, g_h, s.caches.topo_mini, mut v),
             .FlowGraph => draw_flow_graph_view(s, g_w, g_h, mut v),
             .SequenceTcp => draw_tcp_sequence_view(s, g_w, g_h, mut v),
+            .TcpMetrics => draw_tcp_metrics_view(s, g_w, g_h, mut v),
             .ServiceMap => draw_service_map_view(s, g_w, g_h, mut v),
         }
     }
@@ -354,9 +371,6 @@ priv fn draw_right_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>)
     let st_meta = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.0, tabular_digits: true } })
     let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.0 } })
     let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.0 } })
-    let st_hi = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 7.5, tabular_digits: true } })
-    let st_med = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: 7.5, tabular_digits: true } })
-    let st_lo = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 7.5, tabular_digits: true } })
     let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.32)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font { size_pt: 9.0 } })
 
     let hi_cnt: u64 = 0
@@ -384,10 +398,11 @@ priv fn draw_right_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>)
                     let lw = sev_w - hw - mw
                     if lw > 0.5 && lo_cnt > 0 { c.line(ui.canvas.Pt.new(hw + mw, 2.5), ui.canvas.Pt.new(sev_w, 2.5), ui.canvas.StrokeStyle { width: 3.5, ink: c_cyan() }) }
                 }
-                v.row("sev_leg", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
-                    v.text("sev_hi", "High $hi_cnt", st_hi)
-                    v.text("sev_med", "Med $med_cnt", st_med)
-                    v.text("sev_lo", "Low $lo_cnt", st_lo)
+                v.row("sev_leg", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                    v.button_styled("svf_0", "All", if s.diag_sev_filter == 0u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(0u8))
+                    v.button_styled("svf_3", "H $hi_cnt", if s.diag_sev_filter == 3u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(3u8))
+                    v.button_styled("svf_2", "M $med_cnt", if s.diag_sev_filter == 2u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(2u8))
+                    v.button_styled("svf_1", "L $lo_cnt", if s.diag_sev_filter == 1u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(1u8))
                 }
             }
             v.scroll("f_scroll", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
@@ -396,6 +411,10 @@ priv fn draw_right_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>)
                 }
                 for idx in 0..total_f {
                     let f = s.report.findings[idx]
+                    let f_lvl: u8 = if f.severity == "High" { 3u8 } else if f.severity == "Medium" { 2u8 } else { 1u8 }
+                    if s.diag_sev_filter != 0u8 && f_lvl != s.diag_sev_filter {
+                        continue
+                    }
                     let sev_col = if f.severity == "High" { c_red() } else if f.severity == "Medium" { c_amber() } else { c_cyan() }
                     let st_sev = v.style(ui.Style { color: .Some(sev_col), font: ui.Font { size_pt: 9.0 } })
                     let card_st = if idx == s.selected_finding { st_card_sel } else { st_card }
@@ -480,6 +499,7 @@ priv fn draw_packet_list(s: AppState, lay: CockpitLayout, sel_idx: u64, mut v: u
             if filtered.len() > 0 {
                 v.button_styled("pkt_exp_pcap", "Export", st_tab, .ExportFilteredPcap)
             }
+            v.button_styled("pkt_max", if s.pane_max == 1u8 { "⤡" } else { "⤢" }, st_tab, .TogglePaneMax(1u8))
             let pstep: i64 = lay.rows_per_page.to_i64()
             v.button_styled("pg_up", "Prev", st_tab, .ScrollPackets(0 - pstep))
             v.button_styled("pg_dn", "Next", st_tab, .ScrollPackets(pstep))
@@ -549,6 +569,12 @@ priv fn draw_packet_list(s: AppState, lay: CockpitLayout, sel_idx: u64, mut v: u
                 }
             }
         }
+        if s.report.packets.len() > 0 && sel_idx < s.report.packets.len() {
+            let sp = s.report.packets[sel_idx]
+            let foot_info = if sp.info.len() > 0 { sp.info.clone() } else { "${sp.src_ip}:${sp.src_port} → ${sp.dst_ip}:${sp.dst_port} • ${sp.origlen} B" }
+            let st_foot = v.style(ui.Style { bg: .Some(c_card()), color: .Some(c_muted()), radius: 3.0, pad: ui.Insets.xy(5.0, 1.5), font: ui.Font { size_pt: 7.5, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+            v.text_box("pkt_sel_info", "#${sp.id} (${sp.origlen}B) • $foot_info", .Fill, .Hug, st_foot)
+        }
     }
 }
 
@@ -568,10 +594,22 @@ priv fn draw_center_workspace(s: AppState, lay: CockpitLayout, sel_idx: u64, mut
         v.col("tl_panel", ui.Box { w: .Fill, h: .Fixed { pt: lay.tl_h }, gap: 2.0, style: st_panel }) { mut v =>
             draw_timeline_lanes(s, sel_idx, lay.tl_w, lay.tl_h - 12.0, mut v)
         }
-        v.grid("bot_split", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }, [.Fixed { pt: lay.list_w }, .Fixed { pt: lay.inspector_w }]) { mut v =>
-            draw_packet_list(s, lay, sel_idx, mut v)
-            if s.report.packets.len() > 0 && sel_idx < s.report.packets.len() {
-                draw_inspector_pane(s, s.report.packets[sel_idx], lay.inspector_w, lay.det_h, mut v)
+        if s.pane_max == 1u8 {
+            v.col("bot_split", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                draw_packet_list(s, lay, sel_idx, mut v)
+            }
+        } else if s.pane_max == 2u8 {
+            v.col("bot_split", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
+                if s.report.packets.len() > 0 && sel_idx < s.report.packets.len() {
+                    draw_inspector_pane(s, s.report.packets[sel_idx], lay.center_w, lay.det_h + 24.0, mut v)
+                }
+            }
+        } else {
+            v.grid("bot_split", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }, [.Fixed { pt: lay.list_w }, .Fixed { pt: lay.inspector_w }]) { mut v =>
+                draw_packet_list(s, lay, sel_idx, mut v)
+                if s.report.packets.len() > 0 && sel_idx < s.report.packets.len() {
+                    draw_inspector_pane(s, s.report.packets[sel_idx], lay.inspector_w, lay.det_h, mut v)
+                }
             }
         }
     }

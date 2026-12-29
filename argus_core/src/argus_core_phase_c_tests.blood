@@ -1,0 +1,135 @@
+namespace argus_core
+
+priv fn pc_u16_be(mut b: Vec<u8>, v: u16) {
+    b.push(((v >> 8) & 0xffu16).to_u8())
+    b.push((v & 0xffu16).to_u8())
+}
+
+priv fn pc_u32_be(mut b: Vec<u8>, v: u32) {
+    b.push(((v >> 24) & 0xffu32).to_u8())
+    b.push(((v >> 16) & 0xffu32).to_u8())
+    b.push(((v >> 8) & 0xffu32).to_u8())
+    b.push((v & 0xffu32).to_u8())
+}
+
+test "http2 frame framing decodes preface followed by settings and headers" {
+    let buf = std.bytes.Bytes.new()
+    let s = buf.len()
+    buf.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+    // SETTINGS frame: len=0, type=4, flags=0, stream=0
+    buf.push_bytes([0u8, 0u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    // HEADERS frame: len=4, type=1, flags=5, stream=1
+    buf.push_bytes([0u8, 0u8, 4u8, 1u8, 5u8, 0u8, 0u8, 0u8, 1u8, 0x82u8, 0x86u8, 0x41u8, 0x80u8])
+    let e = buf.len()
+    let p = b1_pkt_tcp(1, 50000u16, 80u16, s, e, "HTTP")
+    let frames = analyze_http2_frames(buf.view_of(), [p], [1])
+    assert frames.len() == 2
+    assert frames[0].frame_type == "SETTINGS"
+    assert frames[0].stream_id == 0u32
+    assert frames[1].frame_type == "HEADERS"
+    assert frames[1].stream_id == 1u32
+    assert frames[1].length == 4u32
+}
+
+test "arp conflict detector catches duplicate ip with changed mac" {
+    let data: Vec<u8> = []
+    let a1_s = data.len()
+    // htype=1, ptype=0x0800, hlen=6, plen=4, oper=2
+    pc_u16_be(mut data, 1u16); pc_u16_be(mut data, 0x0800u16); data.push(6u8); data.push(4u8); pc_u16_be(mut data, 2u16)
+    for b in [0xaau8, 0xbbu8, 0xccu8, 0x00u8, 0x00u8, 0x01u8] { data.push(b) }
+    for b in [10u8, 0u8, 0u8, 1u8] { data.push(b) }
+    for _ in 0..10 { data.push(0u8) }
+    let a1_e = data.len()
+
+    let a2_s = data.len()
+    pc_u16_be(mut data, 1u16); pc_u16_be(mut data, 0x0800u16); data.push(6u8); data.push(4u8); pc_u16_be(mut data, 2u16)
+    for b in [0xdeu8, 0xadu8, 0xbeu8, 0xefu8, 0x00u8, 0x02u8] { data.push(b) }
+    for b in [10u8, 0u8, 0u8, 1u8] { data.push(b) }
+    for _ in 0..10 { data.push(0u8) }
+    let a2_e = data.len()
+
+    let empty = ByteSpan { start: 0, end: 0 }
+    let p1 = PacketRecord {
+        id: 1, ts_sec: 1, ts_subsec: 0, ts_ns: 1, caplen: 28, origlen: 28, data_span: ByteSpan { start: a1_s, end: a1_e },
+        link_proto: "ETH", net_proto: "ARP", transport_proto: "", app_proto: "",
+        src_ip: "10.0.0.1", dst_ip: "0.0.0.0", src_port: 0u16, dst_port: 0u16,
+        ip_id: 0u16, ip_frag_offset: 0u16, ip_more_fragments: false, is_fragment: false,
+        tcp_seq: 0u32, tcp_ack: 0u32, tcp_flags: 0u8, tcp_window: 0u16, payload_len: 0,
+        has_l2_span: false, l2_span: empty, has_l3_span: true, l3_span: ByteSpan { start: a1_s, end: a1_e },
+        has_l4_span: false, l4_span: empty, has_payload_span: false, payload_span: empty,
+        is_truncated: false, is_malformed: false, info: "", error_note: "",
+    }
+    let p2 = p1.clone()
+    p2.id = 2
+    p2.data_span = ByteSpan { start: a2_s, end: a2_e }
+    p2.l3_span = ByteSpan { start: a2_s, end: a2_e }
+    let conflicts = detect_arp_conflicts(data, [p1, p2])
+    assert conflicts.len() == 1
+    assert conflicts[0].ip == "10.0.0.1"
+    assert conflicts[0].first_mac == "aa:bb:cc:00:00:01"
+    assert conflicts[0].conflicting_mac == "de:ad:be:ef:00:02"
+}
+
+test "dns answer decoding extracts A record and detects low TTL" {
+    let msg: Vec<u8> = []
+    pc_u16_be(mut msg, 0x1234u16)
+    pc_u16_be(mut msg, 0x8180u16) // response, NOERROR
+    pc_u16_be(mut msg, 1u16)      // qdcount=1
+    pc_u16_be(mut msg, 1u16)      // ancount=1
+    pc_u16_be(mut msg, 0u16)
+    pc_u16_be(mut msg, 0u16)
+    // Question: "x.test" A IN
+    msg.push(1u8); msg.push(120u8); msg.push(4u8); msg.push(116u8); msg.push(101u8); msg.push(115u8); msg.push(116u8); msg.push(0u8)
+    pc_u16_be(mut msg, 1u16); pc_u16_be(mut msg, 1u16)
+    // Answer: compression ptr -> 12, type A, class IN, TTL=15s, rdlen=4, 1.2.3.4
+    pc_u16_be(mut msg, 0xc00cu16)
+    pc_u16_be(mut msg, 1u16); pc_u16_be(mut msg, 1u16)
+    pc_u32_be(mut msg, 15u32)
+    pc_u16_be(mut msg, 4u16)
+    msg.push(1u8); msg.push(2u8); msg.push(3u8); msg.push(4u8)
+    let p = b1_pkt_tcp(1, 53u16, 50000u16, 0, msg.len(), "DNS")
+    p.transport_proto = "UDP"
+    let txns = correlate_dns(msg, [p], [1])
+    assert txns.len() == 1
+    assert txns[0].answers.len() == 1
+    assert txns[0].answers[0].rtype == "A"
+    assert txns[0].answers[0].value == "1.2.3.4"
+    assert txns[0].min_ttl_sec == 15u32
+    assert txns[0].has_low_ttl
+}
+
+test "payload search supports ASCII and hex needle and report exports" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /admin HTTP/1.1\r\n")
+    let p = b1_pkt_tcp(1, 50000u16, 80u16, 0, raw.len(), "HTTP")
+    let hit_txt = search_packet_payloads(raw.view_of(), [p.clone()], "ADMIN")
+    assert hit_txt.len() == 1
+    let hit_hex = search_packet_payloads(raw.view_of(), [p.clone()], "0x2f61646d696e")
+    assert hit_hex.len() == 1
+    let miss = search_packet_payloads(raw.view_of(), [p.clone()], "nope")
+    assert miss.len() == 0
+
+    let rep = empty_report()
+    rep.packets.push(p)
+    let csv = report_to_csv(rep, [])
+    assert csv.contains("id,timestamp_ns,src_ip")
+    let md = report_to_markdown(rep, ["check flow #1"])
+    assert md.contains("Analyst Notes")
+    let html = report_to_html(rep, ["<b>note</b>"])
+    assert html.contains("&lt;b&gt;note&lt;/b&gt;")
+}
+
+test "tls ja3 and ja3s fingerprints compute real md5 hex" {
+    let ch = build_tls13_client_hello_with_random("ja3.test", [0x01u8; 32], 0x1301u16)
+    let sh = build_tls13_server_hello(0x1301u16)
+    let buf: Vec<u8> = []
+    let ch_s = buf.len(); for b in ch { buf.push(b) }; let ch_e = buf.len()
+    let sh_s = buf.len(); for b in sh { buf.push(b) }; let sh_e = buf.len()
+    let p1 = b1_pkt_tcp(1, 50000u16, 443u16, ch_s, ch_e, "TLS")
+    let p2 = b1_pkt_tcp(2, 443u16, 50000u16, sh_s, sh_e, "TLS")
+    p2.src_ip = "10.0.0.2"; p2.dst_ip = "10.0.0.1"
+    let sessions = analyze_tls_sessions(buf, [p1, p2], [1, 1])
+    assert sessions.len() == 1
+    assert sessions[0].ja3.len() == 32
+    assert sessions[0].ja3s.len() == 32
+}

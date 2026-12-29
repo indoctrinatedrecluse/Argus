@@ -1,0 +1,93 @@
+namespace argus_core
+
+priv fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 {
+        .Some(b - 48u8)
+    } else if b >= 97u8 && b <= 102u8 {
+        .Some(b - 87u8)
+    } else if b >= 65u8 && b <= 70u8 {
+        .Some(b - 55u8)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_needle(q: str) -> Option<Vec<u8>> {
+    let trimmed = q.trim()
+    if !trimmed.starts_with("0x") && !trimmed.starts_with("0X") {
+        return .None
+    }
+    let hex_s = trimmed[2..trimmed.len()].clone().replace(" ", "").replace(":", "")
+    if hex_s.len() == 0 || (hex_s.len() % 2) != 0 {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < hex_s.len() {
+        let .Some(hi) = hex_digit_val(hex_s.byte(i)) else { return .None }
+        let .Some(lo) = hex_digit_val(hex_s.byte(i + 1)) else { return .None }
+        out.push((hi << 4) | lo)
+        i = i + 2
+    }
+    .Some(out)
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn bytes_contains(hay: [u8], needle: [u8], case_insensitive: bool) -> bool {
+    let hl = hay.len()
+    let nl = needle.len()
+    if nl == 0 { return true }
+    if nl > hl { return false }
+    let last = hl - nl
+    let i: u64 = 0
+    while i <= last {
+        let ok = for j in 0..nl {
+            let a = if case_insensitive { ascii_lower_byte(hay[i + j]) } else { hay[i + j] }
+            let b = if case_insensitive { ascii_lower_byte(needle[j]) } else { needle[j] }
+            if a != b {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok { return true }
+        i = i + 1
+    }
+    false
+}
+
+/// Search packet payloads (or whole frames) for ASCII text (case-insensitive) or hex bytes (`0x...`).
+/// Returns 0-based indices into `packets`.
+pub fn search_packet_payloads(data: [u8], packets: [PacketRecord], query: str) -> Vec<u64> {
+    let q = query.trim()
+    if q.len() == 0 {
+        return []
+    }
+    let out: Vec<u64> = []
+    if parse_hex_needle(q) is .Some(hex_pat) {
+        for idx in 0..packets.len() {
+            let p = packets[idx]
+            let s = p.data_span.start
+            let e = p.data_span.end
+            if e <= s || e > data.len() { continue }
+            if bytes_contains(data[s..e], hex_pat, false) {
+                out.push(idx)
+            }
+        }
+    } else {
+        let pat = std.bytes.of_str(q)
+        for idx in 0..packets.len() {
+            let p = packets[idx]
+            let s = if p.has_payload_span { p.payload_span.start } else { p.data_span.start }
+            let e = if p.has_payload_span { p.payload_span.end } else { p.data_span.end }
+            if e <= s || e > data.len() { continue }
+            if bytes_contains(data[s..e], pat, true) {
+                out.push(idx)
+            }
+        }
+    }
+    out
+}

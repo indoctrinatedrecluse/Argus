@@ -124,6 +124,30 @@ priv fn is_hrr_random(data: [u8], rand_start: u64) -> bool {
         && data[rand_start + 7] == 0x11u8
 }
 
+priv fn is_grease_u16(v: u16) -> bool {
+    let hi = (v >> 8) & 0xffu16
+    let lo = v & 0xffu16
+    hi == lo && (hi & 0x0fu16) == 0x0au16
+}
+
+priv fn join_u16_dash(vals: [u16]) -> str {
+    let out = ""
+    for i in 0..vals.len() {
+        if i > 0 { out.push("-") }
+        out.push("${vals[i]}")
+    }
+    out
+}
+
+priv fn md5_hex(s: str) -> str {
+    let digest = std.crypto.md5(std.bytes.of_str(s))
+    let out = ""
+    for i in 0..16u64 {
+        out.push(fmt_hex_byte(digest[i]))
+    }
+    out
+}
+
 priv fn parse_client_hello(data: [u8], body_start: u64, body_end: u64, mut sess: TlsSession) {
     if body_end - body_start < 34 {
         sess.parse_warning = "tls client_hello truncated"
@@ -158,8 +182,15 @@ priv fn parse_client_hello(data: [u8], body_start: u64, body_end: u64, mut sess:
         return
     }
     let ci = pos
+    let ja3_ciphers: Vec<u16> = []
+    let ja3_exts: Vec<u16> = []
+    let ja3_groups: Vec<u16> = []
+    let ja3_ec_pf: Vec<u16> = []
     while ci + 2 <= pos + cs_len {
         let cs = read_u16_be(data, ci)
+        if !is_grease_u16(cs) {
+            ja3_ciphers.push(cs)
+        }
         if is_legacy_cipher(cs) {
             sess.legacy_cipher_offered = true
         }
@@ -191,9 +222,31 @@ priv fn parse_client_hello(data: [u8], body_start: u64, body_end: u64, mut sess:
             sess.parse_warning = "tls client_hello extension truncated"
             break
         }
+        if !is_grease_u16(etype) {
+            ja3_exts.push(etype)
+        }
         if etype == 0x0000u16 {
             let sni = parse_sni_ext(data, pos, pos + elen)
             if sni.len() > 0 { sess.sni = sni }
+        } else if etype == 0x000au16 && elen >= 2 {
+            // supported_groups (elliptic curves)
+            let gl = read_u16_be(data, pos).to_u64()
+            let gp = pos + 2
+            let ge = if gp + gl < pos + elen { gp + gl } else { pos + elen }
+            while gp + 2 <= ge {
+                let g = read_u16_be(data, gp)
+                if !is_grease_u16(g) { ja3_groups.push(g) }
+                gp = gp + 2
+            }
+        } else if etype == 0x000bu16 && elen >= 1 {
+            // ec_point_formats
+            let pfl = data[pos].to_u64()
+            let pp = pos + 1
+            let pe = if pp + pfl < pos + elen { pp + pfl } else { pos + elen }
+            while pp < pe {
+                ja3_ec_pf.push(data[pp].to_u16())
+                pp = pp + 1
+            }
         } else if etype == 0x0010u16 {
             let alpn = parse_alpn_ext(data, pos, pos + elen)
             if alpn.len() > 0 { sess.client_alpn = alpn }
@@ -213,6 +266,8 @@ priv fn parse_client_hello(data: [u8], body_start: u64, body_end: u64, mut sess:
     }
 
     sess.client_max_version = tls_version_name(best_ver)
+    let ja3_raw = "$legacy_ver,${join_u16_dash(ja3_ciphers)},${join_u16_dash(ja3_exts)},${join_u16_dash(ja3_groups)},${join_u16_dash(ja3_ec_pf)}"
+    sess.ja3 = md5_hex(ja3_raw)
 }
 
 priv fn parse_server_hello(data: [u8], body_start: u64, body_end: u64, mut sess: TlsSession) {
@@ -242,6 +297,7 @@ priv fn parse_server_hello(data: [u8], body_start: u64, body_end: u64, mut sess:
     sess.cipher_suite = tls_cipher_name(cs)
     pos = pos + 3 // cipher (2) + compression (1)
 
+    let ja3s_exts: Vec<u16> = []
     if pos + 2 <= body_end {
         let ext_total = read_u16_be(data, pos).to_u64()
         pos = pos + 2
@@ -254,6 +310,9 @@ priv fn parse_server_hello(data: [u8], body_start: u64, body_end: u64, mut sess:
                 sess.parse_warning = "tls server_hello extension truncated"
                 break
             }
+            if !is_grease_u16(etype) {
+                ja3s_exts.push(etype)
+            }
             if etype == 0x0010u16 {
                 let alpn = parse_alpn_ext(data, pos, pos + elen)
                 if alpn.len() > 0 { sess.server_alpn = alpn }
@@ -265,6 +324,8 @@ priv fn parse_server_hello(data: [u8], body_start: u64, body_end: u64, mut sess:
     }
 
     sess.negotiated_version = tls_version_name(neg_ver)
+    let ja3s_raw = "${read_u16_be(data, body_start)},$cs,${join_u16_dash(ja3s_exts)}"
+    sess.ja3s = md5_hex(ja3s_raw)
     if sess.client_max_version == "TLS 1.3" && sess.negotiated_version != "TLS 1.3" && sess.negotiated_version.len() > 0 {
         sess.downgrade_observed = true
     }

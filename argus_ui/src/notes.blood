@@ -1,0 +1,94 @@
+namespace argus_ui
+
+/// Per-packet analyst bookmark & note stored locally by capture fingerprint. Never contains API keys.
+@derive(Eq, std.Json)
+pub struct PacketNote {
+    pub packet_id: u64
+    pub note: str
+}
+
+@derive(Eq, std.Json)
+priv struct NotesFile {
+    fingerprint: str
+    notes: Vec<PacketNote> = []
+}
+
+pub fn notes_dir() -> str needs { std.sys.Env } {
+    std.path.join(argus_ai.argus_config_dir(), "notes")
+}
+
+pub fn notes_path(fingerprint: str) -> str needs { std.sys.Env } {
+    let safe = argus_ai.sanitize_fingerprint(fingerprint)
+    std.path.join(notes_dir(), "$safe.json")
+}
+
+pub fn load_packet_notes(fingerprint: str) -> Vec<PacketNote> needs { std.sys.Env, std.sys.Fs } {
+    let p = notes_path(fingerprint)
+    let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return []
+    }
+    let parsed: Option<Vec<PacketNote>> = try {
+        let txt = std.sys.Fs.read_text(p)?
+        let nf: NotesFile = std.json.decode(txt)?
+        .Some(nf.notes)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(list) { list } else { [] }
+}
+
+pub fn save_packet_notes(fingerprint: str, notes: [PacketNote]) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = notes_dir()
+    let p = notes_path(fingerprint)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let nf = NotesFile {
+            fingerprint: argus_ai.sanitize_fingerprint(fingerprint),
+            notes: notes.to_vec(),
+        }
+        let encoded = std.json.encode(nf)
+        let pretty = std.json.format_pretty(encoded)?
+        std.sys.write_text(p, pretty)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.json.Bad { .. } => false
+    }
+}
+
+pub fn format_notes_summary(notes: [PacketNote]) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in notes {
+        out.push("pkt #${n.packet_id}: ${n.note}")
+    }
+    out
+}
+
+pub fn upsert_packet_note(mut notes: Vec<PacketNote>, packet_id: u64, text: str) {
+    let clean = text.trim()
+    if packet_id == 0 || clean.len() == 0 {
+        return
+    }
+    for i in 0..notes.len() {
+        if notes[i].packet_id == packet_id {
+            notes[i].note = clean
+            return
+        }
+    }
+    if notes.len() < 128 {
+        notes.push(PacketNote { packet_id: packet_id, note: clean })
+    }
+}
+
+pub fn remove_packet_note(mut notes: Vec<PacketNote>, packet_id: u64) {
+    let next: Vec<PacketNote> = []
+    for n in notes {
+        if n.packet_id != packet_id {
+            next.push(n.clone())
+        }
+    }
+    notes = next
+}

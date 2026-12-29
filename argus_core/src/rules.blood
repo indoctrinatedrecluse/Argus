@@ -17,6 +17,7 @@ pub fn run_rules(
     ws_sessions: [WsSession],
     dhcp_txns: [DhcpTransaction],
     quic_packets: [QuicPacketRecord],
+    arp_conflicts: [ArpConflict],
     tcp_streams: [TcpStreamSummary],
 ) -> Vec<Finding> {
     let findings: Vec<Finding> = []
@@ -306,6 +307,18 @@ pub fn run_rules(
                 limitation: "Capture may be unidirectional, truncated before the reply, or filtered out.",
                 flow_id: tx.flow_id,
                 evidence: [EvidenceRef { packet_id: tx.query_packet_id, field_path: "dns.query", span: tx.query_span, note: "unanswered query tx_id=${tx.tx_id}" }],
+            })
+        }
+        if tx.has_low_ttl {
+            findings.push(Finding {
+                rule_id: "RULE-DNS-LOW-TTL",
+                rule_version: rv.clone(),
+                severity: "Low",
+                title: "Low DNS TTL (${tx.min_ttl_sec}s)",
+                summary: "DNS response for '${tx.qname}' returned a very low TTL (${tx.min_ttl_sec}s < 60s), which can indicate CDN rotation, failover, or fast-flux behavior.",
+                limitation: "Low TTLs are standard for cloud load balancers and CDNs; not inherently malicious.",
+                flow_id: tx.flow_id,
+                evidence: [EvidenceRef { packet_id: tx.response_packet_id, field_path: "dns.answer.ttl", span: tx.response_span, note: "min_ttl=${tx.min_ttl_sec}s" }],
             })
         }
     }
@@ -622,6 +635,50 @@ pub fn run_rules(
             limitation: "Heuristic long-header inspection only covers unencrypted outer header fields.",
             flow_id: 0,
             evidence: quic_bad_ev,
+        })
+    }
+
+    // 13. ARP IP->MAC conflict / possible ARP spoofing
+    for ac in arp_conflicts {
+        findings.push(Finding {
+            rule_id: "RULE-ARP-CONFLICT",
+            rule_version: rv.clone(),
+            severity: "High",
+            title: "ARP IP-to-MAC Conflict (${ac.ip})",
+            summary: "IP ${ac.ip} mapped to ${ac.first_mac} (pkt #${ac.first_packet_id}) and later claimed by ${ac.conflicting_mac} (pkt #${ac.conflict_packet_id}).",
+            limitation: "Can indicate DHCP reassignment, NIC failover/VRRP, or ARP spoofing; verify switch port bindings.",
+            flow_id: 0,
+            evidence: [EvidenceRef {
+                packet_id: ac.conflict_packet_id,
+                field_path: "arp.sender_mac",
+                span: ac.span,
+                note: "${ac.first_mac} -> ${ac.conflicting_mac}",
+            }],
+        })
+    }
+
+    // 14. IPv4 header checksum verification (offload-aware)
+    let bad_csum_ev: Vec<EvidenceRef> = []
+    for pkt in packets {
+        if pkt.bad_ip_checksum {
+            bad_csum_ev.push(EvidenceRef {
+                packet_id: pkt.id,
+                field_path: "ipv4.checksum",
+                span: pkt.l3_span,
+                note: "IPv4 header checksum mismatch",
+            })
+        }
+    }
+    if bad_csum_ev.len() > 0 {
+        findings.push(Finding {
+            rule_id: "RULE-IP-BAD-CHECKSUM",
+            rule_version: rv.clone(),
+            severity: "Low",
+            title: "IPv4 Header Checksum Mismatch",
+            summary: "Observed ${bad_csum_ev.len()} packet(s) with non-zero IPv4 header checksum mismatch.",
+            limitation: "NIC hardware checksum offload (TX/LSO) frequently leaves stale checksums on captured outbound packets.",
+            flow_id: 0,
+            evidence: bad_csum_ev,
         })
     }
 

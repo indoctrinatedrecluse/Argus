@@ -396,8 +396,8 @@ pub fn draw_timeline_lanes(s: AppState, sel_idx: u64, avail_w: f32, inner_h: f32
     let st_l_bad = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 8.0 } })
 
     let width = if avail_w > 200.0 { avail_w } else { 200.0 }
-    let inner = if inner_h > 60.0 { inner_h } else { 60.0 }
-    let plot_h = if inner - 27.0 > 34.0 { inner - 27.0 } else { 34.0 }
+    let inner = if inner_h > 48.0 { inner_h } else { 48.0 }
+    let plot_h = if inner - 30.0 > 26.0 { inner - 30.0 } else { 26.0 }
     let show_labels = plot_h >= 54.0 && width >= 420.0
     let lbl_w: f32 = if show_labels { 58.0 } else { 0.0 }
     let plot_w = if show_labels {
@@ -478,6 +478,71 @@ pub fn draw_timeline_lanes(s: AppState, sel_idx: u64, avail_w: f32, inner_h: f32
             v.text_box("ax_2", "50%", .Fill, .Hug, st_a0)
             v.text_box("ax_3", "75%", .Fill, .Hug, st_a0)
             v.text_box("ax_4", end_label, .Fill, .Hug, st_a0)
+        }
+    }
+}
+
+/// Render a real TCP Window Size & Payload Throughput time-series chart for the active/selected flow.
+pub fn draw_tcp_metrics_view(s: AppState, avail_w: f32, graph_h: f32, mut v: ui.View<Msg>) {
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.5 } })
+    let st_cyan = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 8.5, tabular_digits: true } })
+    let st_green = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 8.5, tabular_digits: true } })
+
+    let pts_win: Vec<u16> = []
+    let pts_len: Vec<u64> = []
+    let max_win: u32 = 1u32
+    let max_len: u64 = 1
+    let tcp_cnt: u64 = 0
+    for pidx in s.caches.filtered {
+        let p = s.report.packets[pidx]
+        if p.transport_proto != "TCP" { continue }
+        tcp_cnt = tcp_cnt + 1
+        if p.tcp_window.to_u32() > max_win { max_win = p.tcp_window.to_u32() }
+        if p.payload_len > max_len { max_len = p.payload_len }
+        if pts_win.len() < 80 {
+            pts_win.push(p.tcp_window)
+            pts_len.push(p.payload_len)
+        }
+    }
+    if tcp_cnt == 0 {
+        v.text("tm_empty", "No TCP packets in current filter for window/throughput chart.", st_muted)
+        return
+    }
+    let cw = if avail_w > 180.0 { avail_w } else { 180.0 }
+    let ch = if graph_h > 70.0 { graph_h - 18.0 } else { 52.0 }
+    v.col("tm_wrap", ui.Box { w: .Fixed { pt: cw }, h: .Fill, gap: 2.0 }) { mut v =>
+        v.row("tm_leg", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            v.text("tm_lw", "━ TCP Window (max $max_win)", st_cyan)
+            v.text("tm_lp", "▮ Payload bytes (max $max_len B)", st_green)
+            v.text("tm_lc", "$tcp_cnt pkts", st_muted)
+        }
+        v.canvas_static("tm_cv", ui.Size { w: cw, h: ch }) { mut c =>
+            let pad_x: f32 = 8.0
+            let pad_y: f32 = 6.0
+            let pw = if cw > pad_x * 2.0 + 4.0 { cw - pad_x * 2.0 } else { 4.0 }
+            let ph = if ch > pad_y * 2.0 + 4.0 { ch - pad_y * 2.0 } else { 4.0 }
+            let base_y = ch - pad_y
+            // Grid lines
+            for gi in 0..4u64 {
+                let gy = pad_y + ph * (gi.to_f32() / 3.0)
+                c.line(ui.canvas.Pt.new(pad_x, gy), ui.canvas.Pt.new(pad_x + pw, gy), ui.canvas.StrokeStyle.plain(c_border().with_alpha(0.26)))
+            }
+            let n = pts_win.len()
+            let dx = if n > 1 { pw / (n - 1).to_f32() } else { pw }
+            for i in 0..n {
+                let x = pad_x + i.to_f32() * dx
+                let bh = (pts_len[i].to_f32() / max_len.to_f32()) * ph
+                if bh > 1.0 {
+                    c.line(ui.canvas.Pt.new(x, base_y), ui.canvas.Pt.new(x, base_y - bh), ui.canvas.StrokeStyle { width: 3.0, ink: c_green().with_alpha(0.45) })
+                }
+            }
+            for i in 1..n {
+                let x0 = pad_x + (i - 1).to_f32() * dx
+                let y0 = base_y - (pts_win[i - 1].to_f32() / max_win.to_f32()) * ph
+                let x1 = pad_x + i.to_f32() * dx
+                let y1 = base_y - (pts_win[i].to_f32() / max_win.to_f32()) * ph
+                c.line(ui.canvas.Pt.new(x0, y0), ui.canvas.Pt.new(x1, y1), ui.canvas.StrokeStyle { width: 2.0, ink: c_cyan() })
+            }
         }
     }
 }

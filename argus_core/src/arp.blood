@@ -1,0 +1,70 @@
+namespace argus_core
+
+/// Detected ARP IP-to-MAC mapping change / conflict (possible spoofing or duplicate IP).
+@derive(Eq, std.Json)
+pub struct ArpConflict {
+    pub ip: str
+    pub first_mac: str
+    pub conflicting_mac: str
+    pub first_packet_id: u64
+    pub conflict_packet_id: u64
+    pub span: ByteSpan
+}
+
+priv fn fmt_mac(data: [u8], pos: u64) -> str {
+    let out = ""
+    for i in 0..6u64 {
+        if i > 0 { out.push(":") }
+        out.push(fmt_hex_byte(data[pos + i]))
+    }
+    out
+}
+
+/// Pure RFC 826 ARP IP->MAC binding tracker to surface duplicate IPs or possible ARP spoofing.
+pub fn detect_arp_conflicts(data: [u8], packets: [PacketRecord]) -> Vec<ArpConflict> {
+    let seen_mac: Map<str, str> = Map.new()
+    let seen_pid: Map<str, u64> = Map.new()
+    let conflicts: Vec<ArpConflict> = []
+
+    for pkt in packets {
+        if pkt.net_proto != "ARP" || !pkt.has_l3_span {
+            continue
+        }
+        let s = pkt.l3_span.start
+        let e = pkt.l3_span.end
+        // Standard Ethernet/IPv4 ARP payload is 28 bytes
+        if e - s < 28 || s + 28 > data.len() {
+            continue
+        }
+        let htype = read_u16_be(data, s)
+        let ptype = read_u16_be(data, s + 2)
+        let hlen = data[s + 4]
+        let plen = data[s + 5]
+        if htype != 1u16 || ptype != 0x0800u16 || hlen != 6u8 || plen != 4u8 {
+            continue
+        }
+        let sender_mac = fmt_mac(data, s + 8)
+        let sender_ip = fmt_ipv4(data, s + 14)
+        // Skip ARP probes (0.0.0.0) and zero MACs
+        if sender_ip == "0.0.0.0" || sender_mac == "00:00:00:00:00:00" {
+            continue
+        }
+        if seen_mac.lookup(sender_ip) is .Some(prev_mac) {
+            if prev_mac != sender_mac && conflicts.len() < 64 {
+                let first_pid = seen_pid.lookup(sender_ip) ?? pkt.id
+                conflicts.push(ArpConflict {
+                    ip: sender_ip,
+                    first_mac: prev_mac,
+                    conflicting_mac: sender_mac,
+                    first_packet_id: first_pid,
+                    conflict_packet_id: pkt.id,
+                    span: ByteSpan { start: s, end: s + 28 },
+                })
+            }
+        } else {
+            seen_mac.insert(sender_ip.clone(), sender_mac)
+            seen_pid.insert(sender_ip, pkt.id)
+        }
+    }
+    conflicts
+}

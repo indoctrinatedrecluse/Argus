@@ -44,6 +44,7 @@ pub enum CenterView {
     Topology
     FlowGraph
     SequenceTcp
+    TcpMetrics
     ServiceMap
 }
 
@@ -103,7 +104,29 @@ pub enum Msg {
     CopyStream
     CopyFindingMd(u64)
     ExportFilteredPcap
+    ExportCsv
+    ExportMarkdown
+    ExportHtml
+    ExportStreamRaw
     JumpToPacket(u64)
+    SetDiagSevFilter(u8)
+    SetSearchQuery(str)
+    RunPayloadSearch
+    SetGotoInput(str)
+    GotoPacket
+    FocusGoto
+    ZoomSetStart
+    ZoomSetEnd
+    ZoomReset
+    TogglePaneMax(u8)
+    SetNoteInput(str)
+    SavePacketNote
+    DeletePacketNote(u64)
+    CopyTurnMd(u64)
+    SetPktmonSnaplen(i32)
+    ToggleCompactDensity
+    ToggleAccentAmber
+    FilterByProtoName(str)
     SelectDocSection(DocSection)
     ToggleRevealKey(argus_ai.ProviderId)
     SetProviderKey(argus_ai.ProviderId, str)
@@ -170,6 +193,16 @@ pub struct AppState {
     pub ai_history: Vec<argus_ai.AiHistoryEntry> = []
     pub ui_prefs: UiPrefs
     pub new_filter_name: str = ""
+    pub diag_sev_filter: u8 = 0u8
+    pub search_query: str = ""
+    pub goto_input: str = ""
+    pub zoom_active: bool = false
+    pub zoom_start_ns: u64 = 0
+    pub zoom_end_ns: u64 = 0
+    pub pane_max: u8 = 0u8
+    pub pktmon_snaplen: i32 = 0i32
+    pub packet_notes: Vec<PacketNote> = []
+    pub note_input: str = ""
     pub doc_section: DocSection = DocSection.Overview
     pub reveal_openai: bool = false
     pub reveal_openrouter: bool = false
@@ -272,6 +305,11 @@ priv fn matches_filters(s: AppState, p: argus_core.PacketRecord) -> bool {
             return false
         }
     }
+    if s.zoom_active {
+        if p.ts_ns < s.zoom_start_ns || p.ts_ns > s.zoom_end_ns {
+            return false
+        }
+    }
     if s.filter_text.len() > 0 {
         let q = s.filter_text.trim()
         if q.len() > 0 {
@@ -328,6 +366,11 @@ priv fn load_capture_from_path(mut s: AppState, path: str) needs { std.sys.Fs, s
         s.replay_active = false
         s.active_tab = .Analysis
         s.ai_history = argus_ai.load_ai_history(s.report.manifest.capture_fingerprint_fnv1a64)
+        s.packet_notes = load_packet_notes(s.report.manifest.capture_fingerprint_fnv1a64)
+        s.note_input = ""
+        s.zoom_active = false
+        s.pane_max = 0u8
+        s.diag_sev_filter = 0u8
         s.ai_md_blocks = []
         s.ai_last_meta = ""
         s.ai_error = ""
@@ -399,32 +442,78 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
     v.col("inspector_split", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
         v.col("det_col", ui.Box { w: .Fill, h: .Fixed { pt: det_h }, gap: 2.0, style: st_panel }) { mut v =>
             let total_rec_cnt = s.report.dns_transactions.len() + s.report.tls_sessions.len() + s.report.http_transactions.len() + s.report.ws_sessions.len() + s.report.dhcp_transactions.len() + s.report.quic_packets.len()
-            v.row("det_tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("det_tabs", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
                 v.button_styled("dt_pkt", if narrow { "Details" } else { "Packet Details" }, if s.detail_tab == .PacketDetails { st_tab_on } else { st_tab }, .SelectDetailTab(.PacketDetails))
                 v.button_styled("dt_str", if narrow { "Stream" } else { "Stream (TCP)" }, if s.detail_tab == .StreamTcp { st_tab_on } else { st_tab }, .SelectDetailTab(.StreamTcp))
                 v.button_styled("dt_rec", if narrow { "Recon ($total_rec_cnt)" } else { "Reconstructed ($total_rec_cnt)" }, if s.detail_tab == .Reconstructed { st_tab_on } else { st_tab }, .SelectDetailTab(.Reconstructed))
+                v.button_styled("ins_max", if s.pane_max == 2u8 { "⤡" } else { "⤢" }, st_tab, .TogglePaneMax(2u8))
             }
             v.scroll("det_scroll", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
                 match s.detail_tab {
                     .PacketDetails => {
-                        v.button_styled("ly_l2", "▸ ${sel_pkt.link_proto}  bytes[${sel_pkt.l2_span.start}..${sel_pkt.l2_span.end}]", if s.hl_layer == .L2 { st_tab_on } else { st_card }, .SelectLayer(.L2))
+                        let vlan_s = if sel_pkt.vlan_id > 0u16 { " VLAN=${sel_pkt.vlan_id}" } else { "" }
+                        let mac_s = if !narrow && sel_pkt.eth_src_mac.len() > 0 { " ${sel_pkt.eth_src_mac}→${sel_pkt.eth_dst_mac}" } else { "" }
+                        v.button_styled("ly_l2", "▸ ${sel_pkt.link_proto}$vlan_s$mac_s  [${sel_pkt.l2_span.start}..${sel_pkt.l2_span.end}]", if s.hl_layer == .L2 { st_tab_on } else { st_card }, .SelectLayer(.L2))
                         if sel_pkt.has_l3_span {
-                            v.button_styled("ly_l3", "▸ ${sel_pkt.net_proto}  ${sel_pkt.src_ip} → ${sel_pkt.dst_ip}  [${sel_pkt.l3_span.start}..${sel_pkt.l3_span.end}]", if s.hl_layer == .L3 { st_tab_on } else { st_card }, .SelectLayer(.L3))
+                            let l3_meta = if sel_pkt.net_proto == "IPv4" {
+                                " TTL=${sel_pkt.ipv4_ttl} DSCP=${sel_pkt.ipv4_dscp}${if sel_pkt.ipv4_df { " DF" } else { "" }}${if sel_pkt.bad_ip_checksum { " [BAD CSUM]" } else { "" }}"
+                            } else {
+                                ""
+                            }
+                            v.button_styled("ly_l3", "▸ ${sel_pkt.net_proto} ${sel_pkt.src_ip}→${sel_pkt.dst_ip}$l3_meta  [${sel_pkt.l3_span.start}..${sel_pkt.l3_span.end}]", if s.hl_layer == .L3 { st_tab_on } else { st_card }, .SelectLayer(.L3))
                         }
                         if sel_pkt.has_l4_span {
                             let l4_info = if sel_pkt.transport_proto == "TCP" {
-                                "TCP  ${sel_pkt.src_port} → ${sel_pkt.dst_port}  [${fmt_tcp_flags(sel_pkt.tcp_flags)}]  Seq=${sel_pkt.tcp_seq} Ack=${sel_pkt.tcp_ack} Win=${sel_pkt.tcp_window}"
+                                let opts = if sel_pkt.tcp_mss > 0u16 || sel_pkt.tcp_has_win_scale || sel_pkt.tcp_sack_permitted {
+                                    " MSS=${sel_pkt.tcp_mss}${if sel_pkt.tcp_has_win_scale { " WS=${sel_pkt.tcp_win_scale}" } else { "" }}${if sel_pkt.tcp_sack_permitted { " SACK" } else { "" }}"
+                                } else {
+                                    ""
+                                }
+                                "TCP ${sel_pkt.src_port}→${sel_pkt.dst_port} [${fmt_tcp_flags(sel_pkt.tcp_flags)}] Seq=${sel_pkt.tcp_seq} Win=${sel_pkt.tcp_window}$opts"
                             } else {
-                                "${sel_pkt.transport_proto}  ${sel_pkt.src_port} → ${sel_pkt.dst_port}  len=${sel_pkt.payload_len}"
+                                "${sel_pkt.transport_proto} ${sel_pkt.src_port}→${sel_pkt.dst_port} len=${sel_pkt.payload_len}"
                             }
                             v.button_styled("ly_l4", "▸ $l4_info  [${sel_pkt.l4_span.start}..${sel_pkt.l4_span.end}]", if s.hl_layer == .L4 { st_tab_on } else { st_card }, .SelectLayer(.L4))
+                        }
+                        if sel_pkt.transport_proto == "TCP" {
+                            let f = sel_pkt.tcp_flags
+                            let bits: [(str, bool)] = [
+                                ("CWR", (f & 0x80u8) != 0u8),
+                                ("ECE", (f & 0x40u8) != 0u8),
+                                ("URG", (f & 0x20u8) != 0u8),
+                                ("ACK", (f & 0x10u8) != 0u8),
+                                ("PSH", (f & 0x08u8) != 0u8),
+                                ("RST", (f & 0x04u8) != 0u8),
+                                ("SYN", (f & 0x02u8) != 0u8),
+                                ("FIN", (f & 0x01u8) != 0u8),
+                            ]
+                            let st_bit_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.28)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 2.0, pad: ui.Insets.xy(3.0, 0.5), font: ui.Font { size_pt: 7.5, tabular_digits: true } })
+                            let st_bit_off = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_muted()), radius: 2.0, pad: ui.Insets.xy(3.0, 0.5), font: ui.Font { size_pt: 7.5, tabular_digits: true } })
+                            v.row("tcp_bits", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                                for bi in 0..bits.len() {
+                                    let (lbl, on) = bits[bi]
+                                    v.text("tb_$bi", lbl, if on { st_bit_on } else { st_bit_off })
+                                }
+                            }
                         }
                         if sel_pkt.has_payload_span {
                             let app_tag = if sel_pkt.app_proto.len() > 0 { sel_pkt.app_proto.clone() } else { "Payload" }
                             v.button_styled("ly_pl", "▸ $app_tag  ${sel_pkt.payload_len} bytes  [${sel_pkt.payload_span.start}..${sel_pkt.payload_span.end}]", if s.hl_layer == .Payload { st_tab_on } else { st_card }, .SelectLayer(.Payload))
                         }
-                        if sel_pkt.info.len() > 0 {
-                            v.text("ly_info", "Info: ${sel_pkt.info}", st_muted)
+                        // Analyst Bookmark / Note for the selected packet
+                        let st_note_in = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font { size_pt: 8.5 } })
+                        v.row("note_row", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                            v.field("note_in", "Bookmark / note for pkt #${sel_pkt.id}", s.note_input, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: st_note_in }, { move nt => .SetNoteInput(nt) })
+                            v.button_styled("note_sv", "Pin", st_tab_on, .SavePacketNote)
+                        }
+                        for ni in 0..s.packet_notes.len() {
+                            let pn = s.packet_notes[ni]
+                            if pn.packet_id == sel_pkt.id {
+                                v.row("pnote_${pn.packet_id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                    v.text_box("pnt_${pn.packet_id}", "★ ${pn.note}", .Fill, .Hug, st_muted)
+                                    v.button_styled("pnd_${pn.packet_id}", "×", st_tab, .DeletePacketNote(pn.packet_id))
+                                }
+                            }
                         }
                     }
                     .StreamTcp => {
@@ -436,6 +525,7 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                                 v.row("sh_r_${st.flow_id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
                                     v.text_box("sh_${st.flow_id}", "Flow #${st.flow_id}: ${st.endpoint_a} <-> ${st.endpoint_b}  (A→B ${st.a_to_b_bytes}B, B→A ${st.b_to_a_bytes}B, reordered=${st.reordered_segments}, open_gaps=${st.unresolved_gap_count}, overlap=${st.overlap_bytes}B)", .Fill, .Hug, st_text)
                                     v.button_styled("scp_${st.flow_id}", "Copy", st_tab, .CopyStream)
+                                    v.button_styled("sex_${st.flow_id}", "Save", st_tab, .ExportStreamRaw)
                                 }
                                 if st.a_to_b_preview.len() > 0 { v.text("sa_${st.flow_id}", "A→B: ${st.a_to_b_preview}", st_muted) }
                                 if st.b_to_a_preview.len() > 0 { v.text("sb_${st.flow_id}", "B→A: ${st.b_to_a_preview}", st_muted) }
@@ -451,10 +541,21 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                             let bad_tag = if qp.is_malformed { " [MALFORMED]" } else { "" }
                             v.text("qp_${qp.packet_id}", "[QUIC ${qp.version_hex}] pkt #${qp.packet_id}  ${qp.packet_type}  DCID=${qp.dcid_hex}  SCID=${qp.scid_hex}$bad_tag", st_text)
                         }
+                        for ac in s.report.arp_conflicts {
+                            v.text("arpc_${ac.conflict_packet_id}", "[ARP-CONFLICT] ${ac.ip}: ${ac.first_mac} (#${ac.first_packet_id}) -> ${ac.conflicting_mac} (#${ac.conflict_packet_id})", st_text)
+                        }
+                        for hi2 in 0..s.report.http2_frames.len() {
+                            if hi2 >= 20 { break }
+                            let hf = s.report.http2_frames[hi2]
+                            v.text("h2f_$hi2", "[H2] pkt #${hf.packet_id} ${hf.frame_type} sid=${hf.stream_id} len=${hf.length} flags=${hf.flags}", st_muted)
+                        }
                         for ts in s.report.tls_sessions {
                             let sni = if ts.sni.len() > 0 { ts.sni.clone() } else { ts.server.clone() }
                             let al = if ts.alert_count > 0 { " alert=${ts.last_alert_level}:${ts.last_alert_desc}" } else { "" }
                             v.text("ts_${ts.id}", "[TLS] Flow #${ts.flow_id}  SNI=$sni  offered=${ts.client_max_version}  neg=${ts.negotiated_version}  cipher=${ts.cipher_suite}  alpn=${ts.server_alpn}$al", st_text)
+                            if ts.ja3.len() > 0 || ts.ja3s.len() > 0 {
+                                v.text("tj_${ts.id}", "  [JA3] ${ts.ja3}   [JA3S] ${ts.ja3s}", st_muted)
+                            }
                             if ts.has_cert {
                                 v.text("tc_${ts.id}", "  [X.509] CN=${ts.cert_subject_cn}  Issuer=${ts.cert_issuer_cn}  SAN=${ts.cert_san_dns}  Valid=${ts.cert_not_before}..${ts.cert_not_after}  Chain=${ts.cert_chain_len}", st_muted)
                             }
@@ -494,6 +595,15 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                                     v.button_styled("dxp_${tx.id}", "R#${tx.response_packet_id}", st_tab_on, .JumpToPacket(tx.response_packet_id))
                                 }
                             }
+                            if tx.answers.len() > 0 {
+                                let ans_line = ""
+                                for ai in 0..tx.answers.len() {
+                                    if ai > 0 { ans_line.push(", ") }
+                                    let a = tx.answers[ai]
+                                    ans_line.push("${a.rtype}=${a.value} (${a.ttl_sec}s)")
+                                }
+                                v.text("dxa_${tx.id}", "  ↳ $ans_line", st_muted)
+                            }
                         }
                     }
                 }
@@ -531,8 +641,9 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
             v.scroll("hex_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
                 match s.byte_tab {
                     .Hex => {
-                        let hex_pt = if inspector_w < 430.0 { 6.2 } else if narrow { 7.0 } else { 7.6 }
-                        let hex_px = if inspector_w < 430.0 { 0.15 } else if narrow { 0.25 } else { 0.8 }
+                        let dens_off: f32 = if s.ui_prefs.compact_density { 0.5 } else { 0.0 }
+                        let hex_pt = (if inspector_w < 430.0 { 6.2 } else if narrow { 7.0 } else { 7.6 }) - dens_off
+                        let hex_px = if s.ui_prefs.compact_density { 0.1 } else if inspector_w < 430.0 { 0.15 } else if narrow { 0.25 } else { 0.8 }
                         let st_b0 = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
                         let st_b1 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
                         let st_b2 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
@@ -687,10 +798,11 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
     let tiny = vw < 840.0
     let st_root = v.style(ui.Style { bg: .Some(c_bg()), color: .Some(c_text()) })
     let st_bar = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, pad: ui.Insets.xy(10.0, 4.0) })
-    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: if tiny { 10.5 } else { 12.5 } } })
+    let acc = if s.ui_prefs.accent_amber { c_amber() } else { c_cyan() }
+    let st_title = v.style(ui.Style { color: .Some(acc), font: ui.Font { size_pt: if tiny { 10.5 } else { 12.5 } } })
     let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if tiny { 9.0 } else { 10.0 } }, text_trim: ui.TextTrim.Cap })
     let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(if compact { 4.5 } else { 7.0 }, if compact { 2.5 } else { 3.0 }), font: ui.Font { size_pt: if compact { 8.8 } else { 10.0 } } })
-    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(if compact { 4.5 } else { 7.0 }, if compact { 2.5 } else { 3.0 }), font: ui.Font { size_pt: if compact { 8.8 } else { 10.0 } } })
+    let st_tab_on = v.style(ui.Style { bg: .Some(acc.with_alpha(0.20)), border: .Some(acc), border_w: 1.0, color: .Some(acc), radius: 4.0, pad: ui.Insets.xy(if compact { 4.5 } else { 7.0 }, if compact { 2.5 } else { 3.0 }), font: ui.Font { size_pt: if compact { 8.8 } else { 10.0 } } })
 
     v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_root }) { mut v =>
         // Global keyboard navigation
@@ -701,6 +813,7 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.key(.Escape, ui.Mods {}, .ClearFilters)
         v.key(.Char { ch: 111u32 }, ui.Mods { ctrl: true }, .BrowseCapture)
         v.key(.Char { ch: 102u32 }, ui.Mods { ctrl: true }, .FocusFilter)
+        v.key(.Char { ch: 103u32 }, ui.Mods { ctrl: true }, .FocusGoto)
 
         v.col("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, gap: 3.0, style: st_bar }) { mut v =>
             v.row("tb_r1", ui.Box { w: .Fill, h: .Hug, gap: if compact { 2.0 } else { 4.0 }, align: .Center }) { mut v =>
@@ -897,7 +1010,7 @@ pub fn main() -> u8 {
                             s.status_msg = "Refreshed pktmon status (elevated: ${s.is_elevated})"
                         }
                         .StartPktmon => {
-                            let rc = argus_capture.pktmon_start(s.pktmon_etl_path, 0i32)
+                            let rc = argus_capture.pktmon_start(s.pktmon_etl_path, s.pktmon_snaplen)
                             if rc == 0i32 {
                                 s.pktmon_recording = true
                                 s.status_msg = "pktmon capture started -> ${s.pktmon_etl_path}"
@@ -1055,6 +1168,179 @@ pub fn main() -> u8 {
                                     std.sys.IoError { .. } => s.status_msg = "Failed to write filtered PCAP to $out_p"
                                 }
                             }
+                        }
+                        .ExportCsv => {
+                            if !s.has_capture {
+                                s.status_msg = "Load a capture before exporting CSV."
+                            } else if argus_capture.pick_save_export_file("argus_packets.csv") is .Some(out_p) {
+                                let csv = argus_core.report_to_csv(s.report, s.caches.filtered)
+                                try {
+                                    std.sys.write_text(out_p, csv)?
+                                    s.status_msg = "Exported CSV packet list to $out_p"
+                                } catch {
+                                    std.sys.IoError { .. } => s.status_msg = "Failed to write CSV to $out_p"
+                                }
+                            }
+                        }
+                        .ExportMarkdown => {
+                            if !s.has_capture {
+                                s.status_msg = "Load a capture before exporting Markdown."
+                            } else if argus_capture.pick_save_export_file("argus_report.md") is .Some(out_p) {
+                                let md = argus_core.report_to_markdown(s.report, format_notes_summary(s.packet_notes))
+                                try {
+                                    std.sys.write_text(out_p, md)?
+                                    s.status_msg = "Exported Markdown report to $out_p"
+                                } catch {
+                                    std.sys.IoError { .. } => s.status_msg = "Failed to write Markdown to $out_p"
+                                }
+                            }
+                        }
+                        .ExportHtml => {
+                            if !s.has_capture {
+                                s.status_msg = "Load a capture before exporting HTML."
+                            } else if argus_capture.pick_save_export_file("argus_report.html") is .Some(out_p) {
+                                let html = argus_core.report_to_html(s.report, format_notes_summary(s.packet_notes))
+                                try {
+                                    std.sys.write_text(out_p, html)?
+                                    s.status_msg = "Exported HTML report to $out_p"
+                                } catch {
+                                    std.sys.IoError { .. } => s.status_msg = "Failed to write HTML to $out_p"
+                                }
+                            }
+                        }
+                        .ExportStreamRaw => {
+                            if s.report.tcp_streams.len() == 0 {
+                                s.status_msg = "No TCP streams to export."
+                            } else if argus_capture.pick_save_export_file("argus_streams.txt") is .Some(out_p) {
+                                let txt = ""
+                                for st in s.report.tcp_streams {
+                                    txt.push("=== Flow #${st.flow_id}: ${st.endpoint_a} <-> ${st.endpoint_b} ===\n")
+                                    if st.a_to_b_preview.len() > 0 { txt.push("A->B: ${st.a_to_b_preview}\n") }
+                                    if st.b_to_a_preview.len() > 0 { txt.push("B->A: ${st.b_to_a_preview}\n") }
+                                }
+                                try {
+                                    std.sys.write_text(out_p, txt)?
+                                    s.status_msg = "Exported TCP stream previews to $out_p"
+                                } catch {
+                                    std.sys.IoError { .. } => s.status_msg = "Failed to write streams to $out_p"
+                                }
+                            }
+                        }
+                        .SetDiagSevFilter(lv) => s.diag_sev_filter = lv,
+                        .SetSearchQuery(q) => s.search_query = q,
+                        .RunPayloadSearch => {
+                            if !s.has_capture {
+                                s.status_msg = "Load a capture first."
+                            } else {
+                                let hits = argus_core.search_packet_payloads(s.capture_bytes, s.report.packets, s.search_query)
+                                if hits.len() == 0 {
+                                    s.status_msg = "No packets matched payload query '${s.search_query}'."
+                                } else {
+                                    let first_hit = hits[0]
+                                    let hit_count = hits.len()
+                                    s.caches.filtered = hits
+                                    s.packet_offset = 0
+                                    s.selected_packet = s.report.packets[first_hit].id
+                                    rebuild_inspector_cache(mut s)
+                                    s.status_msg = "Payload search matched $hit_count packet(s)."
+                                }
+                            }
+                        }
+                        .SetGotoInput(g) => s.goto_input = g,
+                        .GotoPacket => {
+                            let gt = s.goto_input.trim()
+                            let pid_opt: Option<u64> = try {
+                                .Some(std.num.parse_u64(gt)?)
+                            } catch {
+                                std.Malformed { .. } => .None
+                                std.Overflow { .. } => .None
+                            }
+                            if pid_opt is .Some(pid) {
+                                if pid > 0 && pid <= s.report.packets.len() {
+                                    s.selected_packet = pid
+                                    s.active_tab = .Analysis
+                                    ensure_selected_visible(mut s)
+                                    rebuild_inspector_cache(mut s)
+                                    s.status_msg = "Jumped to packet #$pid"
+                                } else {
+                                    s.status_msg = "Packet #$pid out of range (1..${s.report.packets.len()})."
+                                }
+                            } else {
+                                s.status_msg = "Enter a valid packet number."
+                            }
+                        }
+                        .FocusGoto => {
+                            s.active_tab = .Analysis
+                            let gid = ui.Id.child(ui.Id.child(ui.Id.child(ui.Id.child(ui.Id.root(), "root"), "main"), "sidebar"), "goto_in")
+                            cmds.focus(gid)
+                        }
+                        .ZoomSetStart => {
+                            if s.has_capture && s.selected_packet > 0 && s.selected_packet <= s.report.packets.len() {
+                                let ts = s.report.packets[s.selected_packet - 1].ts_ns
+                                s.zoom_start_ns = ts
+                                if !s.zoom_active || s.zoom_end_ns < ts {
+                                    s.zoom_end_ns = s.report.packets[s.report.packets.len() - 1].ts_ns
+                                }
+                                s.zoom_active = true
+                                s.packet_offset = 0
+                                rebuild_filter_cache(mut s)
+                                s.status_msg = "Timeline zoom start set at pkt #${s.selected_packet}."
+                            }
+                        }
+                        .ZoomSetEnd => {
+                            if s.has_capture && s.selected_packet > 0 && s.selected_packet <= s.report.packets.len() {
+                                let ts = s.report.packets[s.selected_packet - 1].ts_ns
+                                s.zoom_end_ns = ts
+                                if !s.zoom_active || s.zoom_start_ns > ts {
+                                    s.zoom_start_ns = s.report.packets[0].ts_ns
+                                }
+                                s.zoom_active = true
+                                s.packet_offset = 0
+                                rebuild_filter_cache(mut s)
+                                s.status_msg = "Timeline zoom end set at pkt #${s.selected_packet}."
+                            }
+                        }
+                        .ZoomReset => {
+                            s.zoom_active = false
+                            s.packet_offset = 0
+                            rebuild_filter_cache(mut s)
+                            s.status_msg = "Timeline zoom reset."
+                        }
+                        .TogglePaneMax(which) => s.pane_max = if s.pane_max == which { 0u8 } else { which },
+                        .SetNoteInput(nt) => s.note_input = nt,
+                        .SavePacketNote => {
+                            if s.has_capture && s.selected_packet > 0 {
+                                upsert_packet_note(mut s.packet_notes, s.selected_packet, s.note_input.clone())
+                                s.note_input = ""
+                                let _ok = save_packet_notes(s.report.manifest.capture_fingerprint_fnv1a64, s.packet_notes)
+                                s.status_msg = "Saved note on pkt #${s.selected_packet}."
+                            }
+                        }
+                        .DeletePacketNote(pid) => {
+                            remove_packet_note(mut s.packet_notes, pid)
+                            let _ok = save_packet_notes(s.report.manifest.capture_fingerprint_fnv1a64, s.packet_notes)
+                        }
+                        .CopyTurnMd(idx) => {
+                            if idx < s.ai_history.len() {
+                                let ok = argus_capture.copy_to_clipboard(s.ai_history[idx].markdown)
+                                s.status_msg = if ok { "Copied AI Turn ${idx + 1} Markdown." } else { "Clipboard copy failed." }
+                            }
+                        }
+                        .SetPktmonSnaplen(sz) => s.pktmon_snaplen = sz,
+                        .ToggleCompactDensity => {
+                            s.ui_prefs.compact_density = !s.ui_prefs.compact_density
+                            let _ok = save_ui_prefs(s.ui_prefs)
+                        }
+                        .ToggleAccentAmber => {
+                            s.ui_prefs.accent_amber = !s.ui_prefs.accent_amber
+                            let _ok = save_ui_prefs(s.ui_prefs)
+                        }
+                        .FilterByProtoName(nm) => {
+                            let low = nm.replace("TCP", "tcp").replace("UDP", "udp").replace("DNS", "dns").replace("TLS", "tls").replace("HTTP", "http").replace("WS", "ws").replace("DHCP", "dhcp").replace("QUIC", "quic").replace("ARP", "arp")
+                            s.filter_text = "proto == $low"
+                            s.packet_offset = 0
+                            s.active_tab = .Analysis
+                            rebuild_filter_cache(mut s)
                         }
                         .JumpToPacket(pid) => {
                             if pid > 0 && pid <= s.report.packets.len() {
@@ -1257,7 +1543,7 @@ pub fn main() -> u8 {
                                 }
                                 let p = argus_ai.provider_from_slug(s.ai_config.active_provider)
                                 let redact = s.ai_config.redact_cloud && !argus_ai.provider_is_local(p)
-                                match argus_ai.ask_question_async(s.ai_config, s.ai_secrets, p, s.report, s.ai_question, redact) {
+                                match argus_ai.ask_question_with_history_async(s.ai_config, s.ai_secrets, p, s.report, s.ai_question, s.ai_history, redact) {
                                     .Ok(h) => {
                                         s.ai_error = ""
                                         s.ai_last_meta = "${h.provider_name} / ${h.model} (${h.label})"

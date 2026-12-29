@@ -39,9 +39,11 @@ pub fn analyze_capture_with_keylog(data: [u8], keylog_text: str) -> AnalysisRepo
         []
     }
     let http_txns = analyze_http_transactions(data, packets, tracked.packet_flow_ids)
+    let http2_frames = analyze_http2_frames(data, packets, tracked.packet_flow_ids)
     let ws_sessions = analyze_websocket_sessions(data, mut packets, tracked.packet_flow_ids)
     let dhcp_txns = analyze_dhcp_transactions(data, packets, tracked.packet_flow_ids)
     let quic_packets = analyze_quic_packets(data, mut packets, tracked.packet_flow_ids)
+    let arp_conflicts = detect_arp_conflicts(data, packets)
     let reassembled_frags = reassemble_ip_fragments(packets)
     let tcp_streams = reassemble_tcp_streams(data, packets, tracked.flows, tracked.packet_flow_ids)
     let manifest = build_replay_manifest(
@@ -54,7 +56,7 @@ pub fn analyze_capture_with_keylog(data: [u8], keylog_text: str) -> AnalysisRepo
         keylog_text.len() > 0,
         decrypted,
     )
-    let findings = run_rules(packets, tracked, dns_txns, tls_sessions, http_txns, ws_sessions, dhcp_txns, quic_packets, tcp_streams)
+    let findings = run_rules(packets, tracked, dns_txns, tls_sessions, http_txns, ws_sessions, dhcp_txns, quic_packets, arp_conflicts, tcp_streams)
     let chains = build_causal_chains(packets, tracked.flows, dns_txns, tls_sessions, http_txns, tcp_streams)
     AnalysisReport {
         engine_version: engine_version(),
@@ -70,6 +72,8 @@ pub fn analyze_capture_with_keylog(data: [u8], keylog_text: str) -> AnalysisRepo
         ws_sessions: ws_sessions,
         dhcp_transactions: dhcp_txns,
         quic_packets: quic_packets,
+        http2_frames: http2_frames,
+        arp_conflicts: arp_conflicts,
         reassembled_fragments: reassembled_frags,
         tcp_streams: tcp_streams,
         findings: findings,

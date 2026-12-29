@@ -73,6 +73,13 @@ pub struct PacketRecord {
     pub tcp_has_win_scale: bool = false
     pub tcp_sack_permitted: bool = false
     pub tcp_sack_blocks: u8 = 0u8
+    pub eth_src_mac: str = ""
+    pub eth_dst_mac: str = ""
+    pub vlan_id: u16 = 0u16
+    pub ipv4_ttl: u8 = 0u8
+    pub ipv4_df: bool = false
+    pub ipv4_dscp: u8 = 0u8
+    pub bad_ip_checksum: bool = false
     pub payload_len: u64
     pub has_l2_span: bool
     pub l2_span: ByteSpan
@@ -112,6 +119,14 @@ pub struct FlowSummary {
     pub sack_blocks: u64 = 0
 }
 
+/// Decoded DNS answer resource record summary (A / AAAA / CNAME).
+@derive(Eq, std.Json)
+pub struct DnsAnswer {
+    pub rtype: str
+    pub ttl_sec: u32
+    pub value: str
+}
+
 /// Correlated DNS query/response transaction with deterministic latency measurement.
 @derive(Eq, std.Json)
 pub struct DnsTransaction {
@@ -125,6 +140,9 @@ pub struct DnsTransaction {
     pub has_response: bool
     pub rcode: str
     pub answer_count: u16
+    pub answers: Vec<DnsAnswer> = []
+    pub min_ttl_sec: u32 = 0u32
+    pub has_low_ttl: bool = false
     pub query_packet_id: u64
     pub response_packet_id: u64
     pub query_span: ByteSpan
@@ -175,6 +193,8 @@ pub struct TlsSession {
     pub last_alert_span: ByteSpan
     pub app_data_packets: u64
     pub parse_warning: str
+    pub ja3: str = ""
+    pub ja3s: str = ""
 }
 
 /// Decrypted TLS 1.3 record produced when an NSS `SSLKEYLOGFILE` is supplied.
@@ -326,6 +346,8 @@ pub struct AnalysisReport {
     pub ws_sessions: Vec<WsSession>
     pub dhcp_transactions: Vec<DhcpTransaction>
     pub quic_packets: Vec<QuicPacketRecord> = []
+    pub http2_frames: Vec<Http2Frame> = []
+    pub arp_conflicts: Vec<ArpConflict> = []
     pub reassembled_fragments: Vec<ReassembledDatagram> = []
     pub tcp_streams: Vec<TcpStreamSummary>
     pub findings: Vec<Finding>

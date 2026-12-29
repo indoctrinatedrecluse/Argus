@@ -33,16 +33,34 @@ priv fn draw_topo_with_labels(
         v.canvas_static("${key_prefix}_cv", ui.Size { w: w, h: h }) { mut c =>
             paint_topology_layout(mut c, layout)
         }
-        // Real host IP (+ role hint on full view) overlays anchored at computed node coordinates.
+        // Real host IP (+ role hint on full view) overlays with deterministic collision-free placement.
         for i in 0..layout.nodes.len() {
             let nd = layout.nodes[i]
             let ip = layout.node_ips[i]
             let role = layout.node_roles[i]
             let tag = if !is_compact && role.len() > 0 { "$ip ($role)" } else { ip.clone() }
             let est_w = tag.len().to_f32() * 5.0 + 10.0
-            let left = if nd.x > est_w * 0.5 { nd.x - est_w * 0.5 } else { 2.0 }
+            let left = if i == 0u64 {
+                // Place hub label cleanly to the right or left so it never collides with 12-o'clock / 6-o'clock ring nodes.
+                let r_left = nd.x + nd.radius + 6.0
+                if r_left + est_w + 2.0 <= w { r_left } else { if nd.x > est_w + nd.radius + 6.0 { nd.x - nd.radius - est_w - 6.0 } else { 2.0 } }
+            } else if nd.x > est_w * 0.5 {
+                nd.x - est_w * 0.5
+            } else {
+                2.0
+            }
             let clamped_left = if left + est_w > w { (if w > est_w + 2.0 { w - est_w - 2.0 } else { 0.0 }) } else { left }
-            let top = if nd.y + nd.radius + 2.0 + 16.0 < h { nd.y + nd.radius + 2.0 } else { (if nd.y > 20.0 { nd.y - nd.radius - 18.0 } else { 2.0 }) }
+            let top = if i == 0u64 {
+                // Center hub label sits just below center-line beside its ring (clear of top/bottom nodes).
+                let c_top = nd.y + 4.0
+                if c_top + 16.0 < h { c_top } else { if h > 18.0 { h - 18.0 } else { 0.0 } }
+            } else if i == 1u64 || nd.y < h * 0.44 {
+                if nd.y > nd.radius + 20.0 { nd.y - nd.radius - 18.0 } else { 2.0 }
+            } else if nd.y + nd.radius + 18.0 < h {
+                nd.y + nd.radius + 3.0
+            } else {
+                if nd.y > nd.radius + 18.0 { nd.y - nd.radius - 18.0 } else { 2.0 }
+            }
             v.col("${key_prefix}_np_$i", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: clamped_left, top: top, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
                 v.button_styled(
                     "${key_prefix}_nb_$i",

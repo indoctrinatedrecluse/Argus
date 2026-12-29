@@ -99,6 +99,27 @@ priv fn peek_tls_info(data: [u8], start: u64, end: u64) -> str {
     "$ver $kind"
 }
 
+priv fn ipv4_header_checksum_bad(data: [u8], start: u64, ihl: u64) -> bool {
+    if ihl < 20 || start + ihl > data.len() {
+        return false
+    }
+    let stored = read_u16_be(data, start + 10)
+    // Skip zero checksum (common with NIC TX offload) to avoid false positives.
+    if stored == 0u16 {
+        return false
+    }
+    let sum: u32 = 0u32
+    let i: u64 = 0
+    while i + 1 < ihl {
+        sum = sum + read_u16_be(data, start + i).to_u32()
+        i = i + 2
+    }
+    while (sum >> 16) != 0u32 {
+        sum = (sum & 0xffffu32) + (sum >> 16)
+    }
+    sum != 0xffffu32
+}
+
 /// Read-only inspection of HTTP/1.x first line.
 priv fn peek_http_info(data: [u8], start: u64, end: u64) -> str {
     let avail = end - start
@@ -181,6 +202,8 @@ pub fn dissect_packet(data: [u8], linktype: u32, raw: RawPacket) -> PacketRecord
             return rec
         }
         l3_start = raw.data_start + 14
+        rec.eth_dst_mac = fmt_mac(data, raw.data_start)
+        rec.eth_src_mac = fmt_mac(data, raw.data_start + 6)
         ethertype = read_u16_be(data, raw.data_start + 12)
         // Handle up to two 802.1Q / 802.1ad QinQ VLAN tags (0x8100, 0x88a8).
         let vlan_hops: u64 = 0
@@ -190,6 +213,9 @@ pub fn dissect_packet(data: [u8], linktype: u32, raw: RawPacket) -> PacketRecord
                 rec.is_malformed = true
                 rec.error_note = "vlan tag truncated"
                 return rec
+            }
+            if rec.vlan_id == 0u16 {
+                rec.vlan_id = read_u16_be(data, l3_start) & 0x0fffu16
             }
             ethertype = read_u16_be(data, l3_start + 2)
             l3_start = l3_start + 4
@@ -320,11 +346,15 @@ pub fn dissect_packet(data: [u8], linktype: u32, raw: RawPacket) -> PacketRecord
             l3_payload_end = l3_start + total_len
         }
         l4_proto = data[l3_start + 9]
+        rec.ipv4_dscp = (data[l3_start + 1] >> 2) & 0x3fu8
+        rec.ipv4_ttl = data[l3_start + 8]
         rec.ip_id = read_u16_be(data, l3_start + 4)
         let frag_field = read_u16_be(data, l3_start + 6)
+        rec.ipv4_df = (frag_field & 0x4000u16) != 0u16
         rec.ip_more_fragments = (frag_field & 0x2000u16) != 0u16
         rec.ip_frag_offset = (frag_field & 0x1fffu16) * 8u16
         rec.is_fragment = rec.ip_more_fragments || rec.ip_frag_offset > 0u16
+        rec.bad_ip_checksum = ipv4_header_checksum_bad(data, l3_start, ihl)
         rec.src_ip = fmt_ipv4(data, l3_start + 12)
         rec.dst_ip = fmt_ipv4(data, l3_start + 16)
         l4_start = l3_start + ihl
@@ -499,6 +529,14 @@ pub fn dissect_packet(data: [u8], linktype: u32, raw: RawPacket) -> PacketRecord
                 rec.app_proto = "TLS"
             } else if rec.src_port == 80u16 || rec.dst_port == 80u16 {
                 rec.app_proto = "HTTP"
+            } else if rec.src_port == 22u16 || rec.dst_port == 22u16 {
+                rec.app_proto = "SSH"
+                if rec.has_payload_span && rec.payload_len >= 4 {
+                    let head = std.text.from_utf8_lossy(data[rec.payload_span.start..rec.payload_span.start + (if rec.payload_len < 48 { rec.payload_len } else { 48 })])
+                    if head.starts_with("SSH-") {
+                        rec.info = head.trim()
+                    }
+                }
             }
         }
         if rec.info.len() == 0 {
@@ -528,6 +566,12 @@ pub fn dissect_packet(data: [u8], linktype: u32, raw: RawPacket) -> PacketRecord
         }
         if rec.src_port == 53u16 || rec.dst_port == 53u16 {
             rec.app_proto = "DNS"
+        } else if rec.src_port == 5353u16 || rec.dst_port == 5353u16 {
+            rec.app_proto = "mDNS"
+        } else if rec.src_port == 123u16 || rec.dst_port == 123u16 {
+            rec.app_proto = "NTP"
+        } else if rec.src_port == 1900u16 || rec.dst_port == 1900u16 {
+            rec.app_proto = "SSDP"
         } else if rec.src_port == 67u16 || rec.dst_port == 67u16 || rec.src_port == 68u16 || rec.dst_port == 68u16 {
             rec.app_proto = "DHCP"
         } else if rec.src_port == 443u16 || rec.dst_port == 443u16 {

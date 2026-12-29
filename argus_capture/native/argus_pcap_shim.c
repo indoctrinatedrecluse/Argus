@@ -487,6 +487,35 @@ int64_t argus_save_pcap_dialog(uint8_t *buf, uint64_t cap) {
     return wide_to_utf8_buf(file_buf, buf, cap);
 }
 
+int64_t argus_save_any_dialog(const uint8_t *default_name, uint64_t name_len, uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0) {
+        return -1;
+    }
+    wchar_t file_buf[4096];
+    file_buf[0] = L'\0';
+    if (default_name && name_len > 0 && name_len < 512) {
+        MultiByteToWideChar(CP_UTF8, 0, (const char *)default_name, (int)name_len, file_buf, 511);
+        file_buf[511] = L'\0';
+    } else {
+        wcscpy(file_buf, L"argus_export.txt");
+    }
+
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = GetForegroundWindow();
+    ofn.lpstrFilter = L"All Supported (*.csv;*.md;*.html;*.txt)\0*.csv;*.md;*.html;*.txt\0CSV (*.csv)\0*.csv\0Markdown (*.md)\0*.md\0HTML (*.html)\0*.html\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = (DWORD)(sizeof(file_buf) / sizeof(file_buf[0]));
+    ofn.lpstrTitle = L"Export ARGUS Output";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (!GetSaveFileNameW(&ofn)) {
+        return 0;
+    }
+    return wide_to_utf8_buf(file_buf, buf, cap);
+}
+
 int32_t argus_copy_clipboard(const uint8_t *text, uint64_t len) {
     if (!text) {
         return -1;
@@ -574,6 +603,7 @@ int32_t argus_pktmon_etl2pcap(const uint8_t *etl_path, uint64_t etl_len, const u
 int64_t argus_open_file_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
 int64_t argus_save_file_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
 int64_t argus_save_pcap_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
+int64_t argus_save_any_dialog(const uint8_t *default_name, uint64_t name_len, uint8_t *buf, uint64_t cap) { (void)default_name; (void)name_len; (void)buf; (void)cap; return 0; }
 int32_t argus_copy_clipboard(const uint8_t *text, uint64_t len) { (void)text; (void)len; return -10; }
 int32_t argus_relaunch_elevated(void) { return -10; }
 int32_t argus_system_dpi(void) { return 96; }

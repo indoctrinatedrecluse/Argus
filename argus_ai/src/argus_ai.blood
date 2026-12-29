@@ -172,7 +172,14 @@ priv fn finalize_http_response(pname: str, model: str, status: i32, out_buf: [u8
     }
 }
 
-priv fn encode_chat_request(cfg: AiConfigFile, sec: AiSecrets, provider: ProviderId, user_prompt: str, stream: bool) -> (bool, str, str, str, Vec<u8>, Vec<u8>, Vec<u8>) {
+priv fn encode_chat_request_with_history(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    user_prompt: str,
+    history: [AiHistoryEntry],
+    stream: bool,
+) -> (bool, str, str, str, Vec<u8>, Vec<u8>, Vec<u8>) {
     let pcfg = get_provider_config(cfg, provider)
     let pname = provider_display_name(provider)
     let key = get_provider_key(sec, provider)
@@ -182,12 +189,25 @@ priv fn encode_chat_request(cfg: AiConfigFile, sec: AiSecrets, provider: Provide
         return (false, pname, pcfg.model, "No API key configured for $pname. Add it in Settings or set $env_hint.", [], [], [])
     }
 
+    let msgs: Vec<ChatMsg> = [ChatMsg { role: "system", content: system_prompt_markdown() }]
+    // Include up to the last 3 completed turns so follow-up questions keep real conversation memory.
+    let h_start: u64 = if history.len() > 3 { history.len() - 3 } else { 0 }
+    for hi in h_start..history.len() {
+        let he = history[hi]
+        let prev_md = if he.markdown.len() > 2400 {
+            let cut = he.markdown.floor_char_boundary(2400)
+            "${he.markdown[0..cut]}\n...(truncated)"
+        } else {
+            he.markdown.clone()
+        }
+        msgs.push(ChatMsg { role: "user", content: "[Previous turn: ${he.label}]" })
+        msgs.push(ChatMsg { role: "assistant", content: prev_md })
+    }
+    msgs.push(ChatMsg { role: "user", content: user_prompt.clone() })
+
     let req = ChatReq {
         model: pcfg.model.clone(),
-        messages: [
-            ChatMsg { role: "system", content: system_prompt_markdown() },
-            ChatMsg { role: "user", content: user_prompt.clone() },
-        ],
+        messages: msgs,
         stream: stream,
     }
     let body_bytes = std.bytes.of_str(std.json.encode(req))
@@ -201,17 +221,21 @@ priv fn encode_chat_request(cfg: AiConfigFile, sec: AiSecrets, provider: Provide
     (true, pname, pcfg.model, "", url_bytes, auth_bytes, body_bytes)
 }
 
-/// Start a background OpenAI-compatible `/chat/completions` POST on a worker thread.
-/// Uses SSE token streaming when `cfg.stream_responses` is true.
-pub fn start_chat_async(
+priv fn encode_chat_request(cfg: AiConfigFile, sec: AiSecrets, provider: ProviderId, user_prompt: str, stream: bool) -> (bool, str, str, str, Vec<u8>, Vec<u8>, Vec<u8>) {
+    encode_chat_request_with_history(cfg, sec, provider, user_prompt, [], stream)
+}
+
+/// Start a background OpenAI-compatible `/chat/completions` POST with multi-turn history memory.
+pub fn start_chat_with_history_async(
     cfg: AiConfigFile,
     sec: AiSecrets,
     provider: ProviderId,
     user_prompt: str,
+    history: [AiHistoryEntry],
     label: str,
 ) -> std.Result<AiJobHandle, str> needs { AiNative } {
     let stream = cfg.stream_responses
-    let (ok, pname, model, err, url_bytes, auth_bytes, body_bytes) = encode_chat_request(cfg, sec, provider, user_prompt, stream)
+    let (ok, pname, model, err, url_bytes, auth_bytes, body_bytes) = encode_chat_request_with_history(cfg, sec, provider, user_prompt, history, stream)
     if !ok {
         return .Err(err)
     }
@@ -235,6 +259,18 @@ pub fn start_chat_async(
         return .Err("Failed to start background HTTP worker thread for $pname.")
     }
     .Ok(AiJobHandle { id: job_id, provider_name: pname, model: model, label: label.clone(), streaming: stream })
+}
+
+/// Start a background OpenAI-compatible `/chat/completions` POST on a worker thread.
+/// Uses SSE token streaming when `cfg.stream_responses` is true.
+pub fn start_chat_async(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    user_prompt: str,
+    label: str,
+) -> std.Result<AiJobHandle, str> needs { AiNative } {
+    start_chat_with_history_async(cfg, sec, provider, user_prompt, [], label)
 }
 
 /// Non-blocking poll of an in-flight background AI request (yields partial Markdown when streaming).
@@ -365,6 +401,23 @@ pub fn explain_finding_async(
     }
 }
 
+/// Start a background Q&A job with true multi-turn conversation memory (last 3 turns).
+pub fn ask_question_with_history_async(
+    cfg: AiConfigFile,
+    sec: AiSecrets,
+    provider: ProviderId,
+    report: argus_core.AnalysisReport,
+    question: str,
+    history: [AiHistoryEntry],
+    redact: bool,
+) -> std.Result<AiJobHandle, str> needs { AiNative } {
+    if question_prompt(report, question, redact) is .Some(p) {
+        start_chat_with_history_async(cfg, sec, provider, p, history, question.trim())
+    } else {
+        .Err("Enter a question first.")
+    }
+}
+
 /// Start a background Q&A job.
 pub fn ask_question_async(
     cfg: AiConfigFile,
@@ -374,11 +427,7 @@ pub fn ask_question_async(
     question: str,
     redact: bool,
 ) -> std.Result<AiJobHandle, str> needs { AiNative } {
-    if question_prompt(report, question, redact) is .Some(p) {
-        start_chat_async(cfg, sec, provider, p, "Q&A")
-    } else {
-        .Err("Enter a question first.")
-    }
+    ask_question_with_history_async(cfg, sec, provider, report, question, [], redact)
 }
 
 /// Ask the configured LLM to explain the entire capture strictly from deterministic evidence.

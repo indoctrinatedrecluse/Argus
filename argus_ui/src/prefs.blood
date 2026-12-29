@@ -12,6 +12,8 @@ pub struct SavedFilter {
 pub struct UiPrefs {
     pub recent_captures: Vec<str> = []
     pub saved_filters: Vec<SavedFilter> = []
+    pub compact_density: bool = false
+    pub accent_amber: bool = false
 }
 
 pub fn default_ui_prefs() -> UiPrefs {

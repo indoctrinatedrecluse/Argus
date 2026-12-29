@@ -8,6 +8,9 @@ priv struct DnsHeaderInfo {
     ancount: u16
     qname: str
     qtype: str
+    answers: Vec<DnsAnswer>
+    min_ttl_sec: u32
+    has_low_ttl: bool
     is_malformed: bool
     note: str
 }
@@ -117,7 +120,7 @@ priv fn parse_dns_message(data: [u8], span: ByteSpan, is_tcp: bool) -> DnsHeader
         if msg_end - msg_start < 2 {
             return DnsHeaderInfo {
                 tx_id: 0, is_response: false, rcode: "", qdcount: 0, ancount: 0,
-                qname: "", qtype: "", is_malformed: true, note: "tcp dns length prefix truncated",
+                qname: "", qtype: "", answers: [], min_ttl_sec: 0u32, has_low_ttl: false, is_malformed: true, note: "tcp dns length prefix truncated",
             }
         }
         let tcp_dns_len = read_u16_be(data, msg_start).to_u64()
@@ -130,7 +133,7 @@ priv fn parse_dns_message(data: [u8], span: ByteSpan, is_tcp: bool) -> DnsHeader
     if msg_end - msg_start < 12 {
         return DnsHeaderInfo {
             tx_id: 0, is_response: false, rcode: "", qdcount: 0, ancount: 0,
-            qname: "", qtype: "", is_malformed: true, note: "dns header truncated",
+            qname: "", qtype: "", answers: [], min_ttl_sec: 0u32, has_low_ttl: false, is_malformed: true, note: "dns header truncated",
         }
     }
 
@@ -147,7 +150,7 @@ priv fn parse_dns_message(data: [u8], span: ByteSpan, is_tcp: bool) -> DnsHeader
         return DnsHeaderInfo {
             tx_id: tx_id, is_response: is_response, rcode: rcode,
             qdcount: qdcount, ancount: ancount, qname: "", qtype: "",
-            is_malformed: false, note: "",
+            answers: [], min_ttl_sec: 0u32, has_low_ttl: false, is_malformed: false, note: "",
         }
     }
 
@@ -156,20 +159,58 @@ priv fn parse_dns_message(data: [u8], span: ByteSpan, is_tcp: bool) -> DnsHeader
         return DnsHeaderInfo {
             tx_id: tx_id, is_response: is_response, rcode: rcode,
             qdcount: qdcount, ancount: ancount, qname: qname, qtype: "",
-            is_malformed: true, note: note,
+            answers: [], min_ttl_sec: 0u32, has_low_ttl: false, is_malformed: true, note: note,
         }
     }
     if after_pos + 4 > msg_end {
         return DnsHeaderInfo {
             tx_id: tx_id, is_response: is_response, rcode: rcode,
             qdcount: qdcount, ancount: ancount, qname: qname, qtype: "",
-            is_malformed: true, note: "dns question qtype/qclass truncated",
+            answers: [], min_ttl_sec: 0u32, has_low_ttl: false, is_malformed: true, note: "dns question qtype/qclass truncated",
         }
     }
     let qt = qtype_name(read_u16_be(data, after_pos))
+    let answers: Vec<DnsAnswer> = []
+    let min_ttl: u32 = 0u32
+    let has_ttl = false
+    if is_response && ancount > 0u16 {
+        let rr_pos = after_pos + 4
+        let rr_cap = if ancount.to_u64() < 16 { ancount.to_u64() } else { 16 }
+        for _ in 0..rr_cap {
+            if rr_pos >= msg_end { break }
+            let (_, name_end, nbad, _) = decode_qname(data, msg_start, msg_end, rr_pos - msg_start)
+            if nbad || name_end + 10 > msg_end { break }
+            let rtype_u = read_u16_be(data, name_end)
+            let ttl = read_u32_be(data, name_end + 4)
+            let rdlen = read_u16_be(data, name_end + 8).to_u64()
+            let rdata_start = name_end + 10
+            if rdata_start + rdlen > msg_end { break }
+            if !has_ttl || ttl < min_ttl {
+                min_ttl = ttl
+                has_ttl = true
+            }
+            let rtype_s = qtype_name(rtype_u)
+            let val_s = if rtype_u == 1u16 && rdlen == 4 {
+                fmt_ipv4(data, rdata_start)
+            } else if rtype_u == 28u16 && rdlen == 16 {
+                fmt_ipv6(data, rdata_start)
+            } else if rtype_u == 5u16 {
+                let (cn, _, cbad, _) = decode_qname(data, msg_start, msg_end, rdata_start - msg_start)
+                if !cbad { cn } else { "" }
+            } else {
+                ""
+            }
+            if val_s.len() > 0 {
+                answers.push(DnsAnswer { rtype: rtype_s, ttl_sec: ttl, value: val_s })
+            }
+            rr_pos = rdata_start + rdlen
+        }
+    }
+    let low_ttl = has_ttl && min_ttl > 0u32 && min_ttl < 60u32
     DnsHeaderInfo {
         tx_id: tx_id, is_response: is_response, rcode: rcode,
         qdcount: qdcount, ancount: ancount, qname: qname, qtype: qt,
+        answers: answers, min_ttl_sec: min_ttl, has_low_ttl: low_ttl,
         is_malformed: false, note: edns_note,
     }
 }
@@ -231,6 +272,9 @@ pub fn correlate_dns(
                 txns[tidx].has_response = true
                 txns[tidx].rcode = info.rcode
                 txns[tidx].answer_count = info.ancount
+                txns[tidx].answers = info.answers
+                txns[tidx].min_ttl_sec = info.min_ttl_sec
+                txns[tidx].has_low_ttl = info.has_low_ttl
                 txns[tidx].response_packet_id = pkt.id
                 txns[tidx].response_span = pkt.payload_span
                 txns[tidx].latency_us = lat_us
@@ -254,6 +298,9 @@ pub fn correlate_dns(
                     has_response: true,
                     rcode: info.rcode,
                     answer_count: info.ancount,
+                    answers: info.answers,
+                    min_ttl_sec: info.min_ttl_sec,
+                    has_low_ttl: info.has_low_ttl,
                     query_packet_id: 0,
                     response_packet_id: pkt.id,
                     query_span: ByteSpan { start: pkt.payload_span.start, end: pkt.payload_span.start },

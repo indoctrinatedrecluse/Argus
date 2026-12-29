@@ -10,6 +10,7 @@ Package {
             "argus_open_file_dialog",
             "argus_save_file_dialog",
             "argus_save_pcap_dialog",
+            "argus_save_any_dialog",
             "argus_copy_clipboard",
             "argus_relaunch_elevated",
             "argus_system_dpi",

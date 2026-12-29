@@ -88,7 +88,13 @@ pub fn draw_capture_tab(s: AppState, mut v: ui.View<Msg>) {
                 v.text("pm_hdr", "WINDOWS BUILT-IN LIVE CAPTURE (pktmon — No Npcap Required)", st_title)
                 v.button_styled("pm_ref", "Refresh Status", st_btn, .RefreshPktmon)
             }
-            v.text("pm_meta", "pktmon.exe available: ${s.pktmon_available}  •  Elevated (Admin): ${s.is_elevated}  •  Recording: ${s.pktmon_recording}", st_text)
+            v.text("pm_meta", "pktmon.exe available: ${s.pktmon_available}  •  Elevated (Admin): ${s.is_elevated}  •  Recording: ${s.pktmon_recording}  •  Snaplen: ${if s.pktmon_snaplen == 0i32 { "Full" } else { "${s.pktmon_snaplen}B" }}", st_text)
+            v.row("pm_prof_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text("pm_pr_l", "Profile:", st_muted)
+                v.button_styled("pm_p0", if compact { "Full" } else { "Full Packets" }, st_btn, .SetPktmonSnaplen(0i32))
+                v.button_styled("pm_p128", if compact { "128B" } else { "Headers (128B)" }, st_btn, .SetPktmonSnaplen(128i32))
+                v.button_styled("pm_p256", if compact { "256B" } else { "Compact (256B)" }, st_btn, .SetPktmonSnaplen(256i32))
+            }
             v.row("pm_path_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                 v.field("pm_out_in", "Output .pcapng", s.pktmon_out_path, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st_field }, { move p => .SetPktmonOutPath(p) })
                 if !s.pktmon_recording {
@@ -288,7 +294,8 @@ pub fn draw_protocols_tab(s: AppState, proto_stats: [argus_core.ProtocolStat], m
                 let pct_f = ps.pct_x10.to_f32() / 10.0
                 let pcol = proto_color(ps.name)
                 v.col("ps_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st_card }) { mut v =>
-                    v.text("ps_l_$i", "${ps.name}   —   ${ps.packets} packets   •   ${fmt_bytes(ps.bytes)}   •   ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}%", st_text)
+                    v.on_click(.FilterByProtoName(ps.name.clone()))
+                    v.text("ps_l_$i", "${ps.name}   —   ${ps.packets} packets   •   ${fmt_bytes(ps.bytes)}   •   ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}%  (click to filter)", st_text)
                     v.canvas_static("ps_bar_$i", ui.Size { w: content_w, h: 12.0 }) { mut c =>
                         let bw = c.bounds.w - 8.0
                         c.line(ui.canvas.Pt.new(4.0, 6.0), ui.canvas.Pt.new(4.0 + bw, 6.0), ui.canvas.StrokeStyle { width: 8.0, ink: c_border() })
@@ -504,17 +511,21 @@ pub fn draw_diff_tab(s: AppState, mut v: ui.View<Msg>) {
                     v.text("df_fp", "A: ${d.fingerprint_a} (${d.packets_a} pkts, ${d.flows_a} flows, ${fmt_bytes(d.bytes_a)})   |   B: ${d.fingerprint_b} (${d.packets_b} pkts, ${d.flows_b} flows, ${fmt_bytes(d.bytes_b)})", st_muted)
                 }
                 if d.hosts_added.len() > 0 || d.hosts_removed.len() > 0 {
+                    let st_add = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 11.0, tabular_digits: true } })
+                    let st_rem = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 11.0, tabular_digits: true } })
                     v.col("df_hosts", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
                         v.text("dh_t", "Host Changes", st_title)
-                        for i in 0..d.hosts_added.len() { v.text("dha_$i", "+ ${d.hosts_added[i]}", st_text) }
-                        for i in 0..d.hosts_removed.len() { v.text("dhr_$i", "- ${d.hosts_removed[i]}", st_muted) }
+                        for i in 0..d.hosts_added.len() { v.text("dha_$i", "+ ${d.hosts_added[i]}", st_add) }
+                        for i in 0..d.hosts_removed.len() { v.text("dhr_$i", "- ${d.hosts_removed[i]}", st_rem) }
                     }
                 }
                 if d.rules_added.len() > 0 || d.rules_removed.len() > 0 {
+                    let st_add = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 11.0, tabular_digits: true } })
+                    let st_rem = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 11.0, tabular_digits: true } })
                     v.col("df_rules", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
                         v.text("dr_t", "Rule Type Changes", st_title)
-                        for i in 0..d.rules_added.len() { v.text("dra_$i", "+ ${d.rules_added[i]}", st_text) }
-                        for i in 0..d.rules_removed.len() { v.text("drr_$i", "- ${d.rules_removed[i]}", st_muted) }
+                        for i in 0..d.rules_added.len() { v.text("dra_$i", "+ ${d.rules_added[i]}", st_add) }
+                        for i in 0..d.rules_removed.len() { v.text("drr_$i", "- ${d.rules_removed[i]}", st_rem) }
                     }
                 }
                 if d.tls_changes.len() > 0 {
@@ -554,9 +565,24 @@ pub fn draw_reports_tab(s: AppState, mut v: ui.View<Msg>) {
     let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
 
     v.col("rep_tab", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
-        v.row("rp_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
-            v.text_box("rp_hdr", if narrow { "JSON REPORT" } else { "DETERMINISTIC JSON REPORT" }, .Fill, .Hug, st_title)
-            v.button_styled("rp_exp", if narrow { "Export JSON..." } else { "Export JSON Report..." }, st_btn, .ExportReport)
+        if !narrow {
+            v.row("rp_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                v.text_box("rp_hdr", "DETERMINISTIC FORENSIC REPORTS", .Fill, .Hug, st_title)
+                v.button_styled("rp_exp", "JSON...", st_btn, .ExportReport)
+                v.button_styled("rp_csv", "CSV...", st_btn, .ExportCsv)
+                v.button_styled("rp_md", "Markdown...", st_btn, .ExportMarkdown)
+                v.button_styled("rp_html", "HTML...", st_btn, .ExportHtml)
+            }
+        } else {
+            v.col("rp_hdr_col", ui.Box { w: .Fill, h: .Hug, gap: 5.0 }) { mut v =>
+                v.text("rp_hdr", "FORENSIC REPORTS", st_title)
+                v.row("rp_hdr_btns", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                    v.button_styled("rp_exp", "JSON", st_btn, .ExportReport)
+                    v.button_styled("rp_csv", "CSV", st_btn, .ExportCsv)
+                    v.button_styled("rp_md", "MD", st_btn, .ExportMarkdown)
+                    v.button_styled("rp_html", "HTML", st_btn, .ExportHtml)
+                }
+            }
         }
         if s.status_msg.len() > 0 {
             v.text("rp_st", s.status_msg, st_muted)

@@ -8,6 +8,7 @@ extern service NativePcap {
     fn open_file_dialog(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_open_file_dialog"
     fn save_file_dialog(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_save_file_dialog"
     fn save_pcap_dialog(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_save_pcap_dialog"
+    fn save_any_dialog(@ptr default_name: [u8], name_len: u64, @ptr mut buf: [u8], cap: u64) -> i64 = "argus_save_any_dialog"
     fn copy_clipboard(@ptr text: [u8], len: u64) -> i32 = "argus_copy_clipboard"
     fn relaunch_elevated() -> i32 = "argus_relaunch_elevated"
     fn system_dpi() -> i32 = "argus_system_dpi"
@@ -165,6 +166,19 @@ pub fn pick_save_report_file() -> Option<str> needs { NativePcap } {
 pub fn pick_save_pcap_file() -> Option<str> needs { NativePcap } {
     let buf: Vec<u8> = Vec.filled(8192, 0u8)
     let n = NativePcap.save_pcap_dialog(mut buf.items.slice_mut(0, 8192), 8192)
+    if n <= 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    let clamped = if len < 8192 { len } else { 8192 }
+    .Some(std.text.from_utf8_lossy(buf[0..clamped]))
+}
+
+/// Open a native OS save picker with a suggested filename (CSV/MD/HTML/TXT). Returns `.None` if cancelled.
+pub fn pick_save_export_file(default_name: str) -> Option<str> needs { NativePcap } {
+    let dn = std.bytes.of_str(default_name)
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+    let n = NativePcap.save_any_dialog(dn, dn.len(), mut buf.items.slice_mut(0, 8192), 8192)
     if n <= 0 {
         return .None
     }

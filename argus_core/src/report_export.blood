@@ -1,0 +1,153 @@
+namespace argus_core
+
+priv fn csv_escape(s: str) -> str {
+    let needs = s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r")
+    if !needs {
+        return s.clone()
+    }
+    let clean = s.replace("\"", "\"\"").replace("\n", " ").replace("\r", "")
+    "\"$clean\""
+}
+
+priv fn html_escape(s: str) -> str {
+    s.replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+}
+
+/// Export the filtered (or full) packet list as RFC 4180 CSV (pure, zero secrets).
+pub fn report_to_csv(report: AnalysisReport, selected_indices: [u64]) -> str {
+    let out = "id,timestamp_ns,src_ip,src_port,dst_ip,dst_port,protocol,length,info,malformed\n"
+    let base_indices: Vec<u64> = []
+    if selected_indices.len() > 0 {
+        for idx in selected_indices { base_indices.push(idx) }
+    } else {
+        for i in 0..report.packets.len() { base_indices.push(i) }
+    }
+    for idx in base_indices {
+        if idx >= report.packets.len() { continue }
+        let p = report.packets[idx]
+        let proto = if p.app_proto.len() > 0 {
+            p.app_proto.clone()
+        } else if p.transport_proto.len() > 0 {
+            p.transport_proto.clone()
+        } else if p.net_proto.len() > 0 {
+            p.net_proto.clone()
+        } else {
+            p.link_proto.clone()
+        }
+        out.push("${p.id},${p.ts_ns},${csv_escape(p.src_ip)},${p.src_port},${csv_escape(p.dst_ip)},${p.dst_port},${csv_escape(proto)},${p.origlen},${csv_escape(p.info)},${p.is_malformed}\n")
+    }
+    out
+}
+
+/// Render a shareable, deterministic Markdown forensic report (never contains API keys).
+pub fn report_to_markdown(report: AnalysisReport, notes: [str]) -> str {
+    let out = "# ARGUS Forensic Analysis Report\n\n"
+    out.push("- **Engine / Rules:** `${report.engine_version}` / `${report.rule_set_version}`\n")
+    out.push("- **Fingerprint (FNV-1a64):** `${report.manifest.capture_fingerprint_fnv1a64}`\n")
+    out.push("- **Format:** ${report.capture.format}  |  **Packets:** ${report.capture.packet_count}  |  **Flows:** ${report.flows.len()}  |  **Bytes:** ${report.capture.total_bytes}\n")
+    out.push("- **Duration:** ${report.capture.duration_ns / 1000000} ms  |  **Keylog Loaded:** ${report.manifest.keylog_loaded}\n")
+
+    if report.manifest.coverage_gaps.len() > 0 {
+        out.push("\n## Coverage Gaps\n\n")
+        for g in report.manifest.coverage_gaps {
+            out.push("- $g\n")
+        }
+    }
+
+    out.push("\n## Diagnostic Findings (${report.findings.len()})\n\n")
+    if report.findings.len() == 0 {
+        out.push("_No deterministic rule violations detected._\n")
+    } else {
+        out.push("| Severity | Rule | Flow | Title | Evidence |\n|---|---|---|---|---|\n")
+        for f in report.findings {
+            let ev_s = ""
+            for ei in 0..f.evidence.len() {
+                if ei > 0 { ev_s.push(", ") }
+                ev_s.push("pkt #${f.evidence[ei].packet_id}")
+            }
+            out.push("| ${f.severity} | `${f.rule_id}` | #${f.flow_id} | ${f.title} | $ev_s |\n")
+        }
+    }
+
+    if report.tls_sessions.len() > 0 {
+        out.push("\n## TLS Sessions (${report.tls_sessions.len()})\n\n")
+        out.push("| Flow | SNI | Version | Cipher | JA3 | JA3S |\n|---|---|---|---|---|---|\n")
+        for ts in report.tls_sessions {
+            out.push("| #${ts.flow_id} | ${ts.sni} | ${ts.negotiated_version} | ${ts.cipher_suite} | `${ts.ja3}` | `${ts.ja3s}` |\n")
+        }
+    }
+
+    if report.arp_conflicts.len() > 0 {
+        out.push("\n## ARP Conflicts (${report.arp_conflicts.len()})\n\n")
+        for ac in report.arp_conflicts {
+            out.push("- **${ac.ip}**: `${ac.first_mac}` (pkt #${ac.first_packet_id}) -> `${ac.conflicting_mac}` (pkt #${ac.conflict_packet_id})\n")
+        }
+    }
+
+    if notes.len() > 0 {
+        out.push("\n## Analyst Notes (${notes.len()})\n\n")
+        for n in notes {
+            out.push("- $n\n")
+        }
+    }
+
+    out.push("\n---\n_Generated deterministically by ARGUS (Made with Blood). Never contains API keys or credentials._\n")
+    out
+}
+
+/// Render a standalone, dark-themed HTML forensic report safe for browser viewing or PR attachments.
+pub fn report_to_html(report: AnalysisReport, notes: [str]) -> str {
+    let out = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    out.push("<title>ARGUS Forensic Report</title>")
+    out.push("<style>body{background:#060b14;color:#e2edf8;font-family:system-ui,Segoe UI,sans-serif;margin:24px;line-height:1.45}h1,h2{color:#2dd4f5}table{border-collapse:collapse;width:100%;margin:12px 0;background:#0c1625}th,td{border:1px solid #1f3652;padding:6px 9px;text-align:left;font-size:13px}th{background:#101e33;color:#7c97b5}code{color:#2ce59b}.hi{color:#ff5b6b;font-weight:600}.med{color:#f5b942;font-weight:600}.lo{color:#2dd4f5;font-weight:600}.card{background:#0c1625;border:1px solid #1f3652;border-radius:6px;padding:12px;margin:12px 0}</style></head><body>")
+    out.push("<h1>ARGUS Forensic Analysis Report</h1>")
+    out.push("<div class=\"card\"><b>Engine:</b> ${html_escape(report.engine_version)} &bull; <b>Rules:</b> ${html_escape(report.rule_set_version)} &bull; <b>Fingerprint:</b> <code>${html_escape(report.manifest.capture_fingerprint_fnv1a64)}</code><br>")
+    out.push("<b>Format:</b> ${html_escape(report.capture.format)} &bull; <b>Packets:</b> ${report.capture.packet_count} &bull; <b>Flows:</b> ${report.flows.len()} &bull; <b>Bytes:</b> ${report.capture.total_bytes} &bull; <b>Duration:</b> ${report.capture.duration_ns / 1000000} ms</div>")
+
+    if report.manifest.coverage_gaps.len() > 0 {
+        out.push("<h2>Coverage Gaps</h2><ul>")
+        for g in report.manifest.coverage_gaps {
+            out.push("<li>${html_escape(g)}</li>")
+        }
+        out.push("</ul>")
+    }
+
+    out.push("<h2>Diagnostic Findings (${report.findings.len()})</h2>")
+    if report.findings.len() == 0 {
+        out.push("<p>No deterministic rule violations detected.</p>")
+    } else {
+        out.push("<table><tr><th>Severity</th><th>Rule</th><th>Flow</th><th>Title</th><th>Summary</th><th>Evidence</th></tr>")
+        for f in report.findings {
+            let cls = if f.severity == "High" { "hi" } else if f.severity == "Medium" { "med" } else { "lo" }
+            let ev_s = ""
+            for ei in 0..f.evidence.len() {
+                if ei > 0 { ev_s.push(", ") }
+                ev_s.push("pkt #${f.evidence[ei].packet_id}")
+            }
+            out.push("<tr><td class=\"$cls\">${html_escape(f.severity)}</td><td><code>${html_escape(f.rule_id)}</code></td><td>#${f.flow_id}</td><td>${html_escape(f.title)}</td><td>${html_escape(f.summary)}</td><td>${html_escape(ev_s)}</td></tr>")
+        }
+        out.push("</table>")
+    }
+
+    if report.tls_sessions.len() > 0 {
+        out.push("<h2>TLS Sessions (${report.tls_sessions.len()})</h2><table><tr><th>Flow</th><th>SNI</th><th>Version</th><th>Cipher</th><th>JA3</th><th>JA3S</th></tr>")
+        for ts in report.tls_sessions {
+            out.push("<tr><td>#${ts.flow_id}</td><td>${html_escape(ts.sni)}</td><td>${html_escape(ts.negotiated_version)}</td><td>${html_escape(ts.cipher_suite)}</td><td><code>${html_escape(ts.ja3)}</code></td><td><code>${html_escape(ts.ja3s)}</code></td></tr>")
+        }
+        out.push("</table>")
+    }
+
+    if notes.len() > 0 {
+        out.push("<h2>Analyst Notes</h2><ul>")
+        for n in notes {
+            out.push("<li>${html_escape(n)}</li>")
+        }
+        out.push("</ul>")
+    }
+
+    out.push("<p style=\"color:#7c97b5;font-size:12px\">Generated deterministically by ARGUS (Made with Blood). Zero API keys included.</p></body></html>")
+    out
+}
