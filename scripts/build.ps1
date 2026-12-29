@@ -198,17 +198,23 @@ try {
         if (Test-Path -LiteralPath $StageDir) { Remove-Item -Recurse -Force -LiteralPath $StageDir }
         if (Test-Path -LiteralPath $ZipOut) { Remove-Item -Force -LiteralPath $ZipOut }
         New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "fixtures") | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "examples") | Out-Null
         New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "assets") | Out-Null
         Copy-Item -LiteralPath $CliOut -Destination $StageDir
         Copy-Item -LiteralPath $UiOut -Destination $StageDir
         Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") -Destination $StageDir
         Copy-Item -LiteralPath (Join-Path $RepoRoot "NOTICE") -Destination $StageDir
         Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") -Destination $StageDir
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "CHANGELOG.md") -Destination $StageDir
         if (Test-Path -LiteralPath $IcoPath) {
             Copy-Item -LiteralPath $IcoPath -Destination (Join-Path $StageDir "assets")
         }
-        Copy-Item -LiteralPath (Join-Path $RepoRoot "fixtures\mixed_protocols.pcap") -Destination (Join-Path $StageDir "fixtures")
+        Copy-Item -Path (Join-Path $RepoRoot "fixtures\*.pcap") -Destination (Join-Path $StageDir "fixtures") -Force
+        Copy-Item -Path (Join-Path $RepoRoot "fixtures\*.pcapng") -Destination (Join-Path $StageDir "fixtures") -Force
         Copy-Item -LiteralPath (Join-Path $RepoRoot "fixtures\README.md") -Destination (Join-Path $StageDir "fixtures")
+        Copy-Item -Path (Join-Path $RepoRoot "examples\*.pcap") -Destination (Join-Path $StageDir "examples") -Force
+        Copy-Item -Path (Join-Path $RepoRoot "examples\*.pcapng") -Destination (Join-Path $StageDir "examples") -Force
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "examples\README.md") -Destination (Join-Path $StageDir "examples")
         Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipOut -Force
         $Hash = (Get-FileHash -Path $ZipOut -Algorithm SHA256).Hash.ToLower()
         Write-Host "Portable bundle: $ZipOut" -ForegroundColor Green

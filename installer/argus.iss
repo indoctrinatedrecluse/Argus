@@ -64,6 +64,9 @@ Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\fixtures\*.pcap"; DestDir: "{app}\fixtures"; Flags: ignoreversion
 Source: "..\fixtures\*.pcapng"; DestDir: "{app}\fixtures"; Flags: ignoreversion
 Source: "..\fixtures\README.md"; DestDir: "{app}\fixtures"; Flags: ignoreversion
+Source: "..\examples\*.pcap"; DestDir: "{app}\examples"; Flags: ignoreversion
+Source: "..\examples\*.pcapng"; DestDir: "{app}\examples"; Flags: ignoreversion
+Source: "..\examples\README.md"; DestDir: "{app}\examples"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; Tasks: startmenuicon

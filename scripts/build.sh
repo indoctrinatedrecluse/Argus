@@ -323,13 +323,14 @@ if [ "$RELEASE" -eq 1 ]; then
             TAR="$DIST_DIR/argus-v$VERSION-linux-x64-portable.tar.gz"
             echo "==> staging Linux portable bundle"
             rm -rf "$STAGE" "$TAR"
-            mkdir -p "$STAGE/assets" "$STAGE/fixtures"
+            mkdir -p "$STAGE/assets" "$STAGE/fixtures" "$STAGE/examples"
             cp -f "$CLI_POSIX" "$STAGE/argus"
             cp -f "$UI_POSIX" "$STAGE/argus_ui"
             chmod +x "$STAGE/argus" "$STAGE/argus_ui"
             cp -f "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$REPO_ROOT/CHANGELOG.md" "$STAGE/"
             [ -f "$REPO_ROOT/assets/argus.png" ] && cp -f "$REPO_ROOT/assets/argus.png" "$STAGE/assets/"
             cp -f "$REPO_ROOT"/fixtures/*.pcap "$REPO_ROOT"/fixtures/*.pcapng "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
+            cp -f "$REPO_ROOT"/examples/*.pcap "$REPO_ROOT"/examples/*.pcapng "$REPO_ROOT/examples/README.md" "$STAGE/examples/"
             tar -czf "$TAR" -C "$DIST_DIR" "$(basename "$STAGE")"
             echo "Portable bundle: $TAR"
             ;;
@@ -338,13 +339,14 @@ if [ "$RELEASE" -eq 1 ]; then
             TAR="$DIST_DIR/argus-v$VERSION-macos-arm64-portable.tar.gz"
             echo "==> staging macOS portable bundle"
             rm -rf "$STAGE" "$TAR"
-            mkdir -p "$STAGE/assets" "$STAGE/fixtures"
+            mkdir -p "$STAGE/assets" "$STAGE/fixtures" "$STAGE/examples"
             cp -f "$CLI_POSIX" "$STAGE/argus"
             cp -f "$UI_POSIX" "$STAGE/argus_ui"
             chmod +x "$STAGE/argus" "$STAGE/argus_ui"
             cp -f "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$REPO_ROOT/CHANGELOG.md" "$STAGE/"
             [ -f "$REPO_ROOT/assets/argus.png" ] && cp -f "$REPO_ROOT/assets/argus.png" "$STAGE/assets/"
             cp -f "$REPO_ROOT"/fixtures/*.pcap "$REPO_ROOT"/fixtures/*.pcapng "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
+            cp -f "$REPO_ROOT"/examples/*.pcap "$REPO_ROOT"/examples/*.pcapng "$REPO_ROOT/examples/README.md" "$STAGE/examples/"
             tar -czf "$TAR" -C "$DIST_DIR" "$(basename "$STAGE")"
             echo "Portable bundle: $TAR"
             ;;
@@ -354,7 +356,7 @@ if [ "$RELEASE" -eq 1 ]; then
             echo "==> staging portable bundle"
             rm -rf "$STAGE"
             rm -f "$ZIP"
-            mkdir -p "$STAGE/assets" "$STAGE/fixtures"
+            mkdir -p "$STAGE/assets" "$STAGE/fixtures" "$STAGE/examples"
             cp -f "$CLI_POSIX" "$STAGE/argus.exe"
             cp -f "$UI_POSIX" "$STAGE/argus_ui.exe"
             cp -f "$REPO_ROOT/LICENSE" "$STAGE/"
@@ -365,6 +367,7 @@ if [ "$RELEASE" -eq 1 ]; then
                 cp -f "$ICO" "$STAGE/assets/argus.ico"
             fi
             cp -f "$REPO_ROOT"/fixtures/*.pcap "$REPO_ROOT"/fixtures/*.pcapng "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
+            cp -f "$REPO_ROOT"/examples/*.pcap "$REPO_ROOT"/examples/*.pcapng "$REPO_ROOT/examples/README.md" "$STAGE/examples/"
             if run_ps_cmd "Compress-Archive -Path '$(to_native_path "$STAGE")\*' -DestinationPath '$(to_native_path "$ZIP")' -Force"; then
                 :
             elif command -v zip >/dev/null 2>&1; then

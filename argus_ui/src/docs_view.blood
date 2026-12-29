@@ -10,6 +10,7 @@ pub enum DocSection {
     AiByok
     CliMcp
     Architecture
+    Tutorial
 }
 
 priv fn doc_nav_btn(s: AppState, sec: DocSection, id: str, label: str, st_on: ui.StyleId, st_off: ui.StyleId, mut v: ui.View<Msg>) {
@@ -65,6 +66,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
             doc_nav_btn(s, .AiByok, "ds_ai", if narrow_nav { "6. AI & BYOK" } else { "6. AI Analyze & BYOK" }, st_tab_on, st_tab, mut v)
             doc_nav_btn(s, .CliMcp, "ds_cm", if narrow_nav { "7. CLI & MCP" } else { "7. CLI & MCP Server" }, st_tab_on, st_tab, mut v)
             doc_nav_btn(s, .Architecture, "ds_ar", if narrow_nav { "8. Arch & Limits" } else { "8. Architecture & Limits" }, st_tab_on, st_tab, mut v)
+            doc_nav_btn(s, .Tutorial, "ds_tu", if narrow_nav { "9. Tutorial" } else { "9. Tutorial & Examples" }, st_tab_on, st_tab, mut v)
             v.text("dn_ver", "Engine ${s.report.engine_version}\nRules ${s.report.rule_set_version}\nMade with Blood 0.0.25", st_muted)
         }
 
@@ -83,7 +85,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     }
                     .QuickStart => {
                         doc_heading("dq_h1", "Quick Start & Keyboard Shortcuts", st_h1, mut v)
-                        doc_para("dq_p1", "1. Open a capture via the top-bar 'Open...' button (Ctrl+O), the empty-state path input, Recent Captures (last 8 stored locally in %APPDATA%\\Argus\\ui_prefs.json), or launch argus_ui.exe <path-to-capture.pcapng>.", st_body, mut v)
+                        doc_para("dq_p1", "1. Open a capture via the top-bar 'Open...' button (Ctrl+O), the empty-state path input, Recent Captures (last 8 stored locally in %APPDATA%\\Argus\\ui_prefs.json), or launch argus_ui.exe <path-to-capture.pcapng>. New to ARGUS? Start with the bundled examples/ folder documented in section 9 (Tutorial & Examples).", st_body, mut v)
                         doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, ARP, DNS, TLS, HTTP, WS, DHCP, QUIC), plain text, or structured display filters (e.g. tcp.port == 443 && syn, ip == 10.0.0.5 && len > 200, proto == quic, has_finding). Save custom filters with a label via '+' and remove them with '×' (persisted in ui_prefs.json). Invalid display-filter syntax is reported inline in red and leaves the packet view unfiltered.", st_body, mut v)
                         doc_para("dq_p3", "3. Click any packet row to inspect L2/L3/L4/Payload byte spans, TCP stream reassembly, and reconstructed DNS/TLS/HTTP/WebSocket/DHCP transactions (with clickable DNS Q#/R# jump buttons). Use Copy (Hex / Stream / Finding MD) or Export to save the currently filtered packets as a classic .pcap file.", st_body, mut v)
                         doc_para("dq_p4", "4. Click any finding card on the right (or inside Diagnostics) to jump straight to its packet and highlight its exact Evidence byte span in red. Clicking a host label or service-map node applies a structured display filter (e.g. ip == ...), letting you return to the full list by clearing filters.", st_body, mut v)
@@ -191,6 +193,30 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("dar_l3", "• Npcap free edition and Wireshark/tshark are intentionally not bundled due to licensing; use built-in Windows pktmon (elevated) for live capture.", st_body, mut v)
                         doc_para("dar_l4", "• AI responses are non-authoritative summaries; verify every claim against exact packet numbers and byte spans.", st_body, mut v)
                         doc_para("dar_l5", "• License: Apache License 2.0 (see LICENSE and NOTICE). Made with Blood (toolchain 0.0.25, MIT License).", st_muted, mut v)
+                    }
+                    .Tutorial => {
+                        doc_heading("dt_h1", "Tutorial & Bundled Example Captures", st_h1, mut v)
+                        doc_para("dt_p0", "ARGUS ships with a dedicated examples/ folder of 9 synthetic, RFC-layout captures designed to teach every tab, filter, visualizer, rule family, diff workflow, and CLI/MCP command. No real user or production network traffic is included.", st_body, mut v)
+                        doc_heading("dt_h2a", "Where to Find the examples/ Folder", st_h2, mut v)
+                        doc_code("dt_loc", "Windows Setup Install:   <install-dir>\\examples\\  (e.g. %LocalAppData%\\Programs\\ARGUS\\examples\\)\nWindows Portable ZIP:    <extracted-dir>\\examples\\\nLinux / macOS TAR.GZ:    <extracted-dir>/examples/\nSource Repository:       examples/  (with examples/README.md quick index)", st_code, mut v)
+                        doc_heading("dt_h2b", "Included Example Captures", st_h2, mut v)
+                        doc_para("dt_e1", "• 01_basics_mixed_protocols.pcap (13 pkts, 5 flows) — Starter trace combining DNS latency, TCP 3-way handshake with options/RTT (MSS 1460, WS 7, SACK), HTTP/1.1 to WebSocket upgrade + unmasked client frame, QUIC v1 Initial + Version Negotiation, and DHCP Discover/Offer. Fires RULE-DNS-LATENCY, RULE-QUIC-VERSION-NEG, RULE-WS-UNMASKED-CLIENT.", st_body, mut v)
+                        doc_para("dt_e2", "• 02_tcp_performance_issues.pcap (12 pkts, 1 flow) — TCP handshake with RFC 7323 Timestamps (TSval/TSecr), retransmission, duplicate ACKs, Zero-Window (win=0), PAWS TSval regression, RST burst, and unanswered HTTP request. Fires RULE-HTTP-NO-RESPONSE, RULE-TCP-DUP-ACK, RULE-TCP-RETRANS, RULE-TCP-RST-BURST, RULE-TCP-ZERO-WINDOW.", st_body, mut v)
+                        doc_para("dt_e3", "• 03_dns_troubleshooting.pcap (10 pkts, 5 flows) — Fast OK lookup, slow 320 ms lookup, NXDOMAIN failure, EDNS0 + low-TTL (5 s) answer, and DNS-over-TCP. Fires RULE-DNS-FAILURE, RULE-DNS-LATENCY, RULE-DNS-LOW-TTL.", st_body, mut v)
+                        doc_para("dt_e4", "• 04_http_and_http2_web.pcap (7 pkts, 5 flows) — HTTP/1.1 200 OK, 404 Not Found, CL/TE conflict, unanswered GET /hang, plus HTTP/2 connection preface + SETTINGS + HEADERS frames. Fires RULE-HTTP-CL-TE-CONFLICT, RULE-HTTP-ERROR, RULE-HTTP-NO-RESPONSE.", st_body, mut v)
+                        doc_para("dt_e5", "• 05_tls_and_websocket.pcap (6 pkts, 2 flows) — 802.1Q VLAN tags (100, 200), TLS 1.3 ClientHello (SNI secure.example.test) + Fatal handshake_failure Alert, and WebSocket upgrade with masked client text (hello) and server reply (pong). Fires RULE-TLS-ALERT, RULE-TLS-INCOMPLETE-HANDSHAKE.", st_body, mut v)
+                        doc_para("dt_e6", "• 06_lan_arp_dhcp_icmp.pcap (10 pkts, 4 flows) — ARP request/reply + conflicting ARP reply for 192.168.10.1, full DHCP DORA exchange, ICMP Echo Request/Reply, and ICMP Fragmentation Needed (MTU 1400). Fires RULE-ARP-CONFLICT, RULE-ICMP-ERROR.", st_body, mut v)
+                        doc_para("dt_e7", "• 07_fragmentation_and_malformed.pcapng (4 pkts, 3 flows) — PCAPNG nanosecond capture with fragmented IPv4 UDP datagram, invalid IPv4 header checksum, and truncated 10-byte Ethernet frame. Fires RULE-IP-BAD-CHECKSUM, RULE-IP-FRAGMENTATION, RULE-MALFORMED-HEADER.", st_body, mut v)
+                        doc_para("dt_e8", "• 08_compare_baseline_a.pcap (5 pkts, 0 findings) & 08_compare_changed_b.pcap (8 pkts, 5 findings) — Paired captures built for the Diff tab: slow low-TTL DNS regression, new ARP conflict, new host 10.9.1.99 TLS failure, and RST burst.", st_body, mut v)
+                        doc_heading("dt_h2c", "How to Load & Learn (Step-by-Step)", st_h2, mut v)
+                        doc_para("dt_s1", "Step 1 — Open your first trace: click '+ Open Capture' (Ctrl+O) in the top bar (or use the Capture tab path loader) and pick examples/01_basics_mixed_protocols.pcap. Check the top KPI strip, Topology graph, Flow Health donut, and Timeline event lanes.", st_body, mut v)
+                        doc_para("dt_s2", "Step 2 — Filter, sort & search: open 02_tcp_performance_issues.pcap, try the quick filter chips (Find, RST, TLS, DNS, Bad), sort the Packet List by clicking No / Time / Proto / Len headers, switch the center graph to Seq (TCP) and TCP Win, and use Payload Search (e.g. 'ArgusLearn' or '0x505249' on 04_http_and_http2_web.pcap) with ‹/› match jumps.", st_body, mut v)
+                        doc_para("dt_s3", "Step 3 — Inspect packets, byte offsets & streams: open 05_tls_and_websocket.pcap, select a packet, open Inspector -> Fields, and click any anatomy field row to jump to Hex with its exact byte range highlighted. Switch Inspector -> Stream (TCP) between ASCII, Hex, and Parts to see FlowDiagnosis verdicts and per-segment jump buttons.", st_body, mut v)
+                        doc_para("dt_s4", "Step 4 — Filter Reconstructed protocol events: open 03_dns_troubleshooting.pcap and switch Inspector -> Reconstructed to DNS to test Q#/R# jump buttons; open 04_http_and_http2_web.pcap to filter HTTP and H2 frames, or 06_lan_arp_dhcp_icmp.pcap for ARP conflicts.", st_body, mut v)
+                        doc_para("dt_s5", "Step 5 — Compare two captures: load 08_compare_baseline_a.pcap first, open the Diff tab to explore the baseline (A) 24-tile inventory, then click 'Compare With Capture B...' and pick 08_compare_changed_b.pcap to inspect host, rule, TLS, and DNS deltas.", st_body, mut v)
+                        doc_para("dt_s6", "Step 6 — Check manifests, notes, reports & AI: open 07_fragmentation_and_malformed.pcapng in Diagnostics to review ReplayManifest and CoverageGaps, pin a bookmark note on a packet in Inspector -> Packet Details, export CSV/Markdown/HTML/JSON in Reports, and optionally summarize findings via AI Analyze (Settings -> BYOK).", st_body, mut v)
+                        doc_heading("dt_h2d", "CLI & MCP Practice Commands", st_h2, mut v)
+                        doc_code("dt_cli", "argus.exe examples\\01_basics_mixed_protocols.pcap\nargus.exe --diff examples\\08_compare_baseline_a.pcap examples\\08_compare_changed_b.pcap\nargus.exe --mcp   # try argus_get_packet, argus_filter_packets, argus_follow_stream, argus_explain_finding", st_code, mut v)
                     }
                 }
             }
