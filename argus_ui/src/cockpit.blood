@@ -731,8 +731,8 @@ priv fn draw_right_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>)
     }
 }
 
-priv fn draw_packet_list(s: AppState, lay: CockpitLayout, sel_idx: u64, mut v: ui.View<Msg>) {
-    let narrow_list = lay.list_w < 240.0
+priv fn draw_packet_list(s: AppState, lay: CockpitLayout, list_w: f32, sel_idx: u64, mut v: ui.View<Msg>) {
+    let narrow_list = list_w < 240.0
     let cell_pt: f32 = if narrow_list { 8.0 } else { 8.9 }
     // Column widths scale with the cell type so the row sum never exceeds the pane.
     let fsc = cell_pt / 8.0
@@ -749,7 +749,7 @@ priv fn draw_packet_list(s: AppState, lay: CockpitLayout, sel_idx: u64, mut v: u
 
     let filtered = s.caches.filtered
     let total_rows = filtered.len()
-    let row_inner = if lay.list_w - 20.0 > 90.0 { lay.list_w - 20.0 } else { 90.0 }
+    let row_inner = if list_w - 20.0 > 90.0 { list_w - 20.0 } else { 90.0 }
     let show_time = row_inner >= 270.0
     let show_len = row_inner >= 310.0
     let show_info = row_inner >= 360.0
@@ -782,7 +782,7 @@ priv fn draw_packet_list(s: AppState, lay: CockpitLayout, sel_idx: u64, mut v: u
 
     v.col("pkt_panel", ui.Box { w: .Fill, h: .Fill, gap: 3.0, style: st_panel }) { mut v =>
         v.row("pkt_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: if narrow_list { 2.0 } else { 4.0 }, align: .Center }) { mut v =>
-            let hdr_txt = if narrow_list { "#${filtered.len()}" } else if lay.list_w >= 260.0 { "Packet List (${filtered.len()})" } else { "Packets (${filtered.len()})" }
+            let hdr_txt = if narrow_list { "#${filtered.len()}" } else if list_w >= 260.0 { "Packet List (${filtered.len()})" } else { "Packets (${filtered.len()})" }
             v.text_box("pkt_hdr", hdr_txt, .Fill, .Hug, st_text)
             if filtered.len() > 0 {
                 v.button_styled("pkt_exp_pcap", if narrow_list { "⤓" } else { "Export" }, st_tab, .ExportFilteredPcap)
@@ -884,7 +884,7 @@ priv fn draw_center_workspace(s: AppState, lay: CockpitLayout, sel_idx: u64, mut
         }
         if s.pane_max == 1u8 {
             v.col("bot_split", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
-                draw_packet_list(s, lay, sel_idx, mut v)
+                draw_packet_list(s, lay, lay.center_w, sel_idx, mut v)
             }
         } else if s.pane_max == 2u8 {
             v.col("bot_split", ui.Box { w: .Fill, h: .Fill, gap: 0.0 }) { mut v =>
@@ -894,7 +894,7 @@ priv fn draw_center_workspace(s: AppState, lay: CockpitLayout, sel_idx: u64, mut
             }
         } else {
             v.grid("bot_split", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }, [.Fixed { pt: lay.list_w }, .Fixed { pt: lay.inspector_w }]) { mut v =>
-                draw_packet_list(s, lay, sel_idx, mut v)
+                draw_packet_list(s, lay, lay.list_w, sel_idx, mut v)
                 if s.report.packets.len() > 0 && sel_idx < s.report.packets.len() {
                     draw_inspector_pane(s, s.report.packets[sel_idx], lay.inspector_w, lay.det_h, mut v)
                 }

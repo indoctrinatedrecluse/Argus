@@ -655,12 +655,10 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                 0.15
             } else if inspector_w < 430.0 {
                 0.2
-            } else if narrow {
-                0.4
             } else {
                 0.9
             }
-            let hex_base: f32 = if inspector_w < 430.0 { 7.4 } else if narrow { 8.2 } else { 9.2 }
+            let hex_base: f32 = if inspector_w < 430.0 { 7.4 } else { 9.2 }
             let hex_inner = if inspector_w - 18.0 > 140.0 { inspector_w - 18.0 } else { 140.0 }
             let hex_glyphs: f32 = if show_ascii { 57.0 } else { 39.0 }
             let hex_fit = (hex_inner - 18.0 * hex_px * 2.0) / (hex_glyphs * 0.58)
@@ -884,7 +882,7 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
                 v.button_styled("t_flw", if tiny { "Flw" } else { "Flows" }, if s.active_tab == .Flows { st_tab_on } else { st_tab }, .SelectTab(.Flows))
                 v.button_styled("t_pro", if tiny { "Pro" } else if compact { "Proto" } else { "Protocols" }, if s.active_tab == .Protocols { st_tab_on } else { st_tab }, .SelectTab(.Protocols))
                 v.button_styled("t_top", if tiny { "Top" } else if compact { "Topo" } else { "Topology" }, if s.active_tab == .Topology { st_tab_on } else { st_tab }, .SelectTab(.Topology))
-                v.button_styled("t_dgn", if tiny { "Diag" } else if compact { "Diag" } else { "Diagnostics" }, if s.active_tab == .Diagnostics { st_tab_on } else { st_tab }, .SelectTab(.Diagnostics))
+                v.button_styled("t_dgn", if compact { "Diag" } else { "Diagnostics" }, if s.active_tab == .Diagnostics { st_tab_on } else { st_tab }, .SelectTab(.Diagnostics))
                 v.button_styled("t_dif", if tiny { "Dif" } else { "Diff" }, if s.active_tab == .Diff { st_tab_on } else { st_tab }, .SelectTab(.Diff))
                 v.button_styled("t_rep", if tiny { "Rep" } else { "Reports" }, if s.active_tab == .Reports { st_tab_on } else { st_tab }, .SelectTab(.Reports))
                 v.button_styled("t_ai", if tiny { "AI" } else if compact { "AI" } else { "AI Analyze" }, if s.active_tab == .AiAnalyze { st_tab_on } else { st_tab }, .SelectTab(.AiAnalyze))

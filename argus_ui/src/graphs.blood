@@ -419,13 +419,6 @@ pub fn draw_timeline_lanes(s: AppState, sel_idx: u64, avail_w: f32, inner_h: f32
             v.text_box("tl_lg3", "■ HTTP/WS", .Hug, .Hug, st_l_http)
             v.text_box("tl_lg4", "■ DNS/DHCP", .Hug, .Hug, st_l_dns)
             v.text_box("tl_lg5", "■ Anomaly", .Hug, .Hug, st_l_bad)
-        } else if width >= 520.0 {
-            v.text_box("tl_lbl", "Timeline • ${fmt_duration(span)} • ${s.caches.filtered.len()}/${p_cnt}", .Fill, .Hug, st_muted)
-            v.text_box("tl_lg1", "■ TCP", .Hug, .Hug, st_l_tcp)
-            v.text_box("tl_lg2", "■ TLS", .Hug, .Hug, st_l_tls)
-            v.text_box("tl_lg3", "■ HTTP", .Hug, .Hug, st_l_http)
-            v.text_box("tl_lg4", "■ DNS", .Hug, .Hug, st_l_dns)
-            v.text_box("tl_lg5", "■ BAD", .Hug, .Hug, st_l_bad)
         } else if width >= 400.0 {
             v.text_box("tl_lbl", "Timeline • ${fmt_duration(span)} • ${s.caches.filtered.len()}/${p_cnt}", .Fill, .Hug, st_muted)
             v.text_box("tl_lg1", "■ TCP", .Hug, .Hug, st_l_tcp)
