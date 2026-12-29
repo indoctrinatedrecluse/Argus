@@ -244,8 +244,17 @@ fi
 
 mkdir -p "$REPO_ROOT/target"
 
-CLI_POSIX="$REPO_ROOT/target/argus.exe"
-UI_POSIX="$REPO_ROOT/target/argus_ui.exe"
+UNAME_OUT="$(uname -s 2>/dev/null || echo unknown)"
+case "$UNAME_OUT" in
+    Linux*|Darwin*)
+        EXE_EXT=""
+        ;;
+    *)
+        EXE_EXT=".exe"
+        ;;
+esac
+CLI_POSIX="$REPO_ROOT/target/argus$EXE_EXT"
+UI_POSIX="$REPO_ROOT/target/argus_ui$EXE_EXT"
 if [ "$HAS_CYGPATH" -eq 1 ] && [[ "$BLOOD" == *.exe ]]; then
     CLI_OUT="$(to_native_path "$CLI_POSIX")"
     UI_OUT="$(to_native_path "$UI_POSIX")"
