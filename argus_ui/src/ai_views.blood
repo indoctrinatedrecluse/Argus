@@ -54,7 +54,7 @@ pub fn draw_ai_tab(s: AppState, mut v: ui.View<Msg>) {
     let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
     let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(9.0, 5.0), font: ui.Font { size_pt: 11.5 } })
 
-    let vw = logical_dim(s.dpi_scale, v.width())
+    let vw = v.width()
     let two_row_ctrl = vw < 780.0
     let three_row_ctrl = vw < 560.0
     let narrow_actions = vw < 520.0
@@ -221,7 +221,7 @@ pub fn draw_ai_tab(s: AppState, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_provider_card(s: AppState, p: argus_ai.ProviderId, key_prefix: str, mut v: ui.View<Msg>) {
-    let vw = logical_dim(s.dpi_scale, v.width())
+    let vw = v.width()
     let stack_fields = vw < 620.0
     let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(10.0) })
     let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 12.0 } })
@@ -276,7 +276,7 @@ priv fn draw_provider_card(s: AppState, p: argus_ai.ProviderId, key_prefix: str,
 
 /// Render the `Settings` tab: BYOK API keys (DPAPI-encrypted on disk), reveal/hide toggles, & custom endpoints.
 pub fn draw_settings_tab(s: AppState, mut v: ui.View<Msg>) {
-    let vw = logical_dim(s.dpi_scale, v.width())
+    let vw = v.width()
     let narrow = vw < 760.0
     let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
     let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: if narrow { 12.0 } else { 13.0 } } })

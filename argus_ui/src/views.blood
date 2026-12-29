@@ -1,9 +1,5 @@
 namespace argus_ui
 
-priv fn logical_dim(dpi_scale: f32, px: f32) -> f32 {
-    let sc = if dpi_scale > 0.5 { dpi_scale } else { 1.0 }
-    px / sc
-}
 
 priv fn fmt_bytes(b: u64) -> str {
     if b >= 1048576 {
@@ -31,7 +27,7 @@ priv fn fmt_duration(ns: u64) -> str {
 
 /// Render the `Capture` tab: real Npcap status, enumerated interfaces, and real file loader.
 pub fn draw_capture_tab(s: AppState, mut v: ui.View<Msg>) {
-    let vw = logical_dim(s.dpi_scale, v.width())
+    let vw = v.width()
     let compact = vw < 760.0
     let pad_panel = if compact { 9.0 } else { 12.0 }
     let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(pad_panel) })
@@ -154,16 +150,8 @@ pub fn draw_capture_tab(s: AppState, mut v: ui.View<Msg>) {
 
 /// Render the `Flows` tab: responsive flow cards with traffic-share bars and click-to-inspect.
 pub fn draw_flows_tab(s: AppState, mut v: ui.View<Msg>) {
-    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
-    let st_share_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(10.0, 7.0) })
-    let st_card = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(10.0, 7.0) })
-    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
-    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
-    let st_meta = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
-    let st_id = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
-
-    let vw = logical_dim(s.dpi_scale, v.width())
+    let vw = v.width()
+    let vh = v.height()
     let compact = vw < 720.0
     let content_w = if vw - 72.0 > 160.0 { vw - 72.0 } else { 160.0 }
     let total_bytes: u64 = 0
@@ -172,6 +160,27 @@ pub fn draw_flows_tab(s: AppState, mut v: ui.View<Msg>) {
     }
     let safe_bytes = if total_bytes > 0 { total_bytes.to_f32() } else { 1.0 }
 
+    // Leftover height grows the cards (type, padding, bar pitch) and unlocks a derived
+    // detail line instead of leaving the lower half of the tab empty.
+    let flow_n = s.report.flows.len()
+    let list_h = if vh - 132.0 > 220.0 { vh - 132.0 } else { 220.0 }
+    let per_raw = if flow_n > 0 { list_h / flow_n.to_f32() } else { list_h }
+    let fscale: f32 = if per_raw >= 170.0 { 1.7 } else if per_raw >= 100.0 { 1.0 + (per_raw - 100.0) / 100.0 } else { 1.0 }
+    let show_extra = per_raw >= 116.0
+    let bar_h: f32 = 5.0 * fscale
+    // Whatever the taller type still cannot eat becomes breathing room inside each card.
+    let pad_extra: f32 = if per_raw > 120.0 { (per_raw - 120.0) * 0.1 } else { 0.0 }
+    let pad_cap: f32 = if pad_extra > 10.0 { 10.0 } else { pad_extra }
+
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_share_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(10.0, 7.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(10.0, 7.0 * fscale + pad_cap) })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 * fscale } })
+    let st_meta = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 * fscale, tabular_digits: true } })
+    let st_id = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 10.5 * fscale, tabular_digits: true } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+
     v.col("flw_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
         v.text("ft_hdr", "CONVERSATIONS & FLOWS (${s.report.flows.len()})  —  click any flow to filter & inspect in Analysis", st_title)
         if s.report.flows.len() == 0 {
@@ -179,10 +188,12 @@ pub fn draw_flows_tab(s: AppState, mut v: ui.View<Msg>) {
         } else {
             v.col("ft_share", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st_share_card }) { mut v =>
                 v.text("ft_share_lbl", "FLOW TRAFFIC SHARE  —  proportional bar colored by transport protocol", st_muted)
-                v.canvas_static("ft_share_cv", ui.Size { w: content_w, h: 14.0 }) { mut c =>
+                v.canvas_static("ft_share_cv", ui.Size { w: content_w, h: 14.0 * fscale }) { mut c =>
                     let bw = c.bounds.w - 4.0
                     let x0 = 2.0
-                    c.line(ui.canvas.Pt.new(x0, 7.0), ui.canvas.Pt.new(x0 + bw, 7.0), ui.canvas.StrokeStyle { width: 10.0, ink: c_border() })
+                    let mid = c.bounds.h * 0.5
+                    let stk = if c.bounds.h > 4.0 { c.bounds.h - 4.0 } else { 10.0 }
+                    c.line(ui.canvas.Pt.new(x0, mid), ui.canvas.Pt.new(x0 + bw, mid), ui.canvas.StrokeStyle { width: stk, ink: c_border() })
                     let acc: f32 = 0.0
                     for fl in s.report.flows {
                         let frac = if total_bytes > 0 { fl.bytes.to_f32() / safe_bytes } else { 0.0 }
@@ -190,49 +201,58 @@ pub fn draw_flows_tab(s: AppState, mut v: ui.View<Msg>) {
                         if sw >= 1.5 && acc < 1.0 {
                             let seg_end = if acc + frac > 1.0 { 1.0 } else { acc + frac }
                             c.line(
-                                ui.canvas.Pt.new(x0 + bw * acc, 7.0),
-                                ui.canvas.Pt.new(x0 + bw * seg_end, 7.0),
-                                ui.canvas.StrokeStyle { width: 10.0, ink: proto_color(fl.protocol) },
+                                ui.canvas.Pt.new(x0 + bw * acc, mid),
+                                ui.canvas.Pt.new(x0 + bw * seg_end, mid),
+                                ui.canvas.StrokeStyle { width: stk, ink: proto_color(fl.protocol) },
                             )
                         }
                         acc = acc + frac
                     }
                 }
             }
-            v.scroll("ft_scroll", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
+            v.scroll("ft_scroll", ui.Box { w: .Fill, h: .Fill, gap: 5.0 * fscale }) { mut v =>
                 for f in s.report.flows {
                     let dur = if f.last_ts_ns >= f.first_ts_ns { f.last_ts_ns - f.first_ts_ns } else { 0 }
                     let rtt_s = if f.handshake_rtt_known { "  RTT=${f.handshake_rtt_us / 1000}.${(f.handshake_rtt_us % 1000) / 100}ms" } else { "" }
                     let opt_s = if f.sack_permitted || f.max_win_scale > 0u8 { "  WS=${f.max_win_scale}${if f.sack_permitted { " SACK" } else { "" }}" } else { "" }
                     let pcol = proto_color(f.protocol)
                     let proto_label = if f.protocol.len() > 0 { f.protocol.clone() } else { "FLOW" }
-                    let proto_w = if compact { 40.0 } else { 48.0 }
+                    let proto_w = (if compact { 40.0 } else { 48.0 }) * fscale
                     let st_proto = v.style(ui.Style {
                         bg: .Some(pcol.with_alpha(0.16)),
                         border: .Some(pcol.with_alpha(0.55)),
                         border_w: 1.0,
                         color: .Some(pcol),
                         radius: 3.0,
-                        pad: ui.Insets.xy(5.0, 1.0),
-                        font: ui.Font { size_pt: 9.5, tabular_digits: true },
+                        pad: ui.Insets.xy(5.0, 1.0 * fscale),
+                        font: ui.Font { size_pt: 9.5 * fscale, tabular_digits: true },
                         text_trim: ui.TextTrim.Cap,
                     })
                     let metrics = "${f.packets} pkts  •  ${fmt_bytes(f.bytes)}  •  dur ${fmt_duration(dur)}$rtt_s$opt_s  •  SYN ${f.syn_count}/${f.syn_ack_count}  FIN ${f.fin_count}  RST ${f.rst_count}  •  Retrans ${f.retransmissions}  DupACK ${f.dup_acks}"
-                    v.col("ft_card_${f.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st_card }) { mut v =>
+                    let avg_sz = if f.packets > 0 { f.bytes / f.packets } else { 0 }
+                    let rx_x10 = if f.packets > 0 { (f.retransmissions * 1000) / f.packets } else { 0 }
+                    let tput = if dur > 0 { (f.bytes.to_f32() / (dur.to_f32() / 1000000000.0)).to_u64() } else { 0 }
+                    let detail = "avg ${fmt_bytes(avg_sz)}/pkt  •  ${fmt_bytes(tput)}/s mean  •  retrans ${rx_x10 / 10}.${rx_x10 % 10}%  •  SACK ${if f.sack_permitted { "permitted" } else { "not offered" }}  •  sack blocks ${f.sack_blocks}"
+                    v.col("ft_card_${f.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * fscale, style: st_card }) { mut v =>
                         v.on_click(.InspectFlow(f.id))
                         v.row("ft_top_${f.id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
-                            v.text_box("ft_id_${f.id}", "#${f.id}", .Fixed { pt: 26.0 }, .Hug, st_id)
+                            v.text_box("ft_id_${f.id}", "#${f.id}", .Fixed { pt: 26.0 * fscale }, .Hug, st_id)
                             v.text_box("ft_pr_${f.id}", proto_label, .Fixed { pt: proto_w }, .Hug, st_proto)
                             v.text_box("ft_ep_${f.id}", "${f.endpoint_a}  ↔  ${f.endpoint_b}", .Fill, .Hug, st_text)
                         }
                         v.text("ft_me_${f.id}", metrics, st_meta)
-                        v.canvas_static("ft_bar_${f.id}", ui.Size { w: content_w, h: 5.0 }) { mut c =>
+                        if show_extra {
+                            v.text("ft_dt_${f.id}", detail, st_meta)
+                        }
+                        v.canvas_static("ft_bar_${f.id}", ui.Size { w: content_w, h: bar_h }) { mut c =>
                             let bw = c.bounds.w - 4.0
-                            c.line(ui.canvas.Pt.new(2.0, 2.5), ui.canvas.Pt.new(2.0 + bw, 2.5), ui.canvas.StrokeStyle { width: 3.0, ink: c_border() })
+                            let mid = bar_h * 0.5
+                            let stk = if bar_h > 3.0 { bar_h - 2.0 } else { 3.0 }
+                            c.line(ui.canvas.Pt.new(2.0, mid), ui.canvas.Pt.new(2.0 + bw, mid), ui.canvas.StrokeStyle { width: stk, ink: c_border() })
                             let frac = if total_bytes > 0 { f.bytes.to_f32() / safe_bytes } else { 0.0 }
                             let fw = bw * frac
                             if fw > 1.0 {
-                                c.line(ui.canvas.Pt.new(2.0, 2.5), ui.canvas.Pt.new(2.0 + fw, 2.5), ui.canvas.StrokeStyle { width: 3.0, ink: pcol })
+                                c.line(ui.canvas.Pt.new(2.0, mid), ui.canvas.Pt.new(2.0 + fw, mid), ui.canvas.StrokeStyle { width: stk, ink: pcol })
                             }
                         }
                     }
@@ -244,32 +264,48 @@ pub fn draw_flows_tab(s: AppState, mut v: ui.View<Msg>) {
 
 /// Render the `Protocols` tab: real protocol distribution sorted by bytes.
 pub fn draw_protocols_tab(s: AppState, proto_stats: [argus_core.ProtocolStat], mut v: ui.View<Msg>) {
-    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
-    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(8.0) })
-    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
-    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
-
-    let vw = logical_dim(s.dpi_scale, v.width())
+    let vw = v.width()
+    let vh = v.height()
     let content_w = if vw - 52.0 > 200.0 { vw - 52.0 } else { 200.0 }
     let total_bytes: u64 = 0
+    let total_pkts: u64 = 0
     for i in 0..proto_stats.len() {
         total_bytes = total_bytes + proto_stats[i].bytes
+        total_pkts = total_pkts + proto_stats[i].packets
     }
+
+    // Fewer protocols than the viewport can hold means taller cards, not an empty lower page.
+    let proto_n = proto_stats.len()
+    let list_h = if vh - 118.0 > 220.0 { vh - 118.0 } else { 220.0 }
+    let per_raw = if proto_n > 0 { list_h / proto_n.to_f32() } else { list_h }
+    let fscale: f32 = if per_raw >= 160.0 { 1.7 } else if per_raw >= 96.0 { 1.0 + (per_raw - 96.0) / 91.0 } else { 1.0 }
+    let show_split = per_raw >= 112.0
+    let rail_h: f32 = if show_split { 7.0 } else { 0.0 }
+    let pad_extra: f32 = if per_raw > 110.0 { (per_raw - 110.0) * 0.12 } else { 0.0 }
+    let pad_cap: f32 = if pad_extra > 12.0 { 12.0 } else { pad_extra }
+
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: ui.Insets.xy(8.0, 8.0 * fscale + pad_cap) })
+    let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 13.0 } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 * fscale } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
+    let st_small = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.2 * fscale, tabular_digits: true } })
 
     v.col("pro_tab", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
         v.text("pt_hdr", "PROTOCOL BREAKDOWN (${proto_stats.len()} observed)", st_title)
         if proto_stats.len() == 0 {
             v.text("pt_empty", "No packets loaded.", st_muted)
         }
-        v.scroll("pt_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.scroll("pt_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 * fscale }) { mut v =>
             if proto_stats.len() > 0 {
-                v.col("pt_dist", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st_card }) { mut v =>
+                v.col("pt_dist", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * fscale, style: st_card }) { mut v =>
                     v.text("ptd_lbl", "BYTE SHARE DISTRIBUTION  —  proportional stacked bar across observed protocols", st_muted)
-                    v.canvas_static("ptd_cv", ui.Size { w: content_w, h: 16.0 }) { mut c =>
+                    v.canvas_static("ptd_cv", ui.Size { w: content_w, h: 16.0 * fscale }) { mut c =>
                         let bw = c.bounds.w - 4.0
                         let x0 = 2.0
-                        c.line(ui.canvas.Pt.new(x0, 8.0), ui.canvas.Pt.new(x0 + bw, 8.0), ui.canvas.StrokeStyle { width: 12.0, ink: c_border() })
+                        let mid = c.bounds.h * 0.5
+                        let stk = if c.bounds.h > 6.0 { c.bounds.h - 4.0 } else { 12.0 }
+                        c.line(ui.canvas.Pt.new(x0, mid), ui.canvas.Pt.new(x0 + bw, mid), ui.canvas.StrokeStyle { width: stk, ink: c_border() })
                         let safe_total = if total_bytes > 0 { total_bytes.to_f32() } else { 1.0 }
                         let acc: f32 = 0.0
                         for pi in 0..proto_stats.len() {
@@ -279,12 +315,38 @@ pub fn draw_protocols_tab(s: AppState, proto_stats: [argus_core.ProtocolStat], m
                             if sw >= 1.5 && acc < 1.0 {
                                 let seg_end = if acc + frac > 1.0 { 1.0 } else { acc + frac }
                                 c.line(
-                                    ui.canvas.Pt.new(x0 + bw * acc, 8.0),
-                                    ui.canvas.Pt.new(x0 + bw * seg_end, 8.0),
-                                    ui.canvas.StrokeStyle { width: 12.0, ink: proto_color(pst.name) },
+                                    ui.canvas.Pt.new(x0 + bw * acc, mid),
+                                    ui.canvas.Pt.new(x0 + bw * seg_end, mid),
+                                    ui.canvas.StrokeStyle { width: stk, ink: proto_color(pst.name) },
                                 )
                             }
                             acc = acc + frac
+                        }
+                    }
+                    if show_split {
+                        v.text("ptd_lbl2", "PACKET SHARE DISTRIBUTION  —  same segments sized by packet count", st_muted)
+                        v.canvas_static("ptd_cv2", ui.Size { w: content_w, h: 12.0 * fscale }) { mut c =>
+                            let bw = c.bounds.w - 4.0
+                            let x0 = 2.0
+                            let mid = c.bounds.h * 0.5
+                            let stk = if c.bounds.h > 5.0 { c.bounds.h - 3.0 } else { 9.0 }
+                            c.line(ui.canvas.Pt.new(x0, mid), ui.canvas.Pt.new(x0 + bw, mid), ui.canvas.StrokeStyle { width: stk, ink: c_border() })
+                            let safe_pkts = if total_pkts > 0 { total_pkts.to_f32() } else { 1.0 }
+                            let acc: f32 = 0.0
+                            for pi in 0..proto_stats.len() {
+                                let pst = proto_stats[pi]
+                                let frac = if total_pkts > 0 { pst.packets.to_f32() / safe_pkts } else { 0.0 }
+                                let sw = bw * frac
+                                if sw >= 1.5 && acc < 1.0 {
+                                    let seg_end = if acc + frac > 1.0 { 1.0 } else { acc + frac }
+                                    c.line(
+                                        ui.canvas.Pt.new(x0 + bw * acc, mid),
+                                        ui.canvas.Pt.new(x0 + bw * seg_end, mid),
+                                        ui.canvas.StrokeStyle { width: stk, ink: proto_color(pst.name) },
+                                    )
+                                }
+                                acc = acc + frac
+                            }
                         }
                     }
                 }
@@ -293,15 +355,31 @@ pub fn draw_protocols_tab(s: AppState, proto_stats: [argus_core.ProtocolStat], m
                 let ps = proto_stats[i]
                 let pct_f = ps.pct_x10.to_f32() / 10.0
                 let pcol = proto_color(ps.name)
-                v.col("ps_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0, style: st_card }) { mut v =>
+                let pkt_x10 = if total_pkts > 0 { (ps.packets * 1000) / total_pkts } else { 0 }
+                let avg_sz = if ps.packets > 0 { ps.bytes / ps.packets } else { 0 }
+                v.col("ps_$i", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * fscale, style: st_card }) { mut v =>
                     v.on_click(.FilterByProtoName(ps.name.clone()))
-                    v.text("ps_l_$i", "${ps.name}   —   ${ps.packets} packets   •   ${fmt_bytes(ps.bytes)}   •   ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}%  (click to filter)", st_text)
-                    v.canvas_static("ps_bar_$i", ui.Size { w: content_w, h: 12.0 }) { mut c =>
+                    v.text("ps_l_$i", "${ps.name}   —   ${ps.packets} packets   •   ${fmt_bytes(ps.bytes)}   •   ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}% of bytes  (click to filter)", st_text)
+                    if show_split {
+                        v.text("ps_s_$i", "avg ${fmt_bytes(avg_sz)}/pkt  •  ${pkt_x10 / 10}.${pkt_x10 % 10}% of packets (thin rail)", st_small)
+                    }
+                    v.canvas_static("ps_bar_$i", ui.Size { w: content_w, h: 12.0 * fscale + rail_h }) { mut c =>
                         let bw = c.bounds.w - 8.0
-                        c.line(ui.canvas.Pt.new(4.0, 6.0), ui.canvas.Pt.new(4.0 + bw, 6.0), ui.canvas.StrokeStyle { width: 8.0, ink: c_border() })
+                        let main_h = c.bounds.h - rail_h
+                        let mid = main_h * 0.5
+                        let stk = if main_h > 5.0 { main_h - 4.0 } else { 8.0 }
+                        c.line(ui.canvas.Pt.new(4.0, mid), ui.canvas.Pt.new(4.0 + bw, mid), ui.canvas.StrokeStyle { width: stk, ink: c_border() })
                         let fw = bw * (pct_f / 100.0)
                         if fw > 1.0 {
-                            c.line(ui.canvas.Pt.new(4.0, 6.0), ui.canvas.Pt.new(4.0 + fw, 6.0), ui.canvas.StrokeStyle { width: 8.0, ink: pcol })
+                            c.line(ui.canvas.Pt.new(4.0, mid), ui.canvas.Pt.new(4.0 + fw, mid), ui.canvas.StrokeStyle { width: stk, ink: pcol })
+                        }
+                        if show_split {
+                            let ry = c.bounds.h - 2.5
+                            c.line(ui.canvas.Pt.new(4.0, ry), ui.canvas.Pt.new(4.0 + bw, ry), ui.canvas.StrokeStyle { width: 3.0, ink: c_border().with_alpha(0.55) })
+                            let pw = bw * (pkt_x10.to_f32() / 1000.0)
+                            if pw > 1.0 {
+                                c.line(ui.canvas.Pt.new(4.0, ry), ui.canvas.Pt.new(4.0 + pw, ry), ui.canvas.StrokeStyle { width: 3.0, ink: pcol.with_alpha(0.6) })
+                            }
                         }
                     }
                 }
@@ -319,8 +397,8 @@ pub fn draw_topology_tab(s: AppState, mut v: ui.View<Msg>) {
 
     let hosts = s.caches.hosts
     let layout = s.caches.topo_full
-    let vw = logical_dim(s.dpi_scale, v.width())
-    let vh = logical_dim(s.dpi_scale, v.height())
+    let vw = v.width()
+    let vh = v.height()
     let cv_w = if vw - 40.0 > 280.0 { vw - 40.0 } else { 280.0 }
     let cv_h = if vh >= 820.0 { 320.0 } else if vh >= 660.0 { 240.0 } else { 176.0 }
 
@@ -352,7 +430,7 @@ pub fn draw_topology_tab(s: AppState, mut v: ui.View<Msg>) {
 
 /// Render the `Diagnostics` tab: full findings, explicit limitations, and clickable evidence jumps.
 pub fn draw_diagnostics_tab(s: AppState, mut v: ui.View<Msg>) {
-    let vw = logical_dim(s.dpi_scale, v.width())
+    let vw = v.width()
     let content_w = if vw - 72.0 > 160.0 { vw - 72.0 } else { 160.0 }
     let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
     let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(9.0) })
@@ -547,21 +625,176 @@ pub fn draw_diff_tab(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
             }
+        } else if !s.has_capture {
+            v.text("df_nocap", "Load a baseline capture (A), then click Compare With Capture B... to compute host, rule, TLS, and DNS diffs.", st_muted)
         } else {
-            v.text("df_empty", "Load a baseline capture (A), then click Compare With Capture B... to compute host, rule, TLS, and DNS diffs.", st_muted)
+            // No capture B yet: pin the tab to the real baseline (A) inventory a diff would compare against.
+            let vw = v.width()
+            let vh = v.height()
+            let tile_cols: u64 = if vw >= 1180.0 { 4 } else if vw >= 820.0 { 3 } else if vw >= 540.0 { 2 } else { 1 }
+            let labels: Vec<str> = []
+            let values: Vec<str> = []
+            labels.push("packets")
+            values.push("${s.report.capture.packet_count}")
+            labels.push("flows")
+            values.push("${s.report.flows.len()}")
+            labels.push("hosts")
+            values.push("${s.caches.hosts.len()}")
+            labels.push("protocols")
+            values.push("${s.caches.protos.len()}")
+            labels.push("capture bytes")
+            values.push(fmt_bytes(s.report.capture.total_bytes))
+            labels.push("duration")
+            values.push(fmt_duration(s.report.capture.duration_ns))
+            labels.push("findings")
+            values.push("${s.report.findings.len()}")
+            labels.push("anomaly pkts")
+            values.push("${s.caches.health.anomaly_packets}")
+            labels.push("dns txns")
+            values.push("${s.report.dns_transactions.len()}")
+            labels.push("tls sessions")
+            values.push("${s.report.tls_sessions.len()}")
+            labels.push("http txns")
+            values.push("${s.report.http_transactions.len()}")
+            labels.push("ws sessions")
+            values.push("${s.report.ws_sessions.len()}")
+            labels.push("dhcp txns")
+            values.push("${s.report.dhcp_transactions.len()}")
+            labels.push("quic pkts")
+            values.push("${s.report.quic_packets.len()}")
+            labels.push("tcp streams")
+            values.push("${s.report.tcp_streams.len()}")
+            labels.push("decrypted recs")
+            values.push("${s.report.decrypted_tls_records.len()}")
+            let n_high: u64 = 0
+            let n_med: u64 = 0
+            for f in s.report.findings {
+                if f.severity == "High" {
+                    n_high = n_high + 1
+                } else if f.severity == "Medium" {
+                    n_med = n_med + 1
+                }
+            }
+            let rx_total: u64 = 0
+            for fl in s.report.flows { rx_total = rx_total + fl.retransmissions }
+            let pkts = s.report.capture.packet_count
+            let an_x10: u64 = if pkts > 0 { (s.caches.health.anomaly_packets * 1000) / pkts } else { 0 }
+            let mean_sz = if pkts > 0 { s.report.capture.total_bytes / pkts } else { 0 }
+            labels.push("tcp pkts")
+            values.push("${s.caches.proto_counts.lookup("TCP") ?? 0}")
+            labels.push("udp pkts")
+            values.push("${s.caches.proto_counts.lookup("UDP") ?? 0}")
+            labels.push("mean pkt")
+            values.push(fmt_bytes(mean_sz))
+            labels.push("anomaly share")
+            values.push("${an_x10 / 10}.${an_x10 % 10}%")
+            labels.push("high sev")
+            values.push("${n_high}")
+            labels.push("medium sev")
+            values.push("${n_med}")
+            labels.push("retrans pkts")
+            values.push("${rx_total}")
+            labels.push("in filter")
+            values.push("${s.caches.filtered.len()}")
+            let tile_n = labels.len()
+            let grid_rows = (tile_n + tile_cols - 1) / tile_cols
+            // Slack grows the type instead of leaving empty tile interiors; tiles hug their content.
+            let tfit = if vh - 300.0 > 240.0 { (vh - 300.0) / 780.0 } else { 1.0 }
+            let tsc: f32 = if tfit > 1.5 { 1.5 } else if tfit < 1.0 { 1.0 } else { tfit }
+            let st_tile = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.xy(10.0, 6.0 * tsc) })
+            let st_val = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 14.5 * tsc, tabular_digits: true } })
+            let st_lab = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 9.6 * tsc } })
+            let st_row = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.8 * tsc, tabular_digits: true } })
+            let st_ct = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 12.2 * tsc } })
+            v.text("df_empty", "Pick a second capture to diff against this baseline: host sets, rule-hit types, TLS negotiation and DNS latency/rcode are compared deterministically.", st_muted)
+            v.scroll("df_base_scroll", ui.Box { w: .Fill, h: .Fill, gap: 6.0 * tsc }){ mut v =>
+                v.col("df_fp_c", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_tile }) { mut v =>
+                    v.text("df_fp_t", "BASELINE (A) FINGERPRINT", st_ct)
+                    v.text("df_fp_v", "fnv1a64 ${s.report.manifest.capture_fingerprint_fnv1a64}  •  engine ${s.report.engine_version}  •  rule set ${s.report.rule_set_version}  •  keylog ${if s.report.manifest.keylog_loaded { "loaded" } else { "not loaded" }}", st_row)
+                }
+                let r: u64 = 0
+                while r < grid_rows {
+                    let row_idx = r * tile_cols
+                    v.row("dfx_r_$r", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Start }) { mut v =>
+                        let c: u64 = 0
+                        while c < tile_cols {
+                            let idx = row_idx + c
+                            if idx < tile_n {
+                                v.col("dfx_t_$idx", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_tile }) { mut v =>
+                                    v.text("dfx_l_$idx", labels[idx], st_lab)
+                                    v.text("dfx_v_$idx", values[idx], st_val)
+                                }
+                            }
+                            c = c + 1
+                        }
+                    }
+                    r = r + 1
+                }
+                if s.caches.protos.len() > 0 {
+                    let mix_total: u64 = 0
+                    for i in 0..s.caches.protos.len() { mix_total = mix_total + s.caches.protos[i].bytes }
+                    v.col("df_mix_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_tile }) { mut v =>
+                        v.text("df_mix_t", "BASELINE (A) PROTOCOL MIX — compared per protocol once B loads", st_ct)
+                        for i in 0..s.caches.protos.len() {
+                            let p = s.caches.protos[i]
+                            let x10 = if mix_total > 0 { (p.bytes * 1000) / mix_total } else { 0 }
+                            v.text("df_mix_$i", "${p.name}  •  ${p.packets} pkts  •  ${fmt_bytes(p.bytes)}  •  ${x10 / 10}.${x10 % 10}% of bytes", st_row)
+                        }
+                    }
+                }
+                if s.caches.hosts.len() > 0 {
+                    let host_n = if s.caches.hosts.len() > 10 { 10 } else { s.caches.hosts.len() }
+                    v.col("df_host_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_tile }) { mut v =>
+                        v.text("df_host_t", "BASELINE (A) TOP TALKERS — host set deltas are the primary diff", st_ct)
+                        for i in 0..host_n {
+                            let h = s.caches.hosts[i]
+                            let hint = if h.role_hint == "" { "" } else { "  •  ${h.role_hint}" }
+                            v.text("df_h_$i", "${h.ip}  •  ${fmt_bytes(h.total_bytes)}  •  ${h.total_packets} pkts  •  ${h.finding_count} findings${hint}", st_row)
+                        }
+                    }
+                }
+                if s.report.findings.len() > 0 {
+                    v.col("df_find_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_tile }) { mut v =>
+                        v.text("df_find_t", "BASELINE (A) FINDINGS — rule-hit type deltas appear once B loads", st_ct)
+                        for i in 0..s.report.findings.len() {
+                            let fd = s.report.findings[i]
+                            v.text("df_f_$i", "${fd.severity}  •  ${fd.rule_id} ${fd.rule_version}  •  ${fd.title}  •  flow #${fd.flow_id}  •  ${fd.evidence.len()} evidence", st_row)
+                        }
+                    }
+                }
+                if s.report.manifest.coverage_gaps.len() > 0 {
+                    v.col("df_gap_c", ui.Box { w: .Fill, h: .Hug, gap: 3.0, style: st_tile }) { mut v =>
+                        v.text("df_gap_t", "KNOWN COVERAGE GAPS IN BASELINE (A)", st_ct)
+                        for gi in 0..s.report.manifest.coverage_gaps.len() {
+                            v.text("df_g_$gi", "• ${s.report.manifest.coverage_gaps[gi]}", st_row)
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 /// Render the `Reports` tab: deterministic JSON preview & native Save-As export.
 pub fn draw_reports_tab(s: AppState, mut v: ui.View<Msg>) {
-    let vw = logical_dim(s.dpi_scale, v.width())
+    let vw = v.width()
+    let vh = v.height()
     let narrow = vw < 760.0
+    // Code type is fitted to the pane (longest JSON line is assumed ~96 glyphs) and the byte
+    // budget follows the visible area, so a big window actually shows more of the report.
+    let json_inner = if vw - 56.0 > 200.0 { vw - 56.0 } else { 200.0 }
+    let json_fit = json_inner / (96.0 * 0.6)
+    let json_cap: f32 = if json_inner > 1500.0 { 17.0 } else if json_inner > 1050.0 { 15.0 } else { 13.5 }
+    let json_pt: f32 = if json_fit > json_cap { json_cap } else if json_fit < 10.5 { 10.5 } else { json_fit }
+    let json_lines = if vh - 120.0 > 200.0 { (vh - 120.0) / (json_pt * 1.42) } else { 14.0 }
+    let json_cols = json_inner / (json_pt * 0.6)
+    let cap_raw: u64 = (json_lines * json_cols).to_u64()
+    let cap_bytes: u64 = if cap_raw > 48000 { 48000 } else if cap_raw < 12000 { 12000 } else { cap_raw }
     let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
     let st_code_card = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(10.0) })
     let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.32)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(if narrow { 9.0 } else { 12.0 }, 6.0), font: ui.Font { size_pt: if narrow { 10.5 } else { 11.5 } } })
     let st_title = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: if narrow { 12.0 } else { 13.0 } } })
-    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: json_pt, tabular_digits: true } })
     let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 11.0 } })
 
     v.col("rep_tab", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0), style: st_panel }) { mut v =>
@@ -588,15 +821,15 @@ pub fn draw_reports_tab(s: AppState, mut v: ui.View<Msg>) {
             v.text("rp_st", s.status_msg, st_muted)
         }
         v.scroll("rp_scroll", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
-            let is_trunc = s.json_preview.len() > 6000
+            let is_trunc = s.json_preview.len() > cap_bytes
             let preview = if is_trunc {
-                let end = s.json_preview.floor_char_boundary(6000)
+                let end = s.json_preview.floor_char_boundary(cap_bytes)
                 s.json_preview[0..end].clone()
             } else {
                 s.json_preview.clone()
             }
             if is_trunc {
-                v.text("rp_trunc", "Showing first 6,000 bytes of ${s.json_preview.len()} bytes. Click 'Export JSON Report...' for the full file.", st_muted)
+                v.text("rp_trunc", "Showing the first ${cap_bytes} bytes of ${s.json_preview.len()} — sized to this window. Export JSON for the full file.", st_muted)
             }
             v.col("rp_code", ui.Box { w: .Fill, h: .Hug, gap: 0.0, style: st_code_card }) { mut v =>
                 v.text("rp_json", preview, st_text)

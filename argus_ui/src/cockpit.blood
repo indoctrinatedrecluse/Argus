@@ -4,6 +4,9 @@ priv struct CockpitLayout {
     left_w: f32
     right_w: f32
     center_w: f32
+    main_h: f32
+    topbar_h: f32
+    status_h: f32
     topo_h: f32
     graph_w: f32
     graph_h: f32
@@ -21,25 +24,99 @@ priv struct CockpitLayout {
     det_h: f32
 }
 
-priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
-    let left_w = if vw >= 1320.0 {
-        176.0
-    } else if vw >= 1040.0 {
+priv fn sidebar_fit(vw: f32, left0: f32, right0: f32, center_min: f32) -> (f32, f32) {
+    let gap_both = if left0 > 0.0 && right0 > 0.0 { 10.0 } else { 0.0 }
+    let gap_one = if left0 > 0.0 || right0 > 0.0 { 5.0 } else { 0.0 }
+    let gap_for_both = if gap_both > 0.0 { gap_both } else { gap_one }
+    let both_center = vw - 12.0 - left0 - right0 - gap_for_both
+    if both_center >= center_min {
+        (left0, right0)
+    } else if left0 > 0.0 && vw - 17.0 - left0 >= center_min {
+        (left0, 0.0)
+    } else if right0 > 0.0 && vw - 17.0 - right0 >= center_min {
+        (0.0, right0)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+priv fn shell_heights(vw: f32) -> (f32, f32) {
+    let topbar_h: f32 = if vw < 840.0 {
+        48.0
+    } else if vw < 1020.0 {
+        54.0
+    } else {
+        58.0
+    }
+    let status_h: f32 = if vw < 840.0 {
+        24.0
+    } else if vw < 1020.0 {
+        30.0
+    } else {
+        36.0
+    }
+    (topbar_h, status_h)
+}
+
+priv fn cockpit_hud_fit(inner_cw: f32) -> (bool, f32, f32) {
+    let hud0 = if inner_cw >= 760.0 {
+        178.0
+    } else if inner_cw >= 620.0 {
         162.0
-    } else if vw >= 820.0 {
+    } else if inner_cw >= 500.0 {
         148.0
     } else {
-        0.0
+        132.0
     }
-    let right_w = if vw >= 1280.0 {
-        224.0
-    } else if vw >= 1040.0 {
-        196.0
-    } else if vw >= 940.0 {
-        178.0
+    let graph_raw = inner_cw - hud0 - 5.0
+    if inner_cw >= 470.0 && graph_raw >= 220.0 {
+        (true, hud0, graph_raw)
+    } else {
+        (false, 0.0, inner_cw)
+    }
+}
+
+priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
+    let (topbar_h, status_h) = shell_heights(vw)
+    let main_raw = vh - topbar_h - status_h - 12.0
+    let main_h = if main_raw > 220.0 { main_raw } else { 220.0 }
+
+    let left0 = if vw >= 1320.0 {
+        176.0
+    } else if vw >= 1080.0 {
+        162.0
+    } else if vw >= 880.0 {
+        148.0
+    } else if vw >= 700.0 {
+        132.0
+    } else if vw >= 560.0 {
+        118.0
     } else {
         0.0
     }
+    let right0 = if vw >= 1280.0 {
+        208.0
+    } else if vw >= 1080.0 {
+        188.0
+    } else if vw >= 880.0 {
+        178.0
+    } else if vw >= 720.0 {
+        158.0
+    } else if vw >= 620.0 {
+        142.0
+    } else {
+        0.0
+    }
+    let center_min = if vw >= 900.0 {
+        360.0
+    } else if vw >= 700.0 {
+        320.0
+    } else if vw >= 560.0 {
+        280.0
+    } else {
+        220.0
+    }
+    let (left_w, right_w) = sidebar_fit(vw, left0, right0, center_min)
     let side_gaps = if left_w > 0.0 && right_w > 0.0 {
         10.0
     } else if left_w > 0.0 || right_w > 0.0 {
@@ -48,75 +125,170 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
         0.0
     }
     let center_raw = vw - 12.0 - left_w - right_w - side_gaps
-    let center_w = if center_raw > 360.0 { center_raw } else { 360.0 }
-    let inner_cw = if center_w - 12.0 > 240.0 { center_w - 12.0 } else { 240.0 }
-    let show_hud = inner_cw >= 560.0
-    let hud_w = if inner_cw >= 800.0 { 178.0 } else if inner_cw >= 640.0 { 162.0 } else { 148.0 }
-    let graph_w = if show_hud {
-        let g = inner_cw - hud_w - 5.0
-        if g > 280.0 { g } else { 280.0 }
-    } else {
-        inner_cw
-    }
+    let center_w = if center_raw > 220.0 { center_raw } else { 220.0 }
+    let inner_cw = if center_w - 12.0 > 200.0 { center_w - 12.0 } else { 200.0 }
+    let (show_hud, hud_w, graph_w) = cockpit_hud_fit(inner_cw)
 
-    let main_h = if vh - 108.0 > 240.0 { vh - 108.0 } else { 240.0 }
-    let topo_h = if main_h >= 740.0 {
-        200.0
-    } else if main_h >= 540.0 {
+    let topo0 = if main_h >= 760.0 {
+        210.0
+    } else if main_h >= 620.0 {
         176.0
-    } else if main_h >= 400.0 {
-        136.0
+    } else if main_h >= 480.0 {
+        144.0
+    } else if main_h >= 360.0 {
+        112.0
+    } else if main_h >= 280.0 {
+        92.0
     } else {
-        104.0
+        76.0
     }
-    let graph_h = if topo_h - 48.0 > 58.0 { topo_h - 48.0 } else { 58.0 }
-    let tl_h = if main_h >= 740.0 {
-        106.0
-    } else if main_h >= 540.0 {
-        84.0
-    } else if main_h >= 400.0 {
-        68.0
+    let tl0 = if main_h >= 760.0 {
+        112.0
+    } else if main_h >= 620.0 {
+        92.0
+    } else if main_h >= 480.0 {
+        72.0
+    } else if main_h >= 360.0 {
+        58.0
+    } else if main_h >= 280.0 {
+        48.0
     } else {
-        62.0
+        40.0
+    }
+    let topo_min = if topo0 > 70.0 { 70.0 } else { topo0 }
+    let tl_min = if tl0 > 40.0 { 40.0 } else { tl0 }
+    let overflow = topo0 + tl0 + 14.0 + 80.0 - main_h
+    let tl_after = if overflow <= 0.0 {
+        tl0
+    } else if tl0 - tl_min >= overflow {
+        tl0 - overflow
+    } else {
+        tl_min
+    }
+    let tl_used = tl0 - tl_after
+    let overflow_topo = if overflow > tl_used { overflow - tl_used } else { 0.0 }
+    let topo_h = if overflow_topo <= 0.0 {
+        topo0
+    } else if topo0 - topo_min >= overflow_topo {
+        topo0 - overflow_topo
+    } else {
+        topo_min
     }
     let tl_w = if center_w - 12.0 > 200.0 { center_w - 12.0 } else { 200.0 }
-    let bot_raw = main_h - topo_h - tl_h - 14.0
-    let bot_h = if bot_raw > 96.0 { bot_raw } else { 96.0 }
-    let rows_raw = if bot_h > 48.0 { ((bot_h - 48.0) / 18.5).to_u64() } else { 3 }
-    let rows_per_page = if rows_raw >= 3 { rows_raw } else { 3 }
-    let det_h = if bot_h >= 430.0 {
-        130.0
-    } else if bot_h >= 330.0 {
-        108.0
-    } else if bot_h >= 240.0 {
-        98.0
-    } else if bot_h >= 190.0 {
-        76.0
-    } else if bot_h >= 150.0 {
-        56.0
+    let bot_raw = main_h - topo_h - tl_after - 14.0
+    // Tall windows: cap the packet/inspector pane, then hand the surplus to the map and timeline.
+    let bot_cap0 = if main_h >= 900.0 {
+        560.0
+    } else if main_h >= 700.0 {
+        470.0
+    } else if main_h >= 560.0 {
+        380.0
     } else {
-        50.0
+        0.0
     }
-    let list_w0 = if center_w >= 900.0 {
-        center_w * 0.40
-    } else if center_w >= 640.0 {
+    let bot_capped = if bot_cap0 > 0.0 && bot_raw > bot_cap0 { bot_cap0 } else { bot_raw }
+    let surplus = bot_raw - bot_capped
+    let topo_room = if 460.0 - topo_h > 0.0 { 460.0 - topo_h } else { 0.0 }
+    let topo_grow = if surplus < topo_room { surplus } else { topo_room }
+    let tl_room = if 176.0 - tl_after > 0.0 { 176.0 - tl_after } else { 0.0 }
+    let tl_surplus = surplus - topo_grow
+    let tl_grow = if tl_surplus < tl_room { tl_surplus } else { tl_room }
+    let topo_fit = topo_h + topo_grow
+    let tl_h = tl_after + tl_grow
+    let bot_raw2 = bot_capped + (surplus - topo_grow - tl_grow)
+    let bot_h = if bot_raw2 > 80.0 { bot_raw2 } else { 80.0 }
+    let graph_h = if topo_fit - 48.0 > 50.0 { topo_fit - 48.0 } else { 50.0 }
+    // Row pitch is 16.5pt + 2.0pt gap; keep the page count inside the pane so no row spills.
+    let rows_raw = if bot_h > 44.0 { ((bot_h - 44.0) / 18.6).to_u64() } else { 2 }
+    let rows_per_page = if rows_raw >= 2 { rows_raw } else { 2 }
+    let det_raw = bot_h * 0.34
+    let det_lo = if det_raw > 38.0 { det_raw } else { 38.0 }
+    let det_h = if det_lo < 220.0 { det_lo } else { 220.0 }
+    let list_w0 = if center_w >= 1100.0 {
         center_w * 0.48
+    } else if center_w >= 900.0 {
+        center_w * 0.45
+    } else if center_w >= 680.0 {
+        center_w * 0.52
+    } else if center_w >= 500.0 {
+        center_w * 0.56
     } else {
-        center_w * 0.42
+        center_w * 0.58
     }
-    let list_w = if center_w - 5.0 - list_w0 >= 170.0 { list_w0 } else if center_w - 175.0 > 100.0 { center_w - 175.0 } else { 100.0 }
+    let list_w = if center_w - 5.0 - list_w0 >= 140.0 {
+        list_w0
+    } else if center_w - 145.0 > 100.0 {
+        center_w - 145.0
+    } else {
+        100.0
+    }
     let inspector_w = if center_w - 5.0 - list_w >= 100.0 { center_w - 5.0 - list_w } else { 100.0 }
 
-    let nav_h = if main_h >= 740.0 { 174.0 } else if main_h >= 540.0 { 122.0 } else { 88.0 }
-    let conv_h = if main_h >= 740.0 { 128.0 } else if main_h >= 540.0 { 76.0 } else { 52.0 }
-    let tt_cap: u64 = if main_h >= 740.0 { 4 } else if main_h >= 540.0 { 3 } else { 2 }
-    let proto_cap: u64 = if topo_h >= 196.0 { 4 } else if topo_h >= 180.0 { 3 } else if topo_h >= 150.0 { 2 } else { 1 }
+    let nav0 = if main_h >= 880.0 {
+        174.0
+    } else if main_h >= 760.0 {
+        156.0
+    } else if main_h >= 620.0 {
+        138.0
+    } else if main_h >= 480.0 {
+        122.0
+    } else if main_h >= 360.0 {
+        92.0
+    } else {
+        74.0
+    }
+    let conv0 = if main_h >= 1040.0 {
+        156.0
+    } else if main_h >= 880.0 {
+        128.0
+    } else if main_h >= 760.0 {
+        112.0
+    } else if main_h >= 620.0 {
+        96.0
+    } else if main_h >= 480.0 {
+        72.0
+    } else if main_h >= 360.0 {
+        52.0
+    } else {
+        36.0
+    }
+    let tt_cap: u64 = if main_h >= 1040.0 { 9 } else if main_h >= 880.0 { 6 } else if main_h >= 760.0 { 5 } else if main_h >= 620.0 { 4 } else if main_h >= 480.0 { 2 } else { 1 }
+    // Shrink the two fixed-height lists before the always-present headers/fields overflow the panel.
+    let tt_used = tt_cap.to_f32() * 22.0
+    let side_fixed: f32 = 216.0
+    let sf_min: f32 = 40.0
+    let side_avail_raw = main_h - side_fixed - tt_used - sf_min
+    let side_avail = if side_avail_raw > 60.0 { side_avail_raw } else { 60.0 }
+    let side_over = nav0 + conv0 - side_avail
+    let conv_h = if side_over <= 0.0 {
+        conv0
+    } else if conv0 - 34.0 >= side_over {
+        conv0 - side_over
+    } else {
+        34.0
+    }
+    let conv_shrink = conv0 - conv_h
+    let nav_over = if side_over > conv_shrink { side_over - conv_shrink } else { 0.0 }
+    let nav_h = if nav_over <= 0.0 {
+        nav0
+    } else if nav0 - 54.0 >= nav_over {
+        nav0 - nav_over
+    } else {
+        54.0
+    }
+    // Protocol bars eat the HUD column's leftover height (row pitch ~16pt) instead of leaving a hole.
+    let proto_room = topo_fit - 138.0
+    let proto_raw: u64 = if proto_room >= 16.0 { (proto_room / 16.0).to_u64() } else { 1 }
+    let proto_cap: u64 = if proto_raw > 12 { 12 } else { proto_raw }
 
     CockpitLayout {
         left_w: left_w,
         right_w: right_w,
         center_w: center_w,
-        topo_h: topo_h,
+        main_h: main_h,
+        topbar_h: topbar_h,
+        status_h: status_h,
+        topo_h: topo_fit,
         graph_w: graph_w,
         graph_h: graph_h,
         show_hud: show_hud,
@@ -135,32 +307,48 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
 }
 
 priv fn draw_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
-    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(6.0) })
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.5 } })
-    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font { size_pt: 9.0 } })
-    let st_nav_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(5.0, 1.5), font: ui.Font { size_pt: 8.5, tabular_digits: true } })
-    let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(6.0, 3.0), font: ui.Font { size_pt: 9.5 } })
+    let narrow_side = lay.left_w < 145.0
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(5.0, if narrow_side { 4.0 } else { 6.0 }) })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if narrow_side { 8.2 } else { 9.0 } }, text_trim: ui.TextTrim.Cap })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(if narrow_side { 4.0 } else { 5.0 }, if narrow_side { 1.5 } else { 2.0 }), font: ui.Font { size_pt: if narrow_side { 8.5 } else { 9.5 } }, text_trim: ui.TextTrim.Cap })
+    let st_nav_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(if narrow_side { 4.0 } else { 5.0 }, if narrow_side { 1.2 } else { 1.5 }), font: ui.Font { size_pt: if narrow_side { 8.3 } else { 8.9 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+    // Conversation labels carry two full endpoints, so they stay one step smaller to avoid clipping.
+    let st_conv_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(if narrow_side { 4.0 } else { 5.0 }, if narrow_side { 1.2 } else { 1.5 }), font: ui.Font { size_pt: if narrow_side { 8.0 } else { 8.5 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+    let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(if narrow_side { 4.0 } else { 6.0 }, if narrow_side { 2.0 } else { 3.0 }), font: ui.Font { size_pt: if narrow_side { 8.8 } else { 10.0 } } })
     let hosts = s.caches.hosts
     let bar_w = if lay.left_w - 12.0 > 40.0 { lay.left_w - 12.0 } else { 40.0 }
+    let all_lbl = if narrow_side { "All  ${s.report.packets.len()}" } else { "All Packets  ${s.report.packets.len()}" }
+    let ws_lbl = if narrow_side { "WS  ${proto_count(s, "WS")}" } else { "WebSocket  ${proto_count(s, "WS")}" }
 
     v.col("sidebar", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_panel }) { mut v =>
-        v.text("nav_hdr", "NAVIGATION", st_muted)
+        v.text_box("nav_hdr", "NAVIGATION", .Fill, .Hug, st_muted)
         v.scroll("nav_p_scr", ui.Box { w: .Fill, h: .Fixed { pt: lay.nav_h }, gap: 2.0 }) { mut v =>
-            v.button_styled("pf_0", "All Packets  ${s.report.packets.len()}", if s.proto_filter == 0u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(0u8))
-            v.button_styled("pf_1", "TCP  ${proto_count(s, "TCP")}", if s.proto_filter == 1u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(1u8))
-            v.button_styled("pf_2", "UDP  ${proto_count(s, "UDP")}", if s.proto_filter == 2u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(2u8))
-            v.button_styled("pf_4", "TLS  ${proto_count(s, "TLS")}", if s.proto_filter == 4u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(4u8))
-            v.button_styled("pf_5", "HTTP  ${proto_count(s, "HTTP")}", if s.proto_filter == 5u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(5u8))
-            v.button_styled("pf_3", "DNS  ${proto_count(s, "DNS")}", if s.proto_filter == 3u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(3u8))
-            v.button_styled("pf_9", "QUIC  ${proto_count(s, "QUIC")}", if s.proto_filter == 9u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(9u8))
-            v.button_styled("pf_7", "WebSocket  ${proto_count(s, "WS")}", if s.proto_filter == 7u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(7u8))
-            v.button_styled("pf_8", "DHCP  ${proto_count(s, "DHCP")}", if s.proto_filter == 8u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(8u8))
-            v.button_styled("pf_6", "ARP  ${proto_count(s, "ARP")}", if s.proto_filter == 6u8 { st_tab_on } else { st_nav_row }, .SelectProtoFilter(6u8))
+            let nav_lbls: [str] = [
+                all_lbl,
+                "TCP  ${proto_count(s, "TCP")}",
+                "UDP  ${proto_count(s, "UDP")}",
+                "TLS  ${proto_count(s, "TLS")}",
+                "HTTP  ${proto_count(s, "HTTP")}",
+                "DNS  ${proto_count(s, "DNS")}",
+                "QUIC  ${proto_count(s, "QUIC")}",
+                ws_lbl,
+                "DHCP  ${proto_count(s, "DHCP")}",
+                "ARP  ${proto_count(s, "ARP")}",
+            ]
+            let nav_ids: [u8] = [0u8, 1u8, 2u8, 4u8, 5u8, 3u8, 9u8, 7u8, 8u8, 6u8]
+            let nav_fit: u64 = if lay.nav_h >= 18.0 { (lay.nav_h / 18.0).to_u64() } else { 1 }
+            let nav_n = if nav_ids.len() < nav_fit { nav_ids.len() } else { nav_fit }
+            for ni in 0..nav_n {
+                v.button_box("pf_$ni", nav_lbls[ni], .Fill, .Hug, if s.proto_filter == nav_ids[ni] { st_tab_on } else { st_nav_row }, .SelectProtoFilter(nav_ids[ni]))
+            }
         }
 
-        v.text("flw_hdr", "CONVERSATIONS (${s.report.flows.len()})", st_muted)
+        v.text_box("flw_hdr", "CONVERSATIONS (${s.report.flows.len()})", .Fill, .Hug, st_muted)
         v.scroll("flw_scroll", ui.Box { w: .Fill, h: .Fixed { pt: lay.conv_h }, gap: 2.0 }) { mut v =>
-            for f in s.report.flows {
+            let conv_fit: u64 = if lay.conv_h >= 18.0 { (lay.conv_h / 18.0).to_u64() } else { 1 }
+            let conv_n = if s.report.flows.len() < conv_fit { s.report.flows.len() } else { conv_fit }
+            for fi in 0..conv_n {
+                let f = s.report.flows[fi]
                 let ha = endpoint_host(f.endpoint_a)
                 let hb = endpoint_host(f.endpoint_b)
                 let conv_lbl = if lay.left_w >= 160.0 {
@@ -168,11 +356,11 @@ priv fn draw_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
                 } else {
                     "$ha ↔ $hb"
                 }
-                v.button_styled("fl_${f.id}", conv_lbl, if s.flow_filter == f.id { st_tab_on } else { st_nav_row }, .SelectFlowFilter(f.id))
+                v.button_box("fl_${f.id}", conv_lbl, .Fill, .Hug, if s.flow_filter == f.id { st_tab_on } else { st_conv_row }, .SelectFlowFilter(f.id))
             }
         }
 
-        v.text("tt_hdr", "TOP TALKERS (${hosts.len()})", st_muted)
+        v.text_box("tt_hdr", "TOP TALKERS (${hosts.len()})", .Fill, .Hug, st_muted)
         let tt_cap = if hosts.len() < lay.tt_cap { hosts.len() } else { lay.tt_cap }
         let tt_max: f32 = if hosts.len() > 0 && hosts[0].total_bytes > 0 { hosts[0].total_bytes.to_f32() } else { 1.0 }
         let sum_bytes: f32 = 0.0
@@ -182,8 +370,9 @@ priv fn draw_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
             let h = hosts[ti]
             let share = h.total_bytes.to_f32() / tt_max
             let pct = ((h.total_bytes.to_f32() / sum_safe) * 100.0).to_i64()
+            let tt_lbl = if narrow_side { "${h.ip}  ${pct}%" } else { "${h.ip}  ${fmt_bytes(h.total_bytes)}  ${pct}%" }
             v.col("tt_w_$ti", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
-                v.button_styled("tt_$ti", "${h.ip} ${fmt_bytes(h.total_bytes)} ${pct}%", st_nav_row, .FilterByHost(h.ip.clone()))
+                v.button_box("tt_$ti", tt_lbl, .Fill, .Hug, st_nav_row, .FilterByHost(h.ip.clone()))
                 v.canvas_static("tt_b_$ti", ui.Size { w: bar_w, h: 5.0 }) { mut c =>
                     c.line(ui.canvas.Pt.new(0.0, 2.5), ui.canvas.Pt.new(bar_w, 2.5), ui.canvas.StrokeStyle { width: 3.0, ink: c_border() })
                     let fw = bar_w * share
@@ -195,33 +384,41 @@ priv fn draw_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
             }
         }
 
-        v.text("flt_hdr", "FILTERS (Ctrl+F) / GOTO (Ctrl+G)", st_muted)
-        v.field("flt_input", "tcp && tls", s.filter_text, ui.FieldSpec { h: .Fixed { pt: 22.0 }, style: st_field }, { move txt => .SetFilterText(txt) })
+        v.text_box("flt_hdr", if narrow_side { "FILTERS / GOTO" } else { "FILTERS (Ctrl+F) / GOTO (Ctrl+G)" }, .Fill, .Hug, st_muted)
+        v.field("flt_input", "tcp && tls", s.filter_text, ui.FieldSpec { h: .Fixed { pt: if narrow_side { 20.0 } else { 22.0 } }, style: st_field }, { move txt => .SetFilterText(txt) })
         if s.caches.filter_error.len() > 0 {
-            let st_err = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 8.5 } })
-            v.text("flt_err", s.caches.filter_error, st_err)
+            let st_err = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: if narrow_side { 7.8 } else { 8.5 } }, text_trim: ui.TextTrim.Cap })
+            v.text_box("flt_err", s.caches.filter_error, .Fill, .Hug, st_err)
         }
         v.row("srch_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
             v.field("srch_in", "Payload / 0xhex", s.search_query, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: st_field }, { move q => .SetSearchQuery(q) })
-            v.button_styled("srch_btn", "Find", st_tab_on, .RunPayloadSearch)
+            v.button_styled("srch_btn", if narrow_side { "F" } else { "Find" }, st_tab_on, .RunPayloadSearch)
         }
         v.row("goto_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
             v.field("goto_in", "pkt #", s.goto_input, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: st_field }, { move g => .SetGotoInput(g) })
             v.button_styled("goto_btn", "Go", st_tab_on, .GotoPacket)
-            v.button_styled("zm_s", "[", st_nav_row, .ZoomSetStart)
-            v.button_styled("zm_e", "]", st_nav_row, .ZoomSetEnd)
+            if !narrow_side {
+                v.button_styled("zm_s", "[", st_nav_row, .ZoomSetStart)
+                v.button_styled("zm_e", "]", st_nav_row, .ZoomSetEnd)
+            }
             if s.zoom_active {
                 v.button_styled("zm_r", "×", st_tab_on, .ZoomReset)
             }
         }
-        v.text("sf_hdr", "SAVED FILTERS", st_muted)
+        v.text_box("sf_hdr", "SAVED FILTERS", .Fill, .Hug, st_muted)
         v.row("sf_add_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
             v.field("sf_name_in", "Label", s.new_filter_name, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: st_field }, { move nm => .SetNewFilterName(nm) })
             v.button_styled("sf_add_btn", "+", st_tab_on, .AddCustomFilter)
         }
         v.scroll("sf_scr", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
-            v.button_styled("sf_anom", "★ Anomalies", st_nav_row, .SetFilterText("has_finding"))
-            for sfi in 0..s.ui_prefs.saved_filters.len() {
+            let sf_fit: u64 = if lay.main_h >= 620.0 { 6 } else if lay.main_h >= 480.0 { 4 } else { 2 }
+            let sf_rows = s.ui_prefs.saved_filters.len() + 1u64
+            let sf_show = if sf_rows < sf_fit { sf_rows } else { sf_fit }
+            if sf_show >= 1 {
+                v.button_box("sf_anom", "★ Anomalies", .Fill, .Hug, st_nav_row, .SetFilterText("has_finding"))
+            }
+            let sf_cap = if sf_show > 1 { sf_show - 1u64 } else { 0u64 }
+            for sfi in 0..sf_cap {
                 let sf = s.ui_prefs.saved_filters[sfi]
                 v.row("sf_row_$sfi", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
                     v.button_box("sf_u_$sfi", "☆ ${sf.name}", .Fill, .Hug, st_nav_row, .SetFilterText(sf.expr.clone()))
@@ -229,28 +426,29 @@ priv fn draw_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
                 }
             }
             if s.proto_filter != 0u8 || s.flow_filter > 0 || s.filter_text.len() > 0 {
-                v.button_styled("clr_flt", "Clear Filters", st_tab_on, .ClearFilters)
+                v.button_box("clr_flt", "Clear Filters", .Fill, .Hug, st_tab_on, .ClearFilters)
             }
         }
     }
 }
 
 priv fn draw_topo_wrap(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
-    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.0 } })
-    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.0 } })
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.5 } })
+    let tiny_graph = lay.graph_w < 380.0
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(if tiny_graph { 4.0 } else { 6.0 }, if tiny_graph { 1.5 } else { 2.0 }), font: ui.Font { size_pt: if tiny_graph { 8.2 } else { 9.0 } }, text_trim: ui.TextTrim.Cap })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(if tiny_graph { 4.0 } else { 6.0 }, if tiny_graph { 1.5 } else { 2.0 }), font: ui.Font { size_pt: if tiny_graph { 8.2 } else { 9.0 } }, text_trim: ui.TextTrim.Cap })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if tiny_graph { 7.8 } else { 8.5 } }, text_trim: ui.TextTrim.Cap })
     let g_w = lay.graph_w
     let g_h = lay.graph_h
     let compact = g_w < 520.0
     v.col("topo_wrap", ui.Box { w: .Fixed { pt: g_w }, h: .Fill, gap: 3.0 }) { mut v =>
-        v.row("cv_sw_row", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-            v.button_styled("cv_topo", if compact { "Topo" } else { "Topology" }, if s.center_view == .Topology { st_tab_on } else { st_tab }, .SelectCenterView(.Topology))
-            v.button_styled("cv_fg", if compact { "Flows" } else { "Flow Graph" }, if s.center_view == .FlowGraph { st_tab_on } else { st_tab }, .SelectCenterView(.FlowGraph))
-            v.button_styled("cv_seq", if compact { "Seq" } else { "Seq (TCP)" }, if s.center_view == .SequenceTcp { st_tab_on } else { st_tab }, .SelectCenterView(.SequenceTcp))
-            v.button_styled("cv_tm", if compact { "Win" } else { "TCP Win" }, if s.center_view == .TcpMetrics { st_tab_on } else { st_tab }, .SelectCenterView(.TcpMetrics))
-            v.button_styled("cv_sm", if compact { "Svc" } else { "Service Map" }, if s.center_view == .ServiceMap { st_tab_on } else { st_tab }, .SelectCenterView(.ServiceMap))
-            if g_w >= 540.0 {
-                v.text("topo_lbl", "${s.caches.hosts.len()}h • ${s.report.flows.len()}f", st_muted)
+        v.row("cv_sw_row", ui.Box { w: .Fill, h: .Hug, gap: if tiny_graph { 2.0 } else { 3.0 }, align: .Center }) { mut v =>
+            v.button_box("cv_topo", if tiny_graph { "Top" } else if compact { "Topo" } else { "Topology" }, .Hug, .Hug, if s.center_view == .Topology { st_tab_on } else { st_tab }, .SelectCenterView(.Topology))
+            v.button_box("cv_fg", if tiny_graph { "Flw" } else if compact { "Flows" } else { "Flow Graph" }, .Hug, .Hug, if s.center_view == .FlowGraph { st_tab_on } else { st_tab }, .SelectCenterView(.FlowGraph))
+            v.button_box("cv_seq", "Seq", .Hug, .Hug, if s.center_view == .SequenceTcp { st_tab_on } else { st_tab }, .SelectCenterView(.SequenceTcp))
+            v.button_box("cv_tm", "Win", .Hug, .Hug, if s.center_view == .TcpMetrics { st_tab_on } else { st_tab }, .SelectCenterView(.TcpMetrics))
+            v.button_box("cv_sm", "Svc", .Hug, .Hug, if s.center_view == .ServiceMap { st_tab_on } else { st_tab }, .SelectCenterView(.ServiceMap))
+            if g_w >= 420.0 {
+                v.text_box("topo_lbl", "${s.caches.hosts.len()}h • ${s.report.flows.len()}f", .Fill, .Hug, st_muted)
             }
         }
         match s.center_view {
@@ -269,11 +467,11 @@ priv fn draw_hud_column(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
     let compact = lay.topo_h < 184.0
     let ultra = lay.topo_h < 140.0
     let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: if ultra { ui.Insets.xy(4.0, 1.0) } else { ui.Insets.xy(4.0, 2.0) } })
-    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: if ultra { 8.0 } else { 9.0 } }, text_trim: ui.TextTrim.Cap })
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if ultra { 7.5 } else { 8.0 } }, text_trim: ui.TextTrim.Cap })
-    let st_leg_ok = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: if ultra { 7.5 } else { 8.0 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
-    let st_leg_wn = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: if ultra { 7.5 } else { 8.0 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
-    let st_leg_bd = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: if ultra { 7.5 } else { 8.0 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: if ultra { 8.6 } else { 9.8 } }, text_trim: ui.TextTrim.Cap })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if ultra { 8.0 } else { 8.8 } }, text_trim: ui.TextTrim.Cap })
+    let st_leg_ok = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: if ultra { 8.0 } else { 8.8 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+    let st_leg_wn = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: if ultra { 8.0 } else { 8.8 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+    let st_leg_bd = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: if ultra { 8.0 } else { 8.8 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
     let hosts = s.caches.hosts
     let health = s.caches.health
     let proto_stats = s.caches.protos
@@ -314,7 +512,8 @@ priv fn draw_hud_column(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
         }
 
         // Flow Health donut + colored legend
-        v.col("hud_health", ui.Box { w: .Fill, h: .Hug, gap: 0.5, style: st_card }) { mut v =>
+        if lay.topo_h >= 118.0 {
+            v.col("hud_health", ui.Box { w: .Fill, h: .Hug, gap: 0.5, style: st_card }) { mut v =>
             v.text_box("hh_t", "Flow Health", .Fill, .Hug, st_text)
             let d_s: f32 = if ultra { 26.0 } else if compact { 32.0 } else { 42.0 }
             let d_r: f32 = if ultra { 8.5 } else if compact { 10.5 } else { 14.0 }
@@ -340,21 +539,24 @@ priv fn draw_hud_column(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
                 }
             }
         }
+        }
 
         // Protocols by bytes with colored mini bars
-        v.col("hud_proto", ui.Box { w: .Fill, h: .Fill, gap: 0.5, style: st_card }) { mut v =>
-            v.text_box("hp_t", "Protocols (bytes)", .Fill, .Hug, st_text)
-            let p_cap = if proto_stats.len() < lay.proto_cap { proto_stats.len() } else { lay.proto_cap }
-            for pi in 0..p_cap {
-                let ps = proto_stats[pi]
-                let share = ps.pct_x10.to_f32() / 1000.0
-                let pcol = proto_color(ps.name)
-                let st_plabel = v.style(ui.Style { color: .Some(pcol), font: ui.Font { size_pt: 8.0, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
-                v.text_box("pb_$pi", "${ps.name} ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}%", .Fill, .Hug, st_plabel)
-                v.canvas_static("pbb_$pi", ui.Size { w: bar_w, h: 4.0 }) { mut c =>
-                    c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(bar_w, 2.0), ui.canvas.StrokeStyle { width: 2.5, ink: c_border() })
-                    if share > 0.01 {
-                        c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(bar_w * share, 2.0), ui.canvas.StrokeStyle { width: 2.5, ink: pcol })
+        if lay.topo_h >= 152.0 {
+            v.col("hud_proto", ui.Box { w: .Fill, h: .Fill, gap: 0.5, style: st_card }) { mut v =>
+                v.text_box("hp_t", "Protocols (bytes)", .Fill, .Hug, st_text)
+                let p_cap = if proto_stats.len() < lay.proto_cap { proto_stats.len() } else { lay.proto_cap }
+                for pi in 0..p_cap {
+                    let ps = proto_stats[pi]
+                    let share = ps.pct_x10.to_f32() / 1000.0
+                    let pcol = proto_color(ps.name)
+                    let st_plabel = v.style(ui.Style { color: .Some(pcol), font: ui.Font { size_pt: if ultra { 8.0 } else { 8.8 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+                    v.text_box("pb_$pi", "${ps.name} ${ps.pct_x10 / 10}.${ps.pct_x10 % 10}%", .Fill, .Hug, st_plabel)
+                    v.canvas_static("pbb_$pi", ui.Size { w: bar_w, h: 4.0 }) { mut c =>
+                        c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(bar_w, 2.0), ui.canvas.StrokeStyle { width: 2.5, ink: c_border() })
+                        if share > 0.01 {
+                            c.line(ui.canvas.Pt.new(0.0, 2.0), ui.canvas.Pt.new(bar_w * share, 2.0), ui.canvas.StrokeStyle { width: 2.5, ink: pcol })
+                        }
                     }
                 }
             }
@@ -363,15 +565,21 @@ priv fn draw_hud_column(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_right_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
-    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(6.0) })
-    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(5.0) })
-    let st_card_sel = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, radius: 4.0, pad: ui.Insets.all(5.0) })
-    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 9.5 } })
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.5 } })
-    let st_meta = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.0, tabular_digits: true } })
-    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.0 } })
-    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.0 } })
-    let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.32)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(5.0, 2.0), font: ui.Font { size_pt: 9.0 } })
+    let narrow_side = lay.right_w < 170.0
+    let pad = if narrow_side { ui.Insets.xy(4.0, 3.0) } else { ui.Insets.all(5.0) }
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(if narrow_side { 4.0 } else { 6.0 }, if narrow_side { 4.0 } else { 6.0 }) })
+    let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 4.0, pad: pad })
+    let st_card_sel = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, radius: 4.0, pad: pad })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: if narrow_side { 8.7 } else { 9.5 } }, text_trim: ui.TextTrim.Cap })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if narrow_side { 7.8 } else { 8.5 } }, text_trim: ui.TextTrim.Cap })
+    let st_meta = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if narrow_side { 7.5 } else { 8.0 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(if narrow_side { 4.0 } else { 6.0 }, if narrow_side { 1.5 } else { 2.0 }), font: ui.Font { size_pt: if narrow_side { 8.2 } else { 9.0 } }, text_trim: ui.TextTrim.Cap })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(if narrow_side { 4.0 } else { 6.0 }, if narrow_side { 1.5 } else { 2.0 }), font: ui.Font { size_pt: if narrow_side { 8.2 } else { 9.0 } }, text_trim: ui.TextTrim.Cap })
+    let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.32)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(if narrow_side { 4.0 } else { 5.0 }, if narrow_side { 1.5 } else { 2.0 }), font: ui.Font { size_pt: if narrow_side { 8.2 } else { 9.0 } }, text_trim: ui.TextTrim.Cap })
+    let st_chip = v.style(ui.Style { bg: .Some(c_card_hi()), hover_bg: .Some(c_cyan().with_alpha(0.28)), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(3.0, 1.0), font: ui.Font { size_pt: if narrow_side { 7.6 } else { 8.2 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+    // Wrapping bodies for multi-line prose (AI markdown, chain summaries) that Cap would clip.
+    let st_wrap = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: if narrow_side { 8.7 } else { 9.5 } } })
+    let st_wrap_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if narrow_side { 7.8 } else { 8.5 } } })
 
     let hi_cnt: u64 = 0
     let med_cnt: u64 = 0
@@ -384,8 +592,8 @@ priv fn draw_right_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>)
 
     v.col("findings", ui.Box { w: .Fill, h: .Fill, gap: 4.0, style: st_panel }) { mut v =>
         v.row("rt_tabs", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
-            v.button_styled("rt_dg", "Diagnostics (${total_f})", if s.right_tab == .Diagnostics { st_tab_on } else { st_tab }, .SelectRightTab(.Diagnostics))
-            v.button_styled("rt_in", "Insights", if s.right_tab == .Insights { st_tab_on } else { st_tab }, .SelectRightTab(.Insights))
+            v.button_box("rt_dg", if narrow_side { "Diag ($total_f)" } else { "Diagnostics (${total_f})" }, .Fill, .Hug, if s.right_tab == .Diagnostics { st_tab_on } else { st_tab }, .SelectRightTab(.Diagnostics))
+            v.button_box("rt_in", "Insights", .Fill, .Hug, if s.right_tab == .Insights { st_tab_on } else { st_tab }, .SelectRightTab(.Insights))
         }
         if s.right_tab == .Diagnostics {
             v.col("find_sum", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
@@ -398,16 +606,42 @@ priv fn draw_right_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>)
                     let lw = sev_w - hw - mw
                     if lw > 0.5 && lo_cnt > 0 { c.line(ui.canvas.Pt.new(hw + mw, 2.5), ui.canvas.Pt.new(sev_w, 2.5), ui.canvas.StrokeStyle { width: 3.5, ink: c_cyan() }) }
                 }
-                v.row("sev_leg", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
-                    v.button_styled("svf_0", "All", if s.diag_sev_filter == 0u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(0u8))
-                    v.button_styled("svf_3", "H $hi_cnt", if s.diag_sev_filter == 3u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(3u8))
-                    v.button_styled("svf_2", "M $med_cnt", if s.diag_sev_filter == 2u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(2u8))
-                    v.button_styled("svf_1", "L $lo_cnt", if s.diag_sev_filter == 1u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(1u8))
+                v.row("sev_leg", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    v.button_box("svf_0", "All", .Fill, .Hug, if s.diag_sev_filter == 0u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(0u8))
+                    v.button_box("svf_3", "H $hi_cnt", .Fill, .Hug, if s.diag_sev_filter == 3u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(3u8))
+                    v.button_box("svf_2", "M $med_cnt", .Fill, .Hug, if s.diag_sev_filter == 2u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(2u8))
+                    v.button_box("svf_1", "L $lo_cnt", .Fill, .Hug, if s.diag_sev_filter == 1u8 { st_tab_on } else { st_tab }, .SetDiagSevFilter(1u8))
                 }
             }
-            v.scroll("f_scroll", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
+            // Findings absorb the panel's leftover height by revealing more real detail per
+            // card (wrapped summary, rule limitation, cited evidence) instead of leaving a hole.
+            let f_avail_raw = lay.main_h - 214.0
+            let f_avail = if f_avail_raw > 90.0 { f_avail_raw } else { 90.0 }
+            let match_cnt: u64 = 0
+            for mf in s.report.findings {
+                let mlvl: u8 = if mf.severity == "High" { 3u8 } else if mf.severity == "Medium" { 2u8 } else { 1u8 }
+                if s.diag_sev_filter == 0u8 || mlvl == s.diag_sev_filter { match_cnt = match_cnt + 1u64 }
+            }
+            let per_raw = if match_cnt > 0 { f_avail / match_cnt.to_f32() } else { 64.0 }
+            let ev_slots: u64 = if per_raw >= 150.0 { 4u64 } else if per_raw >= 115.0 { 3u64 } else if per_raw >= 90.0 { 2u64 } else { 1u64 }
+            let show_lim = per_raw >= 115.0
+            // Slack grows the type instead of the whitespace, so tall panels stay readable.
+            let fscale: f32 = if per_raw >= 190.0 {
+                1.26
+            } else if per_raw >= 150.0 {
+                1.16
+            } else if per_raw >= 115.0 {
+                1.06
+            } else {
+                1.0
+            }
+            let est_h: f32 = (48.0 + (if show_lim { 26.0 } else { 0.0 }) + (if ev_slots > 1 { 18.0 } else { 0.0 })) * fscale
+            let f_fit: u64 = if (f_avail / est_h) >= 1.0 { (f_avail / est_h).to_u64() } else { 1u64 }
+            v.scroll("f_scroll", ui.Box { w: .Fill, h: .Fill, gap: if narrow_side { 3.0 } else { 5.0 } }) { mut v =>
+                let f_shown: u64 = 0
+                let f_hidden: u64 = 0
                 if total_f == 0 {
-                    v.text("fc_none", "No diagnostic findings in this capture.", st_muted)
+                    v.text_box("fc_none", "No diagnostic findings in this capture.", .Fill, .Hug, st_muted)
                 }
                 for idx in 0..total_f {
                     let f = s.report.findings[idx]
@@ -415,94 +649,148 @@ priv fn draw_right_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>)
                     if s.diag_sev_filter != 0u8 && f_lvl != s.diag_sev_filter {
                         continue
                     }
+                    if f_shown >= f_fit {
+                        f_hidden = f_hidden + 1u64
+                        continue
+                    }
+                    f_shown = f_shown + 1u64
                     let sev_col = if f.severity == "High" { c_red() } else if f.severity == "Medium" { c_amber() } else { c_cyan() }
-                    let st_sev = v.style(ui.Style { color: .Some(sev_col), font: ui.Font { size_pt: 9.0 } })
+                    let st_sev = v.style(ui.Style { color: .Some(sev_col), font: ui.Font { size_pt: (if narrow_side { 8.2 } else { 9.0 }) * fscale }, text_trim: ui.TextTrim.Cap })
+                    let st_ttl = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: (if narrow_side { 8.8 } else { 9.4 }) * fscale } })
+                    let st_sum = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: (if narrow_side { 8.2 } else { 8.8 }) * fscale } })
+                    let st_fmeta = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: (if narrow_side { 7.5 } else { 8.0 }) * fscale, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
                     let card_st = if idx == s.selected_finding { st_card_sel } else { st_card }
                     let flow_txt = if f.flow_id > 0 { "Flow #${f.flow_id}" } else { "Capture" }
-                    let ev_txt = if f.evidence.len() > 0 { "pkt #${f.evidence[0].packet_id}" } else { "no evidence" }
-                    v.col("fc_$idx", ui.Box { w: .Fill, h: .Hug, gap: 1.5, style: card_st }) { mut v =>
+                    let ev_n = if f.evidence.len() < ev_slots { f.evidence.len() } else { ev_slots }
+                    v.col("fc_$idx", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: card_st }) { mut v =>
                         v.on_click(.SelectFinding(idx))
-                        v.text("fs_$idx", "● ${f.severity} • ${f.rule_id}", st_sev)
-                        v.text("ft_$idx", f.title, st_text)
-                        v.text("fm_$idx", f.summary, st_muted)
-                        v.text("fe_$idx", "$flow_txt • $ev_txt • ${f.evidence.len()} ev →", st_meta)
+                        v.text_box("fs_$idx", "● ${f.severity} • ${f.rule_id} v${f.rule_version}", .Fill, .Hug, st_sev)
+                        v.text("ft_$idx", f.title, st_ttl)
+                        v.text("fm_$idx", f.summary, st_sum)
+                        if show_lim && f.limitation.len() > 0 {
+                            v.text("fl_$idx", "Limit: ${f.limitation}", st_sum)
+                        }
+                        if ev_n > 0 {
+                            v.row("fev_$idx", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                for ei in 0..ev_n {
+                                    let ev = f.evidence[ei]
+                                    v.button_box("evc_${idx}_$ei", "pkt #${ev.packet_id}", .Fill, .Hug, st_chip, .JumpToEvidence(idx, ei))
+                                }
+                            }
+                        }
+                        v.text_box("fe_$idx", "$flow_txt • ${f.evidence.len()} evidence →", .Fill, .Hug, st_fmeta)
+                    }
+                }
+                if f_hidden > 0 {
+                    v.text_box("fc_more", "${f_hidden} more hidden by height — use severity filters.", .Fill, .Hug, st_meta)
+                }
+            }
+            let gap_cnt = s.report.manifest.coverage_gaps.len()
+            let gap_state = if gap_cnt == 0 { "No coverage gaps" } else if gap_cnt == 1 { "1 coverage gap" } else { "${gap_cnt} coverage gaps" }
+            let keylog_state = if s.report.manifest.keylog_loaded { "keylog loaded" } else { "no keylog" }
+            v.col("rt_coverage", ui.Box { w: .Fill, h: .Hug, gap: 1.5, style: st_card }) { mut v =>
+                v.text_box("rc_hdr", "COVERAGE", .Fill, .Hug, st_muted)
+                v.text_box("rc_state", "$gap_state • $keylog_state", .Fill, .Hug, st_text)
+                if gap_cnt > 0 {
+                    v.text("rc_first", s.report.manifest.coverage_gaps[0], st_wrap_muted)
+                }
+            }
+            v.col("rt_capture", ui.Box { w: .Fill, h: .Hug, gap: 1.5, style: st_card }) { mut v =>
+                v.text_box("rp_hdr", "CAPTURE", .Fill, .Hug, st_muted)
+                v.text_box("rp_a", "${s.report.capture.format} • ${s.report.capture.packet_count} pkts • ${fmt_duration(s.report.capture.duration_ns)}", .Fill, .Hug, st_text)
+                v.text_box("rp_b", "${fmt_bytes(s.report.capture.total_bytes)} • ${s.caches.hosts.len()} hosts • ${s.caches.protos.len()} protos", .Fill, .Hug, st_meta)
+            }
+        } else {
+            v.scroll("in_scroll", ui.Box { w: .Fill, h: .Fill, gap: if narrow_side { 3.0 } else { 5.0 } }) { mut v =>
+                v.button_box("in_ai_btn", if narrow_side { "Explain (AI)" } else { "Explain Capture (AI)" }, .Fill, .Hug, st_btn, .AiExplainCapture)
+                v.button_box("in_open_ai", if narrow_side { "AI Analyze..." } else { "Open AI Analyze..." }, .Fill, .Hug, st_tab, .SelectTab(.AiAnalyze))
+                if s.ai_md_blocks.len() > 0 {
+                    v.text_box("in_ai_hdr", if narrow_side { "AI SUMMARY (non-auth)" } else { "LATEST AI SUMMARY (non-auth)" }, .Fill, .Hug, st_muted)
+                    let cap: u64 = if s.ai_md_blocks.len() < 6 { s.ai_md_blocks.len() } else { 6 }
+                    for bi in 0..cap {
+                        v.text("in_md_$bi", s.ai_md_blocks[bi].text, st_wrap)
+                    }
+                }
+                v.text_box("in_cc_hdr", "CAUSAL CHAINS (${s.report.causal_chains.len()})", .Fill, .Hug, st_muted)
+                let cc_fit: u64 = if lay.main_h >= 620.0 { 6 } else if lay.main_h >= 480.0 { 4 } else { 2 }
+                let cc_n = if s.report.causal_chains.len() < cc_fit { s.report.causal_chains.len() } else { cc_fit }
+                for ci in 0..cc_n {
+                    let ch = s.report.causal_chains[ci]
+                    v.col("icc_$ci", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
+                        v.text_box("ict_$ci", "${ch.chain_id} [${ch.support_level}]", .Fill, .Hug, st_text)
+                        v.text("ics_$ci", ch.summary, st_wrap_muted)
                     }
                 }
             }
-        } else {
-            v.scroll("in_scroll", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
-                v.button_styled("in_ai_btn", "Explain Capture (AI)", st_btn, .AiExplainCapture)
-                v.button_styled("in_open_ai", "Open AI Analyze...", st_tab, .SelectTab(.AiAnalyze))
-                if s.ai_md_blocks.len() > 0 {
-                    v.text("in_ai_hdr", "LATEST AI SUMMARY (non-auth)", st_muted)
-                    let cap: u64 = if s.ai_md_blocks.len() < 6 { s.ai_md_blocks.len() } else { 6 }
-                    for bi in 0..cap {
-                        v.text("in_md_$bi", s.ai_md_blocks[bi].text, st_text)
-                    }
-                }
-                v.text("in_cc_hdr", "CAUSAL CHAINS (${s.report.causal_chains.len()})", st_muted)
-                for ci in 0..s.report.causal_chains.len() {
-                    let ch = s.report.causal_chains[ci]
-                    v.col("icc_$ci", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
-                        v.text("ict_$ci", "${ch.chain_id} [${ch.support_level}]", st_text)
-                        v.text("ics_$ci", ch.summary, st_muted)
-                    }
-                }
+            v.col("rt_ai_status", ui.Box { w: .Fill, h: .Hug, gap: 1.5, style: st_card }) { mut v =>
+                v.text_box("ras_hdr", "ANALYSIS STATUS", .Fill, .Hug, st_muted)
+                v.text_box("ras_counts", "${s.ai_md_blocks.len()} AI blocks • ${s.report.causal_chains.len()} chains", .Fill, .Hug, st_text)
+                v.text("ras_note", "AI output is non-authoritative; deterministic findings and cited evidence remain primary.", st_wrap_muted)
             }
         }
     }
 }
 
 priv fn draw_packet_list(s: AppState, lay: CockpitLayout, sel_idx: u64, mut v: ui.View<Msg>) {
-    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(6.0) })
-    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 9.5 } })
-    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(6.0, 2.0), font: ui.Font { size_pt: 9.0 } })
-    let st_cell = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5), text_trim: ui.TextTrim.Cap })
-    let st_cell_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5), text_trim: ui.TextTrim.Cap })
-    let st_cell_bad = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 8.0, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5), text_trim: ui.TextTrim.Cap })
-    let st_hdr_cell = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 7.5, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.0), text_trim: ui.TextTrim.Cap })
-    let st_pkt_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(4.0, 1.0) })
-    let st_pkt_sel = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.28)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(4.0, 1.0) })
-    let st_pkt_ev = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.14)), hover_bg: .Some(c_red().with_alpha(0.22)), border: .Some(c_red().with_alpha(0.55)), border_w: 1.0, color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(4.0, 1.0) })
+    let narrow_list = lay.list_w < 240.0
+    let cell_pt: f32 = if narrow_list { 8.0 } else { 8.9 }
+    // Column widths scale with the cell type so the row sum never exceeds the pane.
+    let fsc = cell_pt / 8.0
+    let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.xy(if narrow_list { 4.0 } else { 6.0 }, if narrow_list { 4.0 } else { 6.0 }) })
+    let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: if narrow_list { 8.9 } else { 10.0 } }, text_trim: ui.TextTrim.Cap })
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(if narrow_list { 3.5 } else { 6.0 }, if narrow_list { 1.5 } else { 2.0 }), font: ui.Font { size_pt: if narrow_list { 8.2 } else { 9.2 } }, text_trim: ui.TextTrim.Cap })
+    let st_cell = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: cell_pt, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5), text_trim: ui.TextTrim.Cap })
+    let st_cell_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: cell_pt, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5), text_trim: ui.TextTrim.Cap })
+    let st_cell_bad = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: cell_pt, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.5), text_trim: ui.TextTrim.Cap })
+    let st_hdr_cell = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: cell_pt - 0.7, tabular_digits: true }, pad: ui.Insets.xy(1.0, 0.0), text_trim: ui.TextTrim.Cap })
+    let st_pkt_row = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(if narrow_list { 2.5 } else { 4.0 }, 1.0) })
+    let st_pkt_sel = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), hover_bg: .Some(c_cyan().with_alpha(0.28)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(if narrow_list { 2.5 } else { 4.0 }, 1.0) })
+    let st_pkt_ev = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.14)), hover_bg: .Some(c_red().with_alpha(0.22)), border: .Some(c_red().with_alpha(0.55)), border_w: 1.0, color: .Some(c_text()), radius: 3.0, pad: ui.Insets.xy(if narrow_list { 2.5 } else { 4.0 }, 1.0) })
 
     let filtered = s.caches.filtered
     let total_rows = filtered.len()
     let row_inner = if lay.list_w - 20.0 > 90.0 { lay.list_w - 20.0 } else { 90.0 }
-    let show_time = row_inner >= 300.0
-    let show_len = row_inner >= 330.0
+    let show_time = row_inner >= 270.0
+    let show_len = row_inner >= 310.0
     let show_info = row_inner >= 360.0
     let col_gap = if row_inner >= 300.0 { 4.0 } else { 3.0 }
-    let no_w = if row_inner >= 260.0 { 26.0 } else { 22.0 }
-    let proto_w = if row_inner >= 260.0 { 40.0 } else { 34.0 }
-    let time_w = if show_time { 44.0 } else { 0.0 }
-    let len_w = if show_len { 30.0 } else { 0.0 }
-    let info_w = if show_info {
-        if row_inner >= 520.0 { 132.0 } else if row_inner >= 430.0 { 104.0 } else { 96.0 }
-    } else {
-        0.0
-    }
+    let no_w = 26.0 * fsc
+    let proto_w = 40.0 * fsc
+    let time_w = if show_time { 46.0 * fsc } else { 0.0 }
+    let len_w = if show_len { 32.0 * fsc } else { 0.0 }
     let col_cnt: u64 = 4
     if show_time { col_cnt = col_cnt + 1 }
     if show_len { col_cnt = col_cnt + 1 }
     if show_info { col_cnt = col_cnt + 1 }
     let gaps_w = (col_cnt - 1).to_f32() * col_gap
-    let ep_w_raw = (row_inner - no_w - proto_w - time_w - len_w - info_w - gaps_w) * 0.5
-    let ep_w = if ep_w_raw > 26.0 { ep_w_raw } else { 26.0 }
-    let proto_pt: f32 = if row_inner >= 260.0 { 7.8 } else { 7.2 }
+    let var_w = row_inner - no_w - proto_w - time_w - len_w - gaps_w
+    let ep_min = 52.0 * fsc
+    let ep_pref = 86.0 * fsc
+    let info_min = 76.0 * fsc
+    let ep_room = var_w - info_min
+    let ep_fit = if ep_room < ep_pref * 2.0 { ep_room * 0.5 } else { ep_pref }
+    let ep_w = if ep_fit > ep_min { ep_fit } else if var_w * 0.5 > ep_min { var_w * 0.5 } else { ep_min }
+    let info_room = var_w - ep_w * 2.0
+    let info_w = if show_info {
+        if info_room > info_min { info_room } else { info_min }
+    } else {
+        0.0
+    }
+    let proto_pt: f32 = if row_inner >= 260.0 { 7.9 * fsc } else { 7.3 * fsc }
 
     let base_ts: u64 = if s.report.packets.len() > 0 { s.report.packets[0].ts_ns } else { 0 }
 
     v.col("pkt_panel", ui.Box { w: .Fill, h: .Fill, gap: 3.0, style: st_panel }) { mut v =>
-        v.row("pkt_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-            let hdr_txt = if lay.list_w >= 260.0 { "Packet List (${filtered.len()})" } else { "Packets (${filtered.len()})" }
+        v.row("pkt_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: if narrow_list { 2.0 } else { 4.0 }, align: .Center }) { mut v =>
+            let hdr_txt = if narrow_list { "#${filtered.len()}" } else if lay.list_w >= 260.0 { "Packet List (${filtered.len()})" } else { "Packets (${filtered.len()})" }
             v.text_box("pkt_hdr", hdr_txt, .Fill, .Hug, st_text)
             if filtered.len() > 0 {
-                v.button_styled("pkt_exp_pcap", "Export", st_tab, .ExportFilteredPcap)
+                v.button_styled("pkt_exp_pcap", if narrow_list { "⤓" } else { "Export" }, st_tab, .ExportFilteredPcap)
             }
             v.button_styled("pkt_max", if s.pane_max == 1u8 { "⤡" } else { "⤢" }, st_tab, .TogglePaneMax(1u8))
             let pstep: i64 = lay.rows_per_page.to_i64()
-            v.button_styled("pg_up", "Prev", st_tab, .ScrollPackets(0 - pstep))
-            v.button_styled("pg_dn", "Next", st_tab, .ScrollPackets(pstep))
+            v.button_styled("pg_up", if narrow_list { "‹" } else { "Prev" }, st_tab, .ScrollPackets(0 - pstep))
+            v.button_styled("pg_dn", if narrow_list { "›" } else { "Next" }, st_tab, .ScrollPackets(pstep))
         }
         v.row("pkt_col_hdr", ui.Box { w: .Fill, h: .Hug, gap: col_gap, align: .Center }) { mut v =>
             v.text_box("pch_no", "No", .Fixed { pt: no_w }, .Hug, st_hdr_cell)

@@ -21,27 +21,36 @@ priv fn doc_heading(id: str, text: str, st: ui.StyleId, mut v: ui.View<Msg>) {
 }
 
 priv fn doc_para(id: str, text: str, st: ui.StyleId, mut v: ui.View<Msg>) {
-    v.text(id, text, st)
+    // .Fill (not the text's ideal width) so prose wraps to the card instead of clipping with an ellipsis.
+    v.text_box(id, text, .Fill, .Hug, st)
 }
 
 priv fn doc_code(id: str, text: str, st: ui.StyleId, mut v: ui.View<Msg>) {
-    v.text(id, text, st)
+    // Same .Fill rule as prose: long CLI lines wrap to the card instead of clipping mid-flag.
+    v.text_box(id, text, .Fill, .Hug, st)
 }
 
 /// Render the in-app `Docs` tab documenting all ARGUS capabilities, workflows, CLI, MCP, and limits.
 pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    // Docs are prose inside a scroll: grow the type with the pane instead of leaving a tall empty column.
+    let dfit = if vh - 180.0 > 300.0 { (vh - 180.0) / 560.0 } else { 1.0 }
+    let wfit = if vw > 900.0 { (vw - 260.0) / 1000.0 } else { 1.0 }
+    let draw = if dfit < wfit { dfit } else { wfit }
+    let dsc: f32 = if draw > 1.45 { 1.45 } else if draw < 1.0 { 1.0 } else { draw }
+
     let st_panel = v.style(ui.Style { bg: .Some(c_panel()), border: .Some(c_border()), border_w: 1.0, radius: 6.0, pad: ui.Insets.all(10.0) })
     let st_card = v.style(ui.Style { bg: .Some(c_card()), border: .Some(c_border()), border_w: 1.0, radius: 5.0, pad: ui.Insets.all(10.0) })
-    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
-    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
-    let st_h1 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 15.0 } })
-    let st_h2 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 12.5 } })
-    let st_body = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 } })
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 } })
-    let st_code = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
-    let st_warn = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.14)), border: .Some(c_amber().with_alpha(0.6)), border_w: 1.0, color: .Some(c_amber()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
+    let st_tab = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0 * dsc), font: ui.Font { size_pt: 11.0 * dsc } })
+    let st_tab_on = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.20)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0 * dsc), font: ui.Font { size_pt: 11.0 * dsc } })
+    let st_h1 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 15.0 * dsc } })
+    let st_h2 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 12.5 * dsc } })
+    let st_body = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 11.5 * dsc } })
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 10.5 * dsc } })
+    let st_code = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(8.0, 4.0 * dsc), font: ui.Font { size_pt: 10.5 * dsc, tabular_digits: true } })
+    let st_warn = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.14)), border: .Some(c_amber().with_alpha(0.6)), border_w: 1.0, color: .Some(c_amber()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0 * dsc), font: ui.Font { size_pt: 11.0 * dsc } })
 
-    let vw = logical_dim(s.dpi_scale, v.width())
     let nav_w = if vw >= 1120.0 { 220.0 } else if vw >= 900.0 { 180.0 } else { 150.0 }
     let narrow_nav = vw < 900.0
 
@@ -60,7 +69,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
         }
 
         v.col("docs_body_panel", ui.Box { w: .Fill, h: .Fill, gap: 6.0, style: st_panel }) { mut v =>
-            v.scroll("docs_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: st_card }) { mut v =>
+            v.scroll("docs_scroll", ui.Box { w: .Fill, h: .Fill, gap: 8.0 * dsc, style: st_card }) { mut v =>
                 match s.doc_section {
                     .Overview => {
                         doc_heading("do_h1", "ARGUS — Network Forensics & Intelligence", st_h1, mut v)
@@ -98,16 +107,18 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     }
                     .AnalysisViews => {
                         doc_heading("da_h1", "Analysis Tabs & Visualizers", st_h1, mut v)
-                        doc_para("da_p1", "• Analysis: Responsive dossier-style cockpit with a two-bar header (primary tabs + capture KPI strip; labels shorten on narrow windows), Navigation sidebar (protocol counts, Conversations, Top Talkers bars with byte percentages, display-filter & Saved Filters), center workspace with 4 focus views (Topology, Flow Graph, TCP Seq/ACK Ladder, Service Map), Traffic/Health/Protocols HUD, Timeline histogram with 5 protocol/anomaly event lanes and playhead badge, columnar Packet List (No/Time/Source/Destination/Proto/Len/Info with colored protocol chips) beside a stacked Inspector/Hex view, and Diagnostics / AI Insights right sidebar. Layout adapts to window size: sidebars (176/164/148 px, then hidden below 820/1080 px), HUD (hidden when center is too narrow), graph heights, timeline height, inspector columns/hex density, and rows-per-page all respond live to resizes, with compact/tiny topbar variants below 1020/840 px.", st_body, mut v)
+                        doc_para("da_p1", "• Analysis: Responsive dossier-style cockpit with a two-bar header (vector ARGUS brand mark + primary tabs + capture KPI strip; labels shorten on narrow windows), Navigation sidebar (protocol counts, Conversations, Top Talkers bars with byte percentages, display-filter & Saved Filters), center workspace with 4 focus views (Topology, Flow Graph, TCP Seq/ACK Ladder, Service Map), Traffic/Health/Protocols HUD, Timeline histogram with 5 protocol/anomaly event lanes and playhead badge, columnar Packet List (No/Time/Source/Destination/Proto/Len/Info with colored protocol chips) beside a stacked Inspector/Hex view, and Diagnostics / AI Insights right sidebar. Layout adapts to the window in logical points — ui.View.width()/height() already report points, so nothing divides by the DPI scale by hand: sidebars appear from 560/620 px and widen by breakpoint up to 178/208 px, then drop automatically when the center workspace would fall below its minimum; topbar/status heights (58/54/48 and 36/30/24), HUD, graph/timeline heights, packet/inspector split, rows-per-page, and compact/tiny control labels all recompute on every resize.", st_body, mut v)
+                        doc_para("da_p1c", "• Space fitting: the Packet List derives its cell type (8.0-8.9 pt) and every column width from the pane, so No+Time+Source+Destination+Proto+Len+Info always sum inside the row (the Info column is dropped first when the pane gets tight) and rows-per-page divides by the real row pitch. The Inspector fits its Hex/ASCII/Fields type to the pane width (a 16-byte row is measured as offset + 16 hex pairs + gutter + |ascii|) and long values wrap instead of clipping. Flow and Protocol cards, the Diff baseline tile grid, the Reports JSON panel (fitted code type plus a window-sized preview budget), and Docs prose all scale type, padding, and visible-row counts from leftover width and height rather than leaving whitespace, and any area that still overflows scrolls without a visible scrollbar. Docs prose and CLI code lines are laid out at the card width so they wrap instead of clipping mid-sentence.", st_body, mut v)
+                        doc_para("da_p1a", "• Height fitting: the fixed-height Navigation and Conversations lists, Top Talkers rows, Saved Filters, Diagnostics finding cards, Causal Chains, and HUD cards render only what fits their viewport (with a hidden-count note in Diagnostics), so panels never overlap at small window heights. The right sidebar keeps COVERAGE and CAPTURE summary cards below the findings list, and the HUD reveals Traffic, then Flow Health, then Protocols as vertical space allows.", st_body, mut v)
                         doc_para("da_p1b", "• Anomaly highlighting is global: timeline anomaly markers, packet-row badges, TCP ladder markers, the has_finding filter, and the global anomaly counter all reflect every finding's evidence packets plus malformed/truncated packets, independent of which finding card is selected.", st_body, mut v)
-                        doc_para("da_p2", "• Flows: Responsive flow cards with colored protocol chips, a proportional flow traffic-share stacked bar, per-flow byte bars, packet/byte counts, duration, TCP handshake RTT, Window Scale / SACK flags, retransmissions, dup-ACKs, and one-click jump into filtered Analysis; metrics wrap cleanly on narrow windows.", st_body, mut v)
-                        doc_para("da_p3", "• Protocols: Protocol distribution breakdown by packet count and byte share, with a proportional stacked byte-share bar across all observed protocols and per-protocol colored bars sized to the window width.", st_body, mut v)
+                        doc_para("da_p2", "• Flows: Responsive flow cards with colored protocol chips, a proportional flow traffic-share stacked bar, per-flow byte bars, packet/byte counts, duration, TCP handshake RTT, Window Scale / SACK flags, retransmissions, dup-ACKs, and one-click jump into filtered Analysis; metrics wrap cleanly on narrow windows. When the viewport is taller than the card list needs, type, padding and bar pitch scale up (up to 1.7x) and each card gains a derived detail line — average bytes/packet, mean throughput, retransmission percentage, SACK permission, and SACK block count — instead of leaving the lower half empty; the list scrolls without a visible scrollbar.", st_body, mut v)
+                        doc_para("da_p3", "• Protocols: Protocol distribution breakdown by packet count and byte share, with a proportional stacked byte-share bar across all observed protocols plus a second stacked distribution bar sized by packet count, and per-protocol colored byte bars with a thin packet-share rail and an average-bytes/packet line. Card type, padding, and bar pitch grow with leftover viewport height (up to 1.7x) so a tall window shows more protocol instead of blank space; narrow windows keep the single-bar layout.", st_body, mut v)
                         doc_para("da_p4", "• Topology: Expanded interactive host-to-host communication graph with coordinate grid, radar rings, role glyphs (DNS/TLS/HTTP/QUIC/DHCP/Client/Server), severity-colored edges and directional arrows; canvas resizes with the window. Click a host to filter traffic.", st_body, mut v)
                         doc_para("da_p5", "• Diagnostics: ReplayManifest (FNV-1a64 fingerprint, keylog status, CoverageGaps, crypto disclaimer), a severity-overview card with High/Medium/Low chips and stacked bar, CausalChains (steps, support level, alternative explanations), and full EvidenceRef jump rows; all jump targets and cards wrap cleanly at narrow widths.", st_body, mut v)
-                        doc_para("da_p6", "• Diff: Load a comparison capture (B) against the active baseline (A) to inspect host changes, rule deltas, TLS changes, and DNS latency shifts.", st_body, mut v)
-                        doc_para("da_p7", "• Reports: Preview and export the complete deterministic JSON report (never contains API keys) inside a bordered code panel, with a responsive header and status line that wrap cleanly on narrow windows.", st_body, mut v)
+                        doc_para("da_p6", "• Diff: Load a comparison capture (B) against the active baseline (A) to inspect host changes, rule deltas, TLS changes, and DNS latency shifts. Before a capture B is picked, the tab fills itself with the real baseline (A) inventory instead of an empty prompt: a FNV-1a64 fingerprint card (engine and rule-set versions, keylog status), a 24-tile stat grid (packets, flows, hosts, protocols, bytes, duration, findings, anomaly packets/share, DNS/TLS/HTTP/WebSocket/DHCP/QUIC/TCP-stream counts, decrypted records, TCP/UDP packet counts, mean packet size, high/medium severity counts, total retransmissions, packets matching the active filter) that reflows between 1 and 4 columns by width, plus Baseline Protocol Mix, Baseline Top Talkers, and Baseline Findings cards and a Known Coverage Gaps card when the manifest reports any. Type and padding grow with the available height and the section scrolls without a visible scrollbar.", st_body, mut v)
+                        doc_para("da_p7", "• Reports: Preview and export the complete deterministic JSON report (never contains API keys) inside a bordered code panel whose monospace size is fitted to the pane width (10.5-17 pt) and whose preview budget is derived from the visible area (12 KB floor up to 48 KB) with an explicit truncation notice pointing at Export JSON; header and status line wrap cleanly on narrow windows.", st_body, mut v)
                         doc_para("da_p8", "• Capture: Scrollable responsive layout keeps the offline loader, Recent Captures, loaded-capture metadata, pktmon live-capture controls (with UAC 'Relaunch as Admin'), and Npcap adapter list reachable at any window height or width.", st_body, mut v)
-                        doc_para("da_p9", "• Linktypes & Protocol Depth: Supports Ethernet (incl. QinQ 802.1Q/802.1ad up to 2 VLAN tags, MAC/VLAN display), BSD Loopback (0), Raw IP (101), Linux SLL (113), Linux SLL2 (276); IPv4 TTL/DF/DSCP & RFC 1071 header checksum verification; ICMPv6 NDP labels; bounded IPv4/IPv6 fragment reassembly; DNS-over-TCP, EDNS0 OPT, and A/AAAA/CNAME answer+TTL decoding (RULE-DNS-LOW-TTL); HTTP/2 preface & RFC 9113 frame framing; HTTP/1.x chunked flag; coalesced multi-frame WebSocket; ARP IP-to-MAC conflict detection (RULE-ARP-CONFLICT); TLS JA3/JA3S MD5 fingerprints; lightweight SSH/NTP/mDNS/SSDP labels; and TCP Window/Throughput chart. All tabs apply consistent DPI scaling.", st_body, mut v)
+                        doc_para("da_p9", "• Linktypes & Protocol Depth: Supports Ethernet (incl. QinQ 802.1Q/802.1ad up to 2 VLAN tags, MAC/VLAN display), BSD Loopback (0), Raw IP (101), Linux SLL (113), Linux SLL2 (276); IPv4 TTL/DF/DSCP & RFC 1071 header checksum verification; ICMPv6 NDP labels; bounded IPv4/IPv6 fragment reassembly; DNS-over-TCP, EDNS0 OPT, and A/AAAA/CNAME answer+TTL decoding (RULE-DNS-LOW-TTL); HTTP/2 preface & RFC 9113 frame framing; HTTP/1.x chunked flag; coalesced multi-frame WebSocket; ARP IP-to-MAC conflict detection (RULE-ARP-CONFLICT); TLS JA3/JA3S MD5 fingerprints; lightweight SSH/NTP/mDNS/SSDP labels; and TCP Window/Throughput chart. Every tab lays out in logical points (ui.View.width()/height() are already point-based, so the DPI scale is applied by the platform once rather than divided by hand per widget) and re-flows on resize.", st_body, mut v)
                         doc_para("da_p10", "• Investigation Power Tools: Payload ASCII/hex search (0x...), Go to Packet # (Ctrl+G), Timeline Zoom ([ / ] / ×), Pane Maximize/Restore (⤢/⤡), Diagnostics severity filter strip (All/H/M/L), per-packet Bookmarks/Notes (%APPDATA%\\Argus\\notes\\<fp>.json), TCP flag bitfield strip (CWR..FIN), Byte-Offset Anatomy + Entropy/Content Sniffing + Flow Diagnosis in Inspector -> Fields, clickable Protocols breakdown, color-coded Diff badges, pktmon snaplen presets, Display Preferences (Cyber Cyan / Amber Terminal, Density), and CSV / Markdown / HTML / filtered PCAP / TCP stream exports.", st_body, mut v)
                     }
                     .RulesRef => {

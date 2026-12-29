@@ -366,9 +366,11 @@ priv fn paint_timeline_plot(
 
 /// Render the upgraded Packet/Flow Timeline: histogram + 5 real protocol event lanes + time axis + playhead badge.
 pub fn draw_timeline_lanes(s: AppState, sel_idx: u64, avail_w: f32, inner_h: f32, mut v: ui.View<Msg>) {
-    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 8.5 } })
-    let st_axis = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 7.5, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
-    let st_lbl = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 7.5 }, text_trim: ui.TextTrim.Cap })
+    let tl_roomy = avail_w >= 640.0 && inner_h >= 96.0
+    let tl_hdr_h: f32 = if tl_roomy { 36.0 } else { 30.0 }
+    let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if tl_roomy { 9.8 } else { 8.6 } } })
+    let st_axis = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if tl_roomy { 8.8 } else { 7.5 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+    let st_lbl = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: if tl_roomy { 9.2 } else { 7.5 } }, text_trim: ui.TextTrim.Cap })
     let packets = s.report.packets
     let p_cnt = packets.len()
     let sel_safe = if p_cnt > 0 && sel_idx < p_cnt { sel_idx } else { 0 }
@@ -389,17 +391,18 @@ pub fn draw_timeline_lanes(s: AppState, sel_idx: u64, avail_w: f32, inner_h: f32
         0.0
     }
 
-    let st_l_tcp = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: 8.0 } })
-    let st_l_tls = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: 8.0 } })
-    let st_l_http = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: 8.0 } })
-    let st_l_dns = v.style(ui.Style { color: .Some(proto_color("DNS")), font: ui.Font { size_pt: 8.0 } })
-    let st_l_bad = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 8.0 } })
+    let lpt: f32 = if tl_roomy { 9.4 } else { 8.0 }
+    let st_l_tcp = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: lpt } })
+    let st_l_tls = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: lpt } })
+    let st_l_http = v.style(ui.Style { color: .Some(c_amber()), font: ui.Font { size_pt: lpt } })
+    let st_l_dns = v.style(ui.Style { color: .Some(proto_color("DNS")), font: ui.Font { size_pt: lpt } })
+    let st_l_bad = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: lpt } })
 
     let width = if avail_w > 200.0 { avail_w } else { 200.0 }
     let inner = if inner_h > 48.0 { inner_h } else { 48.0 }
-    let plot_h = if inner - 30.0 > 26.0 { inner - 30.0 } else { 26.0 }
-    let show_labels = plot_h >= 54.0 && width >= 420.0
-    let lbl_w: f32 = if show_labels { 58.0 } else { 0.0 }
+    let plot_h = if inner - tl_hdr_h > 26.0 { inner - tl_hdr_h } else { 26.0 }
+    let show_labels = plot_h >= 82.0 && width >= 360.0
+    let lbl_w: f32 = if show_labels { if width >= 520.0 { if tl_roomy { 70.0 } else { 58.0 } } else { 46.0 } } else { 0.0 }
     let plot_w = if show_labels {
         let wraw = width - lbl_w - 4.0
         if wraw > 120.0 { wraw } else { 120.0 }
@@ -408,23 +411,30 @@ pub fn draw_timeline_lanes(s: AppState, sel_idx: u64, avail_w: f32, inner_h: f32
     }
 
     // Header: real selected relative time + packet count + color legends
-    v.row("tl_head_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+    v.row("tl_head_r", ui.Box { w: .Fill, h: .Hug, gap: if width >= 520.0 { 6.0 } else { 3.0 }, align: .Center }) { mut v =>
         if width >= 640.0 {
-            v.text("tl_lbl", "Packet / Flow Timeline • T+${fmt_duration(sel_rel)} / ${fmt_duration(span)} • ${s.caches.filtered.len()}/${p_cnt} pkts", st_muted)
-            v.text("tl_lg1", "■ TCP", st_l_tcp)
-            v.text("tl_lg2", "■ TLS/QUIC", st_l_tls)
-            v.text("tl_lg3", "■ HTTP/WS", st_l_http)
-            v.text("tl_lg4", "■ DNS/DHCP", st_l_dns)
-            v.text("tl_lg5", "■ Anomaly", st_l_bad)
+            v.text_box("tl_lbl", "Timeline • T+${fmt_duration(sel_rel)} / ${fmt_duration(span)} • ${s.caches.filtered.len()}/${p_cnt}", .Fill, .Hug, st_muted)
+            v.text_box("tl_lg1", "■ TCP", .Hug, .Hug, st_l_tcp)
+            v.text_box("tl_lg2", "■ TLS/QUIC", .Hug, .Hug, st_l_tls)
+            v.text_box("tl_lg3", "■ HTTP/WS", .Hug, .Hug, st_l_http)
+            v.text_box("tl_lg4", "■ DNS/DHCP", .Hug, .Hug, st_l_dns)
+            v.text_box("tl_lg5", "■ Anomaly", .Hug, .Hug, st_l_bad)
         } else if width >= 520.0 {
-            v.text("tl_lbl", "Timeline • ${fmt_duration(span)} • ${s.caches.filtered.len()}/${p_cnt}", st_muted)
-            v.text("tl_lg1", "■ TCP", st_l_tcp)
-            v.text("tl_lg2", "■ TLS", st_l_tls)
-            v.text("tl_lg3", "■ HTTP", st_l_http)
-            v.text("tl_lg4", "■ DNS", st_l_dns)
-            v.text("tl_lg5", "■ BAD", st_l_bad)
+            v.text_box("tl_lbl", "Timeline • ${fmt_duration(span)} • ${s.caches.filtered.len()}/${p_cnt}", .Fill, .Hug, st_muted)
+            v.text_box("tl_lg1", "■ TCP", .Hug, .Hug, st_l_tcp)
+            v.text_box("tl_lg2", "■ TLS", .Hug, .Hug, st_l_tls)
+            v.text_box("tl_lg3", "■ HTTP", .Hug, .Hug, st_l_http)
+            v.text_box("tl_lg4", "■ DNS", .Hug, .Hug, st_l_dns)
+            v.text_box("tl_lg5", "■ BAD", .Hug, .Hug, st_l_bad)
+        } else if width >= 400.0 {
+            v.text_box("tl_lbl", "Timeline • ${fmt_duration(span)} • ${s.caches.filtered.len()}/${p_cnt}", .Fill, .Hug, st_muted)
+            v.text_box("tl_lg1", "■ TCP", .Hug, .Hug, st_l_tcp)
+            v.text_box("tl_lg2", "■ TLS", .Hug, .Hug, st_l_tls)
+            v.text_box("tl_lg3", "■ HTTP", .Hug, .Hug, st_l_http)
+            v.text_box("tl_lg4", "■ DNS", .Hug, .Hug, st_l_dns)
+            v.text_box("tl_lg5", "■ BAD", .Hug, .Hug, st_l_bad)
         } else {
-            v.text("tl_lbl", "Timeline • ${fmt_duration(span)} • ${s.caches.filtered.len()}/${p_cnt} pkts", st_muted)
+            v.text_box("tl_lbl", "Timeline • ${fmt_duration(span)} • ${s.caches.filtered.len()}/${p_cnt}", .Fill, .Hug, st_muted)
         }
     }
 
@@ -433,23 +443,14 @@ pub fn draw_timeline_lanes(s: AppState, sel_idx: u64, avail_w: f32, inner_h: f32
         let hist_bot = hist_h + 1.0
         let lane_area = if plot_h - hist_bot - 2.0 > 6.0 { plot_h - hist_bot - 2.0 } else { 6.0 }
         let lane_step = lane_area / 5.0
-        let lane_y: [f32] = [
-            hist_bot + lane_step * 0.5,
-            hist_bot + lane_step * 1.5,
-            hist_bot + lane_step * 2.5,
-            hist_bot + lane_step * 3.5,
-            hist_bot + lane_step * 4.5,
-        ]
-        let lane_names: [str] = ["TCP", "TLS/QUIC", "HTTP/WS", "DNS/DHCP", "ANOMALY"]
+        let lane_names: [str] = if lbl_w >= 55.0 { ["TCP", "TLS/QUIC", "HTTP/WS", "DNS/DHCP", "ANOMALY"] } else { ["TCP", "TLS", "HTTP", "DNS", "BAD"] }
         v.row("tl_body", ui.Box { w: .Fixed { pt: width }, h: .Fixed { pt: plot_h }, gap: 4.0 }) { mut v =>
-            v.stack("tl_lbl_stk", ui.Box { w: .Fixed { pt: lbl_w }, h: .Fixed { pt: plot_h } }) { mut v =>
-                let hist_top = if hist_bot > 12.0 { hist_bot - 11.0 } else { 0.0 }
-                v.col("tl_lbl_hist_wrap", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 2.0, top: hist_top, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.col("tl_lbl_col", ui.Box { w: .Fixed { pt: lbl_w }, h: .Fixed { pt: plot_h }, gap: 0.0 }) { mut v =>
+                v.row("tl_lbl_hist_row", ui.Box { w: .Fill, h: .Fixed { pt: hist_bot }, align: .End, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
                     v.text("tl_lbl_hist", "pkts", st_axis)
                 }
                 for li in 0..5u64 {
-                    let ltop = if lane_y[li] - 5.0 > 0.0 { lane_y[li] - 5.0 } else { 0.0 }
-                    v.col("tl_lbl_w_$li", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 2.0, top: ltop, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    v.row("tl_lbl_row_$li", ui.Box { w: .Fill, h: .Fixed { pt: lane_step }, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
                         v.text("tl_lbl_$li", lane_names[li], st_lbl)
                     }
                 }
@@ -461,7 +462,7 @@ pub fn draw_timeline_lanes(s: AppState, sel_idx: u64, avail_w: f32, inner_h: f32
     }
 
     let end_label = if span > 0 { "T+${fmt_duration(span)}" } else { "0" }
-    let st_a0 = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 7.5, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
+    let st_a0 = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: if tl_roomy { 8.8 } else { 7.5 }, tabular_digits: true }, text_trim: ui.TextTrim.Cap })
     if show_labels {
         v.grid("tl_axis", ui.Box { w: .Fixed { pt: width }, h: .Hug, gap: 0.0 }, [.Fixed { pt: lbl_w + 4.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }, .Fr { n: 1.0 }]) { mut v =>
             v.text("ax_sp", "", st_axis)
