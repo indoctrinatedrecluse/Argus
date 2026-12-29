@@ -14,6 +14,8 @@ pub struct UiPrefs {
     pub saved_filters: Vec<SavedFilter> = []
     pub compact_density: bool = false
     pub accent_amber: bool = false
+    pub last_tab: u8 = 0u8
+    pub pane_max: u8 = 0u8
 }
 
 pub fn default_ui_prefs() -> UiPrefs {
@@ -23,7 +25,7 @@ pub fn default_ui_prefs() -> UiPrefs {
             SavedFilter { name: "DNS Slow/Err", expr: "dns" },
             SavedFilter { name: "TLS/QUIC", expr: "tls || quic" },
             SavedFilter { name: "HTTP/WS", expr: "http || ws" },
-            SavedFilter { name: "TCP SYN/RST", expr: "tcp.flags.syn || tcp.flags.rst" },
+            SavedFilter { name: "TCP SYN/RST", expr: "syn || rst" },
         ],
     }
 }

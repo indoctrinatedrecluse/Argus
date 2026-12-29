@@ -41,9 +41,98 @@ priv fn compute_filtered(s: AppState) -> Vec<u64> {
     out
 }
 
-/// Recompute filtered packet indices (call only when filters or capture change).
+priv fn sort_key_cmp(pkts: [argus_core.PacketRecord], a: u64, b: u64, sort_col: u8, sort_desc: bool) -> bool {
+    let pa = pkts[a]
+    let pb = pkts[b]
+    let less = match sort_col {
+        1u8 => pa.ts_ns < pb.ts_ns,
+        2u8 => {
+            let la = packet_proto_label(pa)
+            let lb = packet_proto_label(pb)
+            if la == lb { pa.id < pb.id } else { la < lb }
+        }
+        3u8 => {
+            if pa.origlen == pb.origlen { pa.id < pb.id } else { pa.origlen < pb.origlen }
+        }
+        _ => pa.id < pb.id,
+    }
+    let greater = match sort_col {
+        1u8 => pa.ts_ns > pb.ts_ns,
+        2u8 => {
+            let la = packet_proto_label(pa)
+            let lb = packet_proto_label(pb)
+            if la == lb { pa.id > pb.id } else { la > lb }
+        }
+        3u8 => {
+            if pa.origlen == pb.origlen { pa.id > pb.id } else { pa.origlen > pb.origlen }
+        }
+        _ => pa.id > pb.id,
+    }
+    if sort_desc { greater } else { less }
+}
+
+priv fn sort_filtered_indices(pkts: [argus_core.PacketRecord], mut arr: Vec<u64>, sort_col: u8, sort_desc: bool) {
+    let n = arr.len()
+    if n <= 1 || (sort_col == 0u8 && !sort_desc) {
+        return
+    }
+    if sort_col == 0u8 && sort_desc {
+        let l: u64 = 0
+        let r = n - 1
+        while l < r {
+            let tmp = arr[l]
+            arr[l] = arr[r]
+            arr[r] = tmp
+            l = l + 1
+            r = r - 1
+        }
+        return
+    }
+    // Bottom-up merge sort: O(n log n) guaranteed, zero recursion stack risk.
+    let buf: Vec<u64> = Vec.filled(n, 0)
+    let width: u64 = 1
+    while width < n {
+        let i: u64 = 0
+        while i < n {
+            let left = i
+            let mid = if i + width < n { i + width } else { n }
+            let right = if i + width * 2 < n { i + width * 2 } else { n }
+            let li = left
+            let ri = mid
+            let bi = left
+            while li < mid && ri < right {
+                if sort_key_cmp(pkts, arr[li], arr[ri], sort_col, sort_desc) {
+                    buf[bi] = arr[li]
+                    li = li + 1
+                } else {
+                    buf[bi] = arr[ri]
+                    ri = ri + 1
+                }
+                bi = bi + 1
+            }
+            while li < mid {
+                buf[bi] = arr[li]
+                li = li + 1
+                bi = bi + 1
+            }
+            while ri < right {
+                buf[bi] = arr[ri]
+                ri = ri + 1
+                bi = bi + 1
+            }
+            i = i + width * 2
+        }
+        for k in 0..n {
+            arr[k] = buf[k]
+        }
+        width = width * 2
+    }
+}
+
+/// Recompute filtered packet indices (call only when filters, sort, or capture change).
 pub fn rebuild_filter_cache(mut s: AppState) {
     let f = compute_filtered(s)
+    sort_filtered_indices(s.report.packets, mut f, s.sort_col, s.sort_desc)
     s.caches.filtered = f
     let q = s.filter_text.trim()
     let err = ""
@@ -125,7 +214,7 @@ pub fn rebuild_inspector_cache(mut s: AppState) {
             active: has_hl,
             start: hl_s,
             end: hl_e,
-            is_evidence: s.hl_layer == .Evidence && s.has_evidence_hl,
+            is_evidence: (s.hl_layer == .Evidence && s.has_evidence_hl) || (s.hl_layer == .Field && s.has_custom_hl),
         },
     )
     s.caches.ascii_dump = format_ascii_dump(s.capture_bytes, p.data_span)

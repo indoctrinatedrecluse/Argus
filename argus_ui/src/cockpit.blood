@@ -255,7 +255,7 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
     let tt_cap: u64 = if main_h >= 1040.0 { 9 } else if main_h >= 880.0 { 6 } else if main_h >= 760.0 { 5 } else if main_h >= 620.0 { 4 } else if main_h >= 480.0 { 2 } else { 1 }
     // Shrink the two fixed-height lists before the always-present headers/fields overflow the panel.
     let tt_used = tt_cap.to_f32() * 22.0
-    let side_fixed: f32 = 216.0
+    let side_fixed: f32 = 238.0
     let sf_min: f32 = 40.0
     let side_avail_raw = main_h - side_fixed - tt_used - sf_min
     let side_avail = if side_avail_raw > 60.0 { side_avail_raw } else { 60.0 }
@@ -386,6 +386,13 @@ priv fn draw_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
 
         v.text_box("flt_hdr", if narrow_side { "FILTERS / GOTO" } else { "FILTERS (Ctrl+F) / GOTO (Ctrl+G)" }, .Fill, .Hug, st_muted)
         v.field("flt_input", "tcp && tls", s.filter_text, ui.FieldSpec { h: .Fixed { pt: if narrow_side { 20.0 } else { 22.0 } }, style: st_field }, { move txt => .SetFilterText(txt) })
+        v.row("qchip_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            v.button_box("qc_find", if narrow_side { "!" } else { "Find" }, .Fill, .Hug, if s.filter_text == "has_finding" { st_tab_on } else { st_nav_row }, .SetFilterText("has_finding"))
+            v.button_box("qc_rst", "RST", .Fill, .Hug, if s.filter_text == "rst" { st_tab_on } else { st_nav_row }, .SetFilterText("rst"))
+            v.button_box("qc_tls", "TLS", .Fill, .Hug, if s.filter_text == "tls" { st_tab_on } else { st_nav_row }, .SetFilterText("tls"))
+            v.button_box("qc_dns", "DNS", .Fill, .Hug, if s.filter_text == "dns" { st_tab_on } else { st_nav_row }, .SetFilterText("dns"))
+            v.button_box("qc_bad", "Bad", .Fill, .Hug, if s.filter_text == "malformed" { st_tab_on } else { st_nav_row }, .SetFilterText("malformed"))
+        }
         if s.caches.filter_error.len() > 0 {
             let st_err = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: if narrow_side { 7.8 } else { 8.5 } }, text_trim: ui.TextTrim.Cap })
             v.text_box("flt_err", s.caches.filter_error, .Fill, .Hug, st_err)
@@ -393,6 +400,13 @@ priv fn draw_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
         v.row("srch_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
             v.field("srch_in", "Payload / 0xhex", s.search_query, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: st_field }, { move q => .SetSearchQuery(q) })
             v.button_styled("srch_btn", if narrow_side { "F" } else { "Find" }, st_tab_on, .RunPayloadSearch)
+        }
+        if s.search_hits.len() > 0 {
+            v.row("srch_nav", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                v.text_box("srch_cnt", "${s.search_hit_pos + 1}/${s.search_hits.len()} hits", .Fill, .Hug, st_muted)
+                v.button_styled("srch_prev", "‹", st_nav_row, .StepSearchHit(-1))
+                v.button_styled("srch_next", "›", st_nav_row, .StepSearchHit(1))
+            }
         }
         v.row("goto_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
             v.field("goto_in", "pkt #", s.goto_input, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: st_field }, { move g => .SetGotoInput(g) })
@@ -793,15 +807,20 @@ priv fn draw_packet_list(s: AppState, lay: CockpitLayout, list_w: f32, sel_idx: 
             v.button_styled("pg_dn", if narrow_list { "›" } else { "Next" }, st_tab, .ScrollPackets(pstep))
         }
         v.row("pkt_col_hdr", ui.Box { w: .Fill, h: .Hug, gap: col_gap, align: .Center }) { mut v =>
-            v.text_box("pch_no", "No", .Fixed { pt: no_w }, .Hug, st_hdr_cell)
+            let s_arr = if s.sort_desc { "▼" } else { "▲" }
+            let no_lbl = if s.sort_col == 0u8 { "No$s_arr" } else { "No" }
+            let tm_lbl = if s.sort_col == 1u8 { "Time$s_arr" } else { "Time" }
+            let pr_lbl = if s.sort_col == 2u8 { "Proto$s_arr" } else { "Proto" }
+            let ln_lbl = if s.sort_col == 3u8 { "Len$s_arr" } else { "Len" }
+            v.button_box("pch_no", no_lbl, .Fixed { pt: no_w }, .Hug, st_hdr_cell, .ToggleSort(0u8))
             if show_time {
-                v.text_box("pch_time", "Time", .Fixed { pt: time_w }, .Hug, st_hdr_cell)
+                v.button_box("pch_time", tm_lbl, .Fixed { pt: time_w }, .Hug, st_hdr_cell, .ToggleSort(1u8))
             }
             v.text_box("pch_src", "Source", .Fixed { pt: ep_w }, .Hug, st_hdr_cell)
             v.text_box("pch_dst", "Destination", .Fixed { pt: ep_w }, .Hug, st_hdr_cell)
-            v.text_box("pch_pro", "Proto", .Fixed { pt: proto_w }, .Hug, st_hdr_cell)
+            v.button_box("pch_pro", pr_lbl, .Fixed { pt: proto_w }, .Hug, st_hdr_cell, .ToggleSort(2u8))
             if show_len {
-                v.text_box("pch_len", "Len", .Fixed { pt: len_w }, .Hug, st_hdr_cell)
+                v.button_box("pch_len", ln_lbl, .Fixed { pt: len_w }, .Hug, st_hdr_cell, .ToggleSort(3u8))
             }
             if show_info {
                 v.text_box("pch_info", "Info", .Fixed { pt: info_w }, .Hug, st_hdr_cell)

@@ -37,6 +37,7 @@ pub enum HighlightLayer {
     L4
     Payload
     Evidence
+    Field
 }
 
 @derive(Copy, Eq)
@@ -112,6 +113,12 @@ pub enum Msg {
     SetDiagSevFilter(u8)
     SetSearchQuery(str)
     RunPayloadSearch
+    StepSearchHit(i64)
+    ToggleSort(u8)
+    SelectFieldSpan(argus_core.ByteSpan, str)
+    SetStreamMode(u8)
+    SetReconFilter(str)
+    ScrollRecon(i64)
     SetGotoInput(str)
     GotoPacket
     FocusGoto
@@ -164,6 +171,16 @@ pub struct AppState {
     pub selected_finding: u64 = 0
     pub has_evidence_hl: bool = false
     pub evidence_hl: argus_core.ByteSpan = argus_core.ByteSpan { start: 0, end: 0 }
+    pub has_custom_hl: bool = false
+    pub custom_hl: argus_core.ByteSpan = argus_core.ByteSpan { start: 0, end: 0 }
+    pub custom_hl_label: str = ""
+    pub stream_mode: u8 = 0u8
+    pub recon_filter: str = "ALL"
+    pub recon_page: u64 = 0
+    pub search_hits: Vec<u64> = []
+    pub search_hit_pos: u64 = 0
+    pub sort_col: u8 = 0u8
+    pub sort_desc: bool = false
     pub packet_offset: u64 = 0
     pub replay_active: bool = false
     pub npcap_available: bool = false
@@ -326,12 +343,47 @@ priv fn active_highlight_span(s: AppState, p: argus_core.PacketRecord) -> (bool,
     if s.has_evidence_hl && s.hl_layer == .Evidence {
         return (true, s.evidence_hl.start, s.evidence_hl.end, "Evidence")
     }
+    if s.has_custom_hl && s.hl_layer == .Field {
+        return (true, s.custom_hl.start, s.custom_hl.end, s.custom_hl_label.clone())
+    }
     match s.hl_layer {
         .L2 if p.has_l2_span => (true, p.l2_span.start, p.l2_span.end, "Ethernet L2"),
         .L3 if p.has_l3_span => (true, p.l3_span.start, p.l3_span.end, "${p.net_proto} L3"),
         .L4 if p.has_l4_span => (true, p.l4_span.start, p.l4_span.end, "${p.transport_proto} L4"),
         .Payload if p.has_payload_span => (true, p.payload_span.start, p.payload_span.end, "Payload"),
         _ => (false, 0, 0, "None"),
+    }
+}
+
+priv fn tab_to_code(t: Tab) -> u8 {
+    match t {
+        .Analysis => 0u8,
+        .Capture => 1u8,
+        .Flows => 2u8,
+        .Protocols => 3u8,
+        .Topology => 4u8,
+        .Diagnostics => 5u8,
+        .Diff => 6u8,
+        .AiAnalyze => 7u8,
+        .Settings => 8u8,
+        .Docs => 9u8,
+        .Reports => 10u8,
+    }
+}
+
+priv fn tab_from_code(c: u8) -> Tab {
+    match c {
+        1u8 => Tab.Capture,
+        2u8 => Tab.Flows,
+        3u8 => Tab.Protocols,
+        4u8 => Tab.Topology,
+        5u8 => Tab.Diagnostics,
+        6u8 => Tab.Diff,
+        7u8 => Tab.AiAnalyze,
+        8u8 => Tab.Settings,
+        9u8 => Tab.Docs,
+        10u8 => Tab.Reports,
+        _ => Tab.Analysis,
     }
 }
 
@@ -358,10 +410,18 @@ priv fn load_capture_from_path(mut s: AppState, path: str) needs { std.sys.Fs, s
         s.selected_packet = if s.report.packets.len() > 0 { 1 } else { 0 }
         s.selected_finding = 0
         s.has_evidence_hl = false
+        s.has_custom_hl = false
+        s.custom_hl_label = ""
         s.hl_layer = .L4
         s.proto_filter = 0u8
         s.flow_filter = 0
         s.filter_text = ""
+        s.search_hits = []
+        s.search_hit_pos = 0
+        s.recon_page = 0
+        s.recon_filter = "ALL"
+        s.sort_col = 0u8
+        s.sort_desc = false
         s.packet_offset = 0
         s.replay_active = false
         s.active_tab = .Analysis
@@ -369,7 +429,7 @@ priv fn load_capture_from_path(mut s: AppState, path: str) needs { std.sys.Fs, s
         s.packet_notes = load_packet_notes(s.report.manifest.capture_fingerprint_fnv1a64)
         s.note_input = ""
         s.zoom_active = false
-        s.pane_max = 0u8
+        s.pane_max = s.ui_prefs.pane_max
         s.diag_sev_filter = 0u8
         s.ai_md_blocks = []
         s.ai_last_meta = ""
@@ -522,97 +582,251 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                         }
                     }
                     .StreamTcp => {
+                        v.row("str_mode_row", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                            v.text_box("sm_lbl", "View:", .Hug, .Hug, st_muted)
+                            v.button_styled("sm_asc", "ASCII", if s.stream_mode == 0u8 { st_tab_on } else { st_tab }, .SetStreamMode(0u8))
+                            v.button_styled("sm_hex", "Hex", if s.stream_mode == 1u8 { st_tab_on } else { st_tab }, .SetStreamMode(1u8))
+                            v.button_styled("sm_prt", "Parts", if s.stream_mode == 2u8 { st_tab_on } else { st_tab }, .SetStreamMode(2u8))
+                        }
                         if s.report.tcp_streams.len() == 0 {
                             v.text("st_none", "No TCP streams in capture.", st_wrap_muted)
                         }
                         for st in s.report.tcp_streams {
+                            let dg_opt: Option<argus_core.FlowDiagnosis> = .None
+                            for fd in s.report.flow_diagnoses {
+                                if fd.flow_id == st.flow_id {
+                                    dg_opt = .Some(fd.clone())
+                                    break
+                                }
+                            }
                             v.col("str_${st.flow_id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
                                 v.row("sh_r_${st.flow_id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                                    v.text_box("sh_${st.flow_id}", "Flow #${st.flow_id}: ${st.endpoint_a} <-> ${st.endpoint_b}  (A→B ${st.a_to_b_bytes}B, B→A ${st.b_to_a_bytes}B, reordered=${st.reordered_segments}, open_gaps=${st.unresolved_gap_count}, overlap=${st.overlap_bytes}B)", .Fill, .Hug, st_text)
+                                    v.text_box("sh_${st.flow_id}", "Flow #${st.flow_id}: ${st.endpoint_a} <-> ${st.endpoint_b}  (A→B ${st.a_to_b_bytes}B, B→A ${st.b_to_a_bytes}B, reord=${st.reordered_segments}, gaps=${st.unresolved_gap_count}, ovlp=${st.overlap_bytes}B)", .Fill, .Hug, st_text)
                                     v.button_styled("scp_${st.flow_id}", "Copy", st_tab, .CopyStream)
                                     v.button_styled("sex_${st.flow_id}", "Save", st_tab, .ExportStreamRaw)
                                 }
-                                if st.a_to_b_preview.len() > 0 { v.text("sa_${st.flow_id}", "A→B: ${st.a_to_b_preview}", st_wrap_muted) }
-                                if st.b_to_a_preview.len() > 0 { v.text("sb_${st.flow_id}", "B→A: ${st.b_to_a_preview}", st_wrap_muted) }
+                                if dg_opt is .Some(dg) {
+                                    v.text_box("sdg_${st.flow_id}", "[${dg.verdict}] ${dg.primary_cause} • ${dg.likely_contents}", .Fill, .Hug, st_wrap_muted)
+                                }
+                                if s.stream_mode == 0u8 {
+                                    if st.a_to_b_preview.len() > 0 { v.text_box("sa_${st.flow_id}", "A→B: ${st.a_to_b_preview}", .Fill, .Hug, st_wrap_muted) }
+                                    if st.b_to_a_preview.len() > 0 { v.text_box("sb_${st.flow_id}", "B→A: ${st.b_to_a_preview}", .Fill, .Hug, st_wrap_muted) }
+                                } else if s.stream_mode == 1u8 {
+                                    let seg_cap = if st.segments.len() < 8 { st.segments.len() } else { 8 }
+                                    for sgi in 0..seg_cap {
+                                        let sg = st.segments[sgi]
+                                        let is_sel_seg = sg.packet_id == sel_pkt.id
+                                        let hex_line = ""
+                                        if sg.span.end > sg.span.start && sg.span.end <= s.capture_bytes.len() {
+                                            let blen = sg.span.end - sg.span.start
+                                            let bcap = if blen < 32 { blen } else { 32 }
+                                            for bi in 0..bcap {
+                                                hex_line.push("${hex_u8(s.capture_bytes[sg.span.start + bi])} ")
+                                            }
+                                            if blen > bcap { hex_line.push("…") }
+                                        }
+                                        let seg_st = if is_sel_seg { st_tab_on } else { st_wrap_muted }
+                                        v.row("sgh_${st.flow_id}_$sgi", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                                            v.button_styled("sgp_${st.flow_id}_$sgi", "#${sg.packet_id}", if is_sel_seg { st_tab_on } else { st_tab }, .JumpToPacket(sg.packet_id))
+                                            v.text_box("sgt_${st.flow_id}_$sgi", "${sg.direction} [${sg.span.start}..${sg.span.end}) $hex_line", .Fill, .Hug, seg_st)
+                                        }
+                                    }
+                                    if st.segments.len() > seg_cap {
+                                        v.text_box("sgm_${st.flow_id}", "… ${st.segments.len() - seg_cap} more segment(s) in stream.", .Fill, .Hug, st_wrap_muted)
+                                    }
+                                } else {
+                                    let shown_parts: u64 = 0
+                                    for sp in s.report.stream_parts {
+                                        if sp.flow_id != st.flow_id { continue }
+                                        if shown_parts >= 24 { break }
+                                        let is_sel_sp = sp.packet_id == sel_pkt.id
+                                        let ent_s = "${sp.entropy_x100 / 100}.${sp.entropy_x100 % 100}"
+                                        v.row("spp_${st.flow_id}_$shown_parts", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                                            v.button_styled("spb_${st.flow_id}_$shown_parts", "#${sp.packet_id}", if is_sel_sp { st_tab_on } else { st_tab }, .JumpToPacket(sp.packet_id))
+                                            v.text_box("spt_${st.flow_id}_$shown_parts", "${sp.direction} ${sp.offset_start}..${sp.offset_end} [${sp.kind}] ${sp.label} (${sp.content_kind}, ${ent_s} bpb)", .Fill, .Hug, if is_sel_sp { st_wrap } else { st_wrap_muted })
+                                        }
+                                        shown_parts = shown_parts + 1
+                                    }
+                                    if shown_parts == 0 {
+                                        v.text_box("sp0_${st.flow_id}", "No parsed stream parts for this flow.", .Fill, .Hug, st_wrap_muted)
+                                    }
+                                }
                             }
                         }
                     }
                     .Reconstructed => {
-                        let total_rec = s.report.dns_transactions.len() + s.report.tls_sessions.len() + s.report.http_transactions.len() + s.report.ws_sessions.len() + s.report.dhcp_transactions.len() + s.report.quic_packets.len()
-                        if total_rec == 0 {
-                            v.text("dn_none", "No DNS, TLS, HTTP/1.x, WebSocket, DHCP, or QUIC transactions in capture.", st_wrap_muted)
-                        }
-                        for qp in s.report.quic_packets {
-                            let bad_tag = if qp.is_malformed { " [MALFORMED]" } else { "" }
-                            v.text("qp_${qp.packet_id}", "[QUIC ${qp.version_hex}] pkt #${qp.packet_id}  ${qp.packet_type}  DCID=${qp.dcid_hex}  SCID=${qp.scid_hex}$bad_tag", st_wrap)
-                        }
-                        for ac in s.report.arp_conflicts {
-                            v.text("arpc_${ac.conflict_packet_id}", "[ARP-CONFLICT] ${ac.ip}: ${ac.first_mac} (#${ac.first_packet_id}) -> ${ac.conflicting_mac} (#${ac.conflict_packet_id})", st_wrap)
-                        }
-                        for hi2 in 0..s.report.http2_frames.len() {
-                            if hi2 >= 20 { break }
-                            let hf = s.report.http2_frames[hi2]
-                            v.text("h2f_$hi2", "[H2] pkt #${hf.packet_id} ${hf.frame_type} sid=${hf.stream_id} len=${hf.length} flags=${hf.flags}", st_wrap_muted)
-                        }
-                        for dei in 0..s.report.deep_events.len() {
-                            if dei >= 24 { break }
-                            let de = s.report.deep_events[dei]
-                            v.text("dev_$dei", "[${de.protocol}] pkt #${de.packet_id} ${de.kind}: ${de.summary}", st_wrap_muted)
-                        }
-                        for ts in s.report.tls_sessions {
-                            let sni = if ts.sni.len() > 0 { ts.sni.clone() } else { ts.server.clone() }
-                            let al = if ts.alert_count > 0 { " alert=${ts.last_alert_level}:${ts.last_alert_desc}" } else { "" }
-                            v.text("ts_${ts.id}", "[TLS] Flow #${ts.flow_id}  SNI=$sni  offered=${ts.client_max_version}  neg=${ts.negotiated_version}  cipher=${ts.cipher_suite}  alpn=${ts.server_alpn}$al", st_wrap)
-                            if ts.ja3.len() > 0 || ts.ja3s.len() > 0 {
-                                v.text("tj_${ts.id}", "  [JA3] ${ts.ja3}   [JA3S] ${ts.ja3s}", st_wrap_muted)
-                            }
-                            if ts.has_cert {
-                                v.text("tc_${ts.id}", "  [X.509] CN=${ts.cert_subject_cn}  Issuer=${ts.cert_issuer_cn}  SAN=${ts.cert_san_dns}  Valid=${ts.cert_not_before}..${ts.cert_not_after}  Chain=${ts.cert_chain_len}", st_wrap_muted)
+                        let rf = s.recon_filter
+                        v.row("rec_flt_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                            let rf_opts: [str] = ["ALL", "DEEP", "H2", "TLS", "HTTP", "DNS", "WS", "QUIC", "ARP"]
+                            for rfi in 0..rf_opts.len() {
+                                let lbl = rf_opts[rfi]
+                                v.button_styled("rcf_$rfi", lbl, if rf == lbl { st_tab_on } else { st_tab }, .SetReconFilter(lbl.clone()))
                             }
                         }
-                        for dr in s.report.decrypted_tls_records {
-                            v.text("dr_${dr.packet_id}_${dr.seq_num}", "[TLS-DEC ${dr.direction} #${dr.seq_num}] pkt #${dr.packet_id} (${dr.inner_content_type}, ${dr.plaintext_len}B): ${dr.plaintext_preview}", st_wrap)
-                        }
-                        for ht in s.report.http_transactions {
-                            let st_s = if ht.has_response { "HTTP ${ht.status_code} ${ht.reason}" } else { "NO RESPONSE" }
-                            let lat = if ht.latency_known { " ${ht.latency_us / 1000}ms" } else { "" }
-                            let conf = if ht.has_cl_te_conflict { " [CL/TE CONFLICT]" } else { "" }
-                            v.text("ht_${ht.id}", "[HTTP] ${ht.method} ${ht.target}  Host=${ht.host}  → $st_s$lat$conf", st_wrap)
-                        }
-                        for ws in s.report.ws_sessions {
-                            let sub = if ws.subprotocol.len() > 0 { " sub=${ws.subprotocol}" } else { "" }
-                            let cl = if ws.close_frames > 0 { " close=${ws.last_close_code}(${ws.last_close_reason})" } else { "" }
-                            v.text("ws_${ws.id}", "[WS] Flow #${ws.flow_id}  frames=${ws.total_frames} (text=${ws.text_frames} bin=${ws.binary_frames} ping=${ws.ping_frames} pong=${ws.pong_frames}) unmasked_cli=${ws.unmasked_client_frames}$sub$cl", st_wrap)
-                            for fi in 0..ws.frames.len() {
-                                let fr = ws.frames[fi]
-                                if fr.preview.len() > 0 {
-                                    v.text("wsf_${ws.id}_$fi", "  [${fr.direction} ${fr.opcode_name} ${fr.payload_len}B] ${fr.preview}", st_wrap_muted)
+                        let page_sz: u64 = 40
+                        let page_start = s.recon_page * page_sz
+                        let page_end = page_start + page_sz
+                        let cur_idx: u64 = 0
+                        let shown_any: u64 = 0
+
+                        if rf == "ALL" || rf == "QUIC" {
+                            for qp in s.report.quic_packets {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    let bad_tag = if qp.is_malformed { " [MALFORMED]" } else { "" }
+                                    v.row("qpr_$cur_idx", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                                        v.button_styled("qpb_$cur_idx", "#${qp.packet_id}", st_tab, .JumpToPacket(qp.packet_id))
+                                        v.text_box("qp_$cur_idx", "[QUIC ${qp.version_hex}] ${qp.packet_type} DCID=${qp.dcid_hex} SCID=${qp.scid_hex}$bad_tag", .Fill, .Hug, st_wrap)
+                                    }
+                                    shown_any = shown_any + 1
                                 }
+                                cur_idx = cur_idx + 1
                             }
                         }
-                        for dt in s.report.dhcp_transactions {
-                            v.text("dh_${dt.id}", "[DHCP] xid=${dt.xid}  ${dt.message_types}  ip=${dt.offered_ip}  host=${dt.hostname}  lease=${dt.lease_time_sec}s", st_wrap)
-                        }
-                        for tx in s.report.dns_transactions {
-                            let lat = if tx.latency_known { "${tx.latency_us / 1000} ms" } else { "n/a" }
-                            let rc = if tx.has_response { tx.rcode.clone() } else { "NO RESPONSE" }
-                            v.row("dxr_${tx.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
-                                v.text_box("dx_${tx.id}", "[DNS] tx ${tx.tx_id}  ${tx.qname} (${tx.qtype})  →  $rc  latency: $lat", .Fill, .Hug, st_text)
-                                if tx.query_packet_id > 0 {
-                                    v.button_styled("dxq_${tx.id}", "Q#${tx.query_packet_id}", st_tab, .JumpToPacket(tx.query_packet_id))
+                        if rf == "ALL" || rf == "ARP" {
+                            for ac in s.report.arp_conflicts {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    v.row("arpr_$cur_idx", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                                        v.button_styled("arpb_$cur_idx", "#${ac.conflict_packet_id}", st_tab_on, .JumpToPacket(ac.conflict_packet_id))
+                                        v.text_box("arpc_$cur_idx", "[ARP-CONFLICT] ${ac.ip}: ${ac.first_mac} (#${ac.first_packet_id}) -> ${ac.conflicting_mac}", .Fill, .Hug, st_wrap)
+                                    }
+                                    shown_any = shown_any + 1
                                 }
-                                if tx.response_packet_id > 0 {
-                                    v.button_styled("dxp_${tx.id}", "R#${tx.response_packet_id}", st_tab_on, .JumpToPacket(tx.response_packet_id))
-                                }
+                                cur_idx = cur_idx + 1
                             }
-                            if tx.answers.len() > 0 {
-                                let ans_line = ""
-                                for ai in 0..tx.answers.len() {
-                                    if ai > 0 { ans_line.push(", ") }
-                                    let a = tx.answers[ai]
-                                    ans_line.push("${a.rtype}=${a.value} (${a.ttl_sec}s)")
+                        }
+                        if rf == "ALL" || rf == "H2" {
+                            for hi2 in 0..s.report.http2_frames.len() {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    let hf = s.report.http2_frames[hi2]
+                                    v.row("h2r_$cur_idx", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                                        v.button_styled("h2b_$cur_idx", "#${hf.packet_id}", st_tab, .JumpToPacket(hf.packet_id))
+                                        v.text_box("h2f_$cur_idx", "[H2] ${hf.frame_type} sid=${hf.stream_id} len=${hf.length} flags=${hf.flags}", .Fill, .Hug, st_wrap_muted)
+                                    }
+                                    shown_any = shown_any + 1
                                 }
-                                v.text("dxa_${tx.id}", "  ↳ $ans_line", st_wrap_muted)
+                                cur_idx = cur_idx + 1
+                            }
+                        }
+                        if rf == "ALL" || rf == "DEEP" {
+                            for dei in 0..s.report.deep_events.len() {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    let de = s.report.deep_events[dei]
+                                    v.row("devr_$cur_idx", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                                        v.button_styled("devb_$cur_idx", "#${de.packet_id}", st_tab, .JumpToPacket(de.packet_id))
+                                        v.text_box("dev_$cur_idx", "[${de.protocol}] ${de.kind}: ${de.summary}", .Fill, .Hug, st_wrap_muted)
+                                    }
+                                    shown_any = shown_any + 1
+                                }
+                                cur_idx = cur_idx + 1
+                            }
+                        }
+                        if rf == "ALL" || rf == "TLS" {
+                            for ts in s.report.tls_sessions {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    let sni = if ts.sni.len() > 0 { ts.sni.clone() } else { ts.server.clone() }
+                                    let al = if ts.alert_count > 0 { " alert=${ts.last_alert_level}:${ts.last_alert_desc}" } else { "" }
+                                    v.text_box("ts_$cur_idx", "[TLS] Flow #${ts.flow_id}  SNI=$sni  offered=${ts.client_max_version}  neg=${ts.negotiated_version}  cipher=${ts.cipher_suite}  alpn=${ts.server_alpn}$al", .Fill, .Hug, st_wrap)
+                                    if ts.ja3.len() > 0 || ts.ja3s.len() > 0 {
+                                        v.text_box("tj_$cur_idx", "  [JA3] ${ts.ja3}   [JA3S] ${ts.ja3s}", .Fill, .Hug, st_wrap_muted)
+                                    }
+                                    if ts.has_cert {
+                                        v.text_box("tc_$cur_idx", "  [X.509] CN=${ts.cert_subject_cn}  Issuer=${ts.cert_issuer_cn}  SAN=${ts.cert_san_dns}  Valid=${ts.cert_not_before}..${ts.cert_not_after}  Chain=${ts.cert_chain_len}", .Fill, .Hug, st_wrap_muted)
+                                    }
+                                    shown_any = shown_any + 1
+                                }
+                                cur_idx = cur_idx + 1
+                            }
+                            for dr in s.report.decrypted_tls_records {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    v.row("drr_$cur_idx", ui.Box { w: .Fill, h: .Hug, gap: 3.0, align: .Center }) { mut v =>
+                                        v.button_styled("drb_$cur_idx", "#${dr.packet_id}", st_tab_on, .JumpToPacket(dr.packet_id))
+                                        v.text_box("dr_$cur_idx", "[TLS-DEC ${dr.direction} #${dr.seq_num}] (${dr.inner_content_type}, ${dr.plaintext_len}B): ${dr.plaintext_preview}", .Fill, .Hug, st_wrap)
+                                    }
+                                    shown_any = shown_any + 1
+                                }
+                                cur_idx = cur_idx + 1
+                            }
+                        }
+                        if rf == "ALL" || rf == "HTTP" {
+                            for ht in s.report.http_transactions {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    let st_s = if ht.has_response { "HTTP ${ht.status_code} ${ht.reason}" } else { "NO RESPONSE" }
+                                    let lat = if ht.latency_known { " ${ht.latency_us / 1000}ms" } else { "" }
+                                    let conf = if ht.has_cl_te_conflict { " [CL/TE CONFLICT]" } else { "" }
+                                    v.text_box("ht_$cur_idx", "[HTTP] ${ht.method} ${ht.target}  Host=${ht.host}  → $st_s$lat$conf", .Fill, .Hug, st_wrap)
+                                    shown_any = shown_any + 1
+                                }
+                                cur_idx = cur_idx + 1
+                            }
+                        }
+                        if rf == "ALL" || rf == "WS" {
+                            for ws in s.report.ws_sessions {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    let sub = if ws.subprotocol.len() > 0 { " sub=${ws.subprotocol}" } else { "" }
+                                    let cl = if ws.close_frames > 0 { " close=${ws.last_close_code}(${ws.last_close_reason})" } else { "" }
+                                    v.text_box("ws_$cur_idx", "[WS] Flow #${ws.flow_id}  frames=${ws.total_frames} (text=${ws.text_frames} bin=${ws.binary_frames} ping=${ws.ping_frames} pong=${ws.pong_frames}) unmasked_cli=${ws.unmasked_client_frames}$sub$cl", .Fill, .Hug, st_wrap)
+                                    let fcap = if ws.frames.len() < 8 { ws.frames.len() } else { 8 }
+                                    for fi in 0..fcap {
+                                        let fr = ws.frames[fi]
+                                        if fr.preview.len() > 0 {
+                                            v.text_box("wsf_${cur_idx}_$fi", "  [${fr.direction} ${fr.opcode_name} ${fr.payload_len}B] ${fr.preview}", .Fill, .Hug, st_wrap_muted)
+                                        }
+                                    }
+                                    shown_any = shown_any + 1
+                                }
+                                cur_idx = cur_idx + 1
+                            }
+                        }
+                        if rf == "ALL" {
+                            for dt in s.report.dhcp_transactions {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    v.text_box("dh_$cur_idx", "[DHCP] xid=${dt.xid}  ${dt.message_types}  ip=${dt.offered_ip}  host=${dt.hostname}  lease=${dt.lease_time_sec}s", .Fill, .Hug, st_wrap)
+                                    shown_any = shown_any + 1
+                                }
+                                cur_idx = cur_idx + 1
+                            }
+                        }
+                        if rf == "ALL" || rf == "DNS" {
+                            for tx in s.report.dns_transactions {
+                                if cur_idx >= page_start && cur_idx < page_end {
+                                    let lat = if tx.latency_known { "${tx.latency_us / 1000} ms" } else { "n/a" }
+                                    let rc = if tx.has_response { tx.rcode.clone() } else { "NO RESPONSE" }
+                                    v.row("dxr_$cur_idx", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                        v.text_box("dx_$cur_idx", "[DNS] tx ${tx.tx_id}  ${tx.qname} (${tx.qtype})  →  $rc  latency: $lat", .Fill, .Hug, st_text)
+                                        if tx.query_packet_id > 0 {
+                                            v.button_styled("dxq_$cur_idx", "Q#${tx.query_packet_id}", st_tab, .JumpToPacket(tx.query_packet_id))
+                                        }
+                                        if tx.response_packet_id > 0 {
+                                            v.button_styled("dxp_$cur_idx", "R#${tx.response_packet_id}", st_tab_on, .JumpToPacket(tx.response_packet_id))
+                                        }
+                                    }
+                                    if tx.answers.len() > 0 {
+                                        let ans_line = ""
+                                        for ai in 0..tx.answers.len() {
+                                            if ai > 0 { ans_line.push(", ") }
+                                            let a = tx.answers[ai]
+                                            ans_line.push("${a.rtype}=${a.value} (${a.ttl_sec}s)")
+                                        }
+                                        v.text_box("dxa_$cur_idx", "  ↳ $ans_line", .Fill, .Hug, st_wrap_muted)
+                                    }
+                                    shown_any = shown_any + 1
+                                }
+                                cur_idx = cur_idx + 1
+                            }
+                        }
+                        if cur_idx == 0 {
+                            v.text_box("dn_none", "No reconstructed events matching '$rf' in capture.", .Fill, .Hug, st_wrap_muted)
+                        } else if cur_idx > page_sz || s.recon_page > 0 {
+                            v.row("rec_pg_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                let end_show = if page_end < cur_idx { page_end } else { cur_idx }
+                                let start_show = if cur_idx == 0 { 0 } else { page_start + 1 }
+                                v.text_box("rec_pg_lbl", "$start_show–$end_show of $cur_idx events ($rf)", .Fill, .Hug, st_muted)
+                                if s.recon_page > 0 {
+                                    v.button_styled("rec_prev", "‹ Prev", st_tab, .ScrollRecon(-1))
+                                }
+                                if page_end < cur_idx {
+                                    v.button_styled("rec_next", "Next ›", st_tab, .ScrollRecon(1))
+                                }
                             }
                         }
                     }
@@ -724,10 +938,11 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                             if ex.flow_diagnosis is .Some(fd) {
                                 v.text("fd_diag", "Flow #${fd.flow_id} [${fd.verdict}]: ${fd.primary_cause} • contents: ${fd.likely_contents}", st_fld)
                             }
-                            let acap = if ex.anatomy.len() < 32 { ex.anatomy.len() } else { 32 }
+                            let acap = if ex.anatomy.len() < 48 { ex.anatomy.len() } else { 48 }
                             for ai in 0..acap {
                                 let af = ex.anatomy[ai]
-                                v.text("fd_a_$ai", "[${af.layer}] ${af.name} = ${af.value}  [${af.span.start}..${af.span.end})", st_fld)
+                                let is_act_af = s.has_custom_hl && s.hl_layer == .Field && s.custom_hl.start == af.span.start && s.custom_hl.end == af.span.end
+                                v.button_box("fd_a_$ai", "[${af.layer}] ${af.name} = ${af.value}  [${af.span.start}..${af.span.end})", .Fill, .Hug, if is_act_af { st_tab_on } else { st_card }, .SelectFieldSpan(af.span, af.name.clone()))
                             }
                         } else {
                             v.text("fd_2", "frame.span = [${sel_pkt.data_span.start}, ${sel_pkt.data_span.end})", st_wrap)
@@ -963,7 +1178,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host, argus_capture.NativePcap, argus_ai.AiNative } {
         let (ai_cfg, ai_sec) = argus_ai.load_ai_settings()
         let prefs = load_ui_prefs()
-        let state = AppState { report: argus_core.empty_report(), caches: empty_caches(), ai_config: ai_cfg, ai_secrets: ai_sec, ui_prefs: prefs, dpi_scale: argus_capture.dpi_scale() }
+        let init_tab = tab_from_code(prefs.last_tab)
+        let init_pmax = prefs.pane_max
+        let state = AppState { report: argus_core.empty_report(), caches: empty_caches(), ai_config: ai_cfg, ai_secrets: ai_sec, ui_prefs: prefs, active_tab: init_tab, pane_max: init_pmax, dpi_scale: argus_capture.dpi_scale() }
         init_pktmon_paths(mut state)
         refresh_pktmon_state(mut state)
         refresh_capture_devices(mut state)
@@ -983,7 +1200,11 @@ pub fn main() -> u8 {
                 draw,
                 { (mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) -> () =>
                     match move msg {
-                        .SelectTab(t) => s.active_tab = t,
+                        .SelectTab(t) => {
+                            s.active_tab = t
+                            s.ui_prefs.last_tab = tab_to_code(t)
+                            let _ok = save_ui_prefs(s.ui_prefs)
+                        }
                         .SelectCenterView(cv) => s.center_view = cv,
                         .SelectRightTab(rt) => s.right_tab = rt,
                         .SelectDetailTab(dt) => s.detail_tab = dt,
@@ -991,7 +1212,30 @@ pub fn main() -> u8 {
                         .SelectLayer(ly) => {
                             s.hl_layer = ly
                             s.has_evidence_hl = false
+                            s.has_custom_hl = false
                             rebuild_inspector_cache(mut s)
+                        }
+                        .SelectFieldSpan(sp, label) => {
+                            s.has_evidence_hl = false
+                            s.has_custom_hl = true
+                            s.custom_hl = sp
+                            s.custom_hl_label = label.clone()
+                            s.hl_layer = .Field
+                            s.byte_tab = .Hex
+                            rebuild_inspector_cache(mut s)
+                            s.status_msg = "Highlighted '$label' bytes [${sp.start}..${sp.end})"
+                        }
+                        .SetStreamMode(m) => s.stream_mode = m,
+                        .SetReconFilter(rf) => {
+                            s.recon_filter = rf
+                            s.recon_page = 0
+                        }
+                        .ScrollRecon(delta) => {
+                            if delta < 0 && s.recon_page > 0 {
+                                s.recon_page = s.recon_page - 1
+                            } else if delta > 0 {
+                                s.recon_page = s.recon_page + 1
+                            }
                         }
                         .SelectProtoFilter(code) => {
                             s.proto_filter = code
@@ -1131,6 +1375,8 @@ pub fn main() -> u8 {
                             s.proto_filter = 0u8
                             s.flow_filter = 0
                             s.filter_text = ""
+                            s.search_hits = []
+                            s.search_hit_pos = 0
                             s.packet_offset = 0
                             rebuild_filter_cache(mut s)
                         }
@@ -1305,10 +1551,14 @@ pub fn main() -> u8 {
                             } else {
                                 let hits = argus_core.search_packet_payloads(s.capture_bytes, s.report.packets, s.search_query)
                                 if hits.len() == 0 {
+                                    s.search_hits = []
+                                    s.search_hit_pos = 0
                                     s.status_msg = "No packets matched payload query '${s.search_query}'."
                                 } else {
                                     let first_hit = hits[0]
                                     let hit_count = hits.len()
+                                    s.search_hits = hits.clone()
+                                    s.search_hit_pos = 0
                                     s.caches.filtered = hits
                                     s.packet_offset = 0
                                     s.selected_packet = s.report.packets[first_hit].id
@@ -1316,6 +1566,38 @@ pub fn main() -> u8 {
                                     s.status_msg = "Payload search matched $hit_count packet(s)."
                                 }
                             }
+                        }
+                        .StepSearchHit(delta) => {
+                            let hlen = s.search_hits.len()
+                            if hlen > 0 {
+                                let next = if delta > 0 {
+                                    (s.search_hit_pos + 1) % hlen
+                                } else if s.search_hit_pos == 0 {
+                                    hlen - 1
+                                } else {
+                                    s.search_hit_pos - 1
+                                }
+                                s.search_hit_pos = next
+                                let pidx = s.search_hits[next]
+                                if pidx < s.report.packets.len() {
+                                    s.selected_packet = s.report.packets[pidx].id
+                                    s.has_evidence_hl = false
+                                    s.has_custom_hl = false
+                                    ensure_selected_visible(mut s)
+                                    rebuild_inspector_cache(mut s)
+                                    s.status_msg = "Match ${next + 1}/$hlen (pkt #${s.selected_packet})"
+                                }
+                            }
+                        }
+                        .ToggleSort(col) => {
+                            if s.sort_col == col {
+                                s.sort_desc = !s.sort_desc
+                            } else {
+                                s.sort_col = col
+                                s.sort_desc = false
+                            }
+                            s.packet_offset = 0
+                            rebuild_filter_cache(mut s)
                         }
                         .SetGotoInput(g) => s.goto_input = g,
                         .GotoPacket => {
@@ -1377,7 +1659,11 @@ pub fn main() -> u8 {
                             rebuild_filter_cache(mut s)
                             s.status_msg = "Timeline zoom reset."
                         }
-                        .TogglePaneMax(which) => s.pane_max = if s.pane_max == which { 0u8 } else { which },
+                        .TogglePaneMax(which) => {
+                            s.pane_max = if s.pane_max == which { 0u8 } else { which }
+                            s.ui_prefs.pane_max = s.pane_max
+                            let _ok = save_ui_prefs(s.ui_prefs)
+                        }
                         .SetNoteInput(nt) => s.note_input = nt,
                         .SavePacketNote => {
                             if s.has_capture && s.selected_packet > 0 {
@@ -1417,7 +1703,8 @@ pub fn main() -> u8 {
                             if pid > 0 && pid <= s.report.packets.len() {
                                 s.selected_packet = pid
                                 s.has_evidence_hl = false
-                                if s.hl_layer == .Evidence { s.hl_layer = .L4 }
+                                s.has_custom_hl = false
+                                if s.hl_layer == .Evidence || s.hl_layer == .Field { s.hl_layer = .L4 }
                                 ensure_selected_visible(mut s)
                                 rebuild_inspector_cache(mut s)
                                 s.status_msg = "Jumped to packet #$pid"
@@ -1456,7 +1743,8 @@ pub fn main() -> u8 {
                                     if pid > 0 && pid <= s.report.packets.len() {
                                         s.selected_packet = pid
                                         s.has_evidence_hl = false
-                                        if s.hl_layer == .Evidence { s.hl_layer = .L4 }
+                                        s.has_custom_hl = false
+                                        if s.hl_layer == .Evidence || s.hl_layer == .Field { s.hl_layer = .L4 }
                                         s.active_tab = .Analysis
                                         ensure_selected_visible(mut s)
                                         rebuild_inspector_cache(mut s)
@@ -1648,7 +1936,8 @@ pub fn main() -> u8 {
                         .SelectPacket(id) => {
                             s.selected_packet = id
                             s.has_evidence_hl = false
-                            if s.hl_layer == .Evidence { s.hl_layer = .L4 }
+                            s.has_custom_hl = false
+                            if s.hl_layer == .Evidence || s.hl_layer == .Field { s.hl_layer = .L4 }
                             rebuild_inspector_cache(mut s)
                         }
                         .StepPacket(delta) => {
@@ -1668,7 +1957,8 @@ pub fn main() -> u8 {
                                 }
                                 s.selected_packet = s.report.packets[s.caches.filtered[next_vi]].id
                                 s.has_evidence_hl = false
-                                if s.hl_layer == .Evidence { s.hl_layer = .L4 }
+                                s.has_custom_hl = false
+                                if s.hl_layer == .Evidence || s.hl_layer == .Field { s.hl_layer = .L4 }
                                 ensure_selected_visible(mut s)
                                 rebuild_inspector_cache(mut s)
                             }
@@ -1698,6 +1988,7 @@ pub fn main() -> u8 {
                                     s.selected_packet = ev.packet_id
                                     s.evidence_hl = ev.span
                                     s.has_evidence_hl = true
+                                    s.has_custom_hl = false
                                     s.hl_layer = .Evidence
                                     s.active_tab = .Analysis
                                     rebuild_finding_cache(mut s)
@@ -1726,7 +2017,8 @@ pub fn main() -> u8 {
                                 if cur_vi + 1 < total {
                                     s.selected_packet = s.report.packets[s.caches.filtered[next_vi]].id
                                     s.has_evidence_hl = false
-                                    if s.hl_layer == .Evidence { s.hl_layer = .L4 }
+                                    s.has_custom_hl = false
+                                    if s.hl_layer == .Evidence || s.hl_layer == .Field { s.hl_layer = .L4 }
                                     ensure_selected_visible(mut s)
                                     rebuild_inspector_cache(mut s)
                                     cmds.after(std.time.millis(250), .ReplayTick)

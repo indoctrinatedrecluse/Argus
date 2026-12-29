@@ -28,6 +28,31 @@ priv fn check_report_invariants(data: [u8], report: AnalysisReport) {
         }
     }
 
+    for sp in report.stream_parts {
+        check_span_bounds(sp.span, limit)
+        assert sp.offset_start <= sp.offset_end
+    }
+
+    for fd in report.flow_diagnoses {
+        assert fd.flow_id >= 1 && fd.flow_id <= report.flows.len()
+    }
+
+    // Exercise deep packet anatomy, content sniffing, and explain_packet on bounded sample.
+    let sample_n = if report.packets.len() < 8 { report.packets.len() } else { 8 }
+    for si in 0..sample_n {
+        let pkt = report.packets[si]
+        let anat = build_packet_anatomy(data, pkt)
+        for af in anat {
+            check_span_bounds(af.span, limit)
+        }
+        if pkt.has_payload_span && pkt.payload_span.end <= limit {
+            let sig = identify_payload_content(data[pkt.payload_span.start..pkt.payload_span.end], pkt.app_proto)
+            assert sig.entropy_x100 <= 800
+        }
+        let ex_opt = explain_packet(data, report, pkt.id)
+        assert ex_opt is .Some(_)
+    }
+
     let h = compute_health(report)
     assert h.total_packets == report.packets.len()
     assert h.normal_packets + h.warn_packets + h.anomaly_packets == h.total_packets

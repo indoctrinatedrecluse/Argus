@@ -38,6 +38,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ChangesEnvironment=yes
+ChangesAssociations=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -45,6 +46,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "addtopath"; Description: "Add ARGUS CLI (argus.exe) to user PATH"; GroupDescription: "Developer options:"
+Name: "assocpcap"; Description: "Associate .pcap and .pcapng files with ARGUS"; GroupDescription: "File associations:"; Flags: unchecked
 
 [Files]
 Source: "..\target\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -53,7 +55,8 @@ Source: "..\assets\argus.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\fixtures\mixed_protocols.pcap"; DestDir: "{app}\fixtures"; Flags: ignoreversion
+Source: "..\fixtures\*.pcap"; DestDir: "{app}\fixtures"; Flags: ignoreversion
+Source: "..\fixtures\*.pcapng"; DestDir: "{app}\fixtures"; Flags: ignoreversion
 Source: "..\fixtures\README.md"; DestDir: "{app}\fixtures"; Flags: ignoreversion
 
 [Icons]
@@ -64,6 +67,12 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 [Registry]
 ; Append {app} to user PATH when selected (uses Inno's clean NeedsAddPath check in [Code]).
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addtopath; Check: NeedsAddPath('{app}')
+; Optional per-user/auto file associations for .pcap and .pcapng captures.
+Root: HKA; Subkey: "Software\Classes\.pcap\OpenWithProgids"; ValueType: string; ValueName: "ARGUS.Capture"; ValueData: ""; Flags: uninsdeletevalue; Tasks: assocpcap
+Root: HKA; Subkey: "Software\Classes\.pcapng\OpenWithProgids"; ValueType: string; ValueName: "ARGUS.Capture"; ValueData: ""; Flags: uninsdeletevalue; Tasks: assocpcap
+Root: HKA; Subkey: "Software\Classes\ARGUS.Capture"; ValueType: string; ValueName: ""; ValueData: "ARGUS Packet Capture"; Flags: uninsdeletekey; Tasks: assocpcap
+Root: HKA; Subkey: "Software\Classes\ARGUS.Capture\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Tasks: assocpcap
+Root: HKA; Subkey: "Software\Classes\ARGUS.Capture\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: assocpcap
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

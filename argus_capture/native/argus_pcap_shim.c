@@ -653,22 +653,177 @@ int32_t argus_system_dpi(void) {
 }
 
 #else
+/* POSIX / Linux / macOS backend: dynamic libpcap via dlopen (zero link-time dependency). */
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/wait.h>
 
-int32_t argus_pcap_available(void) { return 0; }
-uint64_t argus_pcap_lib_version(uint8_t *buf, uint64_t cap) { return (uint64_t)write_str_bounded(buf, (size_t)cap, "libpcap-stub"); }
-int64_t argus_pcap_list_devices(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
-int32_t argus_pcap_open_live_smoke(const uint8_t *dev, uint64_t dev_len, int32_t snaplen, int32_t timeout_ms) { (void)dev; (void)dev_len; (void)snaplen; (void)timeout_ms; return -10; }
-int32_t argus_is_elevated(void) { return 0; }
+typedef struct argus_pcap_if {
+    struct argus_pcap_if *next;
+    char *name;
+    char *description;
+    void *addresses;
+    uint32_t flags;
+} argus_pcap_if_t;
+
+typedef const char *(*pfn_pcap_lib_version)(void);
+typedef int (*pfn_pcap_findalldevs)(argus_pcap_if_t **alldevs, char *errbuf);
+typedef void (*pfn_pcap_freealldevs)(argus_pcap_if_t *alldevs);
+typedef void *(*pfn_pcap_open_live)(const char *source, int snaplen, int promisc, int to_ms, char *errbuf);
+typedef void (*pfn_pcap_close)(void *p);
+
+static void *load_libpcap(void) {
+#ifdef __APPLE__
+    void *h = dlopen("libpcap.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("/usr/lib/libpcap.dylib", RTLD_LAZY | RTLD_LOCAL);
+    return h;
+#else
+    void *h = dlopen("libpcap.so.1", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libpcap.so.0.8", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libpcap.so", RTLD_LAZY | RTLD_LOCAL);
+    return h;
+#endif
+}
+
+int32_t argus_pcap_available(void) {
+    void *h = load_libpcap();
+    if (!h) return 0;
+    pfn_pcap_findalldevs fn_find = (pfn_pcap_findalldevs)dlsym(h, "pcap_findalldevs");
+    pfn_pcap_freealldevs fn_free = (pfn_pcap_freealldevs)dlsym(h, "pcap_freealldevs");
+    int32_t ok = (fn_find && fn_free) ? 1 : 0;
+    dlclose(h);
+    return ok;
+}
+
+uint64_t argus_pcap_lib_version(uint8_t *buf, uint64_t cap) {
+    void *h = load_libpcap();
+    if (!h) return (uint64_t)write_str_bounded(buf, (size_t)cap, "libpcap-unavailable");
+    pfn_pcap_lib_version fn_ver = (pfn_pcap_lib_version)dlsym(h, "pcap_lib_version");
+    uint64_t written = 0;
+    if (fn_ver) {
+        const char *ver = fn_ver();
+        written = (uint64_t)write_str_bounded(buf, (size_t)cap, ver ? ver : "unknown");
+    } else {
+        written = (uint64_t)write_str_bounded(buf, (size_t)cap, "libpcap-missing-version");
+    }
+    dlclose(h);
+    return written;
+}
+
+int64_t argus_pcap_list_devices(uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0) return -1;
+    void *h = load_libpcap();
+    if (!h) return 0;
+    pfn_pcap_findalldevs fn_find = (pfn_pcap_findalldevs)dlsym(h, "pcap_findalldevs");
+    pfn_pcap_freealldevs fn_free = (pfn_pcap_freealldevs)dlsym(h, "pcap_freealldevs");
+    if (!fn_find || !fn_free) {
+        dlclose(h);
+        return -2;
+    }
+    char errbuf[256];
+    errbuf[0] = '\0';
+    argus_pcap_if_t *alldevs = NULL;
+    if (fn_find(&alldevs, errbuf) != 0) {
+        dlclose(h);
+        return -3;
+    }
+    size_t pos = 0;
+    for (argus_pcap_if_t *d = alldevs; d != NULL; d = d->next) {
+        const char *name = d->name ? d->name : "";
+        const char *desc = d->description ? d->description : "";
+        int n = snprintf((char *)buf + pos, (size_t)cap - pos, "%s\t%s\n", name, desc);
+        if (n < 0) break;
+        if ((size_t)n >= (size_t)cap - pos) {
+            pos = (size_t)cap;
+            break;
+        }
+        pos += (size_t)n;
+    }
+    fn_free(alldevs);
+    dlclose(h);
+    return (int64_t)pos;
+}
+
+int32_t argus_pcap_open_live_smoke(const uint8_t *dev, uint64_t dev_len, int32_t snaplen, int32_t timeout_ms) {
+    if (!validate_safe_arg(dev, dev_len, 512)) return -1;
+    void *h = load_libpcap();
+    if (!h) return -10;
+    pfn_pcap_open_live fn_open = (pfn_pcap_open_live)dlsym(h, "pcap_open_live");
+    pfn_pcap_close fn_close = (pfn_pcap_close)dlsym(h, "pcap_close");
+    if (!fn_open || !fn_close) {
+        dlclose(h);
+        return -11;
+    }
+    char name[512];
+    memcpy(name, dev, (size_t)dev_len);
+    name[dev_len] = '\0';
+    char errbuf[256];
+    errbuf[0] = '\0';
+    void *handle = fn_open(name, snaplen > 0 ? snaplen : 65535, 0, timeout_ms > 0 ? timeout_ms : 100, errbuf);
+    if (!handle) {
+        dlclose(h);
+        return -12;
+    }
+    fn_close(handle);
+    dlclose(h);
+    return 0;
+}
+
+int32_t argus_is_elevated(void) { return geteuid() == 0 ? 1 : 0; }
 int32_t argus_pktmon_available(void) { return 0; }
 int64_t argus_pktmon_status(uint8_t *buf, uint64_t cap) { return (int64_t)write_str_bounded(buf, (size_t)cap, "pktmon-windows-only"); }
 int32_t argus_pktmon_start(const uint8_t *etl_path, uint64_t etl_len, int32_t pkt_size) { (void)etl_path; (void)etl_len; (void)pkt_size; return -10; }
 int32_t argus_pktmon_stop(void) { return -10; }
 int32_t argus_pktmon_etl2pcap(const uint8_t *etl_path, uint64_t etl_len, const uint8_t *out_path, uint64_t out_len) { (void)etl_path; (void)etl_len; (void)out_path; (void)out_len; return -10; }
+
+/* Safe fork+execvp clipboard helper (no shell). Tries pbcopy (macOS), wl-copy, xclip. */
+static int32_t pipe_to_cmd(char *const argv[], const uint8_t *text, uint64_t len) {
+    int fds[2];
+    if (pipe(fds) != 0) return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        dup2(fds[0], STDIN_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(fds[0]);
+    uint64_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fds[1], text + off, (size_t)(len - off));
+        if (w <= 0) break;
+        off += (uint64_t)w;
+    }
+    close(fds[1]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -10;
+}
+
+int32_t argus_copy_clipboard(const uint8_t *text, uint64_t len) {
+    if (!text) return -1;
+#ifdef __APPLE__
+    char *pb[] = { "pbcopy", NULL };
+    return pipe_to_cmd(pb, text, len);
+#else
+    char *wl[] = { "wl-copy", NULL };
+    if (pipe_to_cmd(wl, text, len) == 0) return 0;
+    char *xc[] = { "xclip", "-selection", "clipboard", NULL };
+    return pipe_to_cmd(xc, text, len);
+#endif
+}
+
 int64_t argus_open_file_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
 int64_t argus_save_file_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
 int64_t argus_save_pcap_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
 int64_t argus_save_any_dialog(const uint8_t *default_name, uint64_t name_len, uint8_t *buf, uint64_t cap) { (void)default_name; (void)name_len; (void)buf; (void)cap; return 0; }
-int32_t argus_copy_clipboard(const uint8_t *text, uint64_t len) { (void)text; (void)len; return -10; }
 int32_t argus_relaunch_elevated(void) { return -10; }
 int32_t argus_install_window_icon(void) { return 0; }
 int32_t argus_system_dpi(void) { return 96; }

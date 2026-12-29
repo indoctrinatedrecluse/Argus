@@ -658,6 +658,180 @@ int32_t argus_http_post_async_wait(uint64_t job_id, int32_t timeout_ms) {
 }
 
 #else
+/*
+ * POSIX / Linux / macOS AI backend:
+ *   - Dynamic libcurl loader via dlopen (uses OS TLS trust store, zero link-time dependency).
+ *   - Real pthread background worker + pthread_cond_t completion event.
+ *   - Auth headers zeroed immediately after dispatch/cancel/free.
+ *   - DPAPI remains Windows-only (-10) rather than silently storing plaintext secrets.
+ */
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <time.h>
+
+static void secure_zero(void *p, size_t n) {
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    while (n-- > 0) {
+        *vp++ = 0;
+    }
+}
+
+typedef void ArgusCurl;
+typedef struct argus_curl_slist {
+    char *data;
+    struct argus_curl_slist *next;
+} argus_curl_slist_t;
+
+typedef size_t (*pfn_curl_write_cb)(char *ptr, size_t size, size_t nmemb, void *userdata);
+typedef ArgusCurl *(*pfn_curl_easy_init)(void);
+typedef int (*pfn_curl_easy_setopt)(ArgusCurl *handle, int option, ...);
+typedef int (*pfn_curl_easy_perform)(ArgusCurl *handle);
+typedef int (*pfn_curl_easy_getinfo)(ArgusCurl *handle, int info, ...);
+typedef void (*pfn_curl_easy_cleanup)(ArgusCurl *handle);
+typedef argus_curl_slist_t *(*pfn_curl_slist_append)(argus_curl_slist_t *list, const char *str);
+typedef void (*pfn_curl_slist_free_all)(argus_curl_slist_t *list);
+
+/* Standard stable libcurl option/info constants. */
+#define ARGUS_CURLOPT_URL              10002
+#define ARGUS_CURLOPT_HTTPHEADER       10023
+#define ARGUS_CURLOPT_POSTFIELDS       10015
+#define ARGUS_CURLOPT_POSTFIELDSIZE    60
+#define ARGUS_CURLOPT_POST             47
+#define ARGUS_CURLOPT_WRITEFUNCTION    20011
+#define ARGUS_CURLOPT_WRITEDATA        10001
+#define ARGUS_CURLOPT_TIMEOUT_MS       155
+#define ARGUS_CURLOPT_CONNECTTIMEOUT_MS 156
+#define ARGUS_CURLOPT_SSL_VERIFYPEER   64
+#define ARGUS_CURLOPT_SSL_VERIFYHOST   81
+#define ARGUS_CURLOPT_USERAGENT        10018
+#define ARGUS_CURLINFO_RESPONSE_CODE   0x200002
+
+typedef struct ArgusPosixJob ArgusPosixJob;
+typedef struct {
+    uint8_t *buf;
+    uint64_t cap;
+    uint64_t len;
+    ArgusPosixJob *stream_job;
+} ArgusCurlWriteCtx;
+
+static void posix_append_stream_chunk(ArgusPosixJob *job, const uint8_t *chunk, size_t len);
+
+static size_t argus_curl_write(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    ArgusCurlWriteCtx *ctx = (ArgusCurlWriteCtx *)userdata;
+    size_t n = size * nmemb;
+    if (!ctx || n == 0) return n;
+    if (ctx->stream_job) {
+        posix_append_stream_chunk(ctx->stream_job, (const uint8_t *)ptr, n);
+        ctx->len = (ctx->len + (uint64_t)n <= ctx->cap) ? (ctx->len + (uint64_t)n) : ctx->cap;
+        return n;
+    }
+    if (ctx->buf && ctx->len < ctx->cap) {
+        size_t space = (size_t)(ctx->cap - ctx->len);
+        size_t take = n < space ? n : space;
+        memcpy(ctx->buf + ctx->len, ptr, take);
+        ctx->len += (uint64_t)take;
+    }
+    return n;
+}
+
+static void *load_libcurl(void) {
+#ifdef __APPLE__
+    void *h = dlopen("libcurl.4.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcurl.dylib", RTLD_LAZY | RTLD_LOCAL);
+    return h;
+#else
+    void *h = dlopen("libcurl.so.4", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libcurl.so", RTLD_LAZY | RTLD_LOCAL);
+    return h;
+#endif
+}
+
+static int32_t posix_http_post_impl(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms,
+    uint8_t *out_buf, uint64_t out_cap,
+    uint64_t *out_len,
+    ArgusPosixJob *stream_job,
+    int32_t stream_sse
+) {
+    if (out_len) *out_len = 0;
+    if (!url_ptr || url_len == 0 || !out_buf || out_cap == 0) return -1;
+    void *lib = load_libcurl();
+    if (!lib) return -10;
+
+    pfn_curl_easy_init fn_init = (pfn_curl_easy_init)dlsym(lib, "curl_easy_init");
+    pfn_curl_easy_setopt fn_setopt = (pfn_curl_easy_setopt)dlsym(lib, "curl_easy_setopt");
+    pfn_curl_easy_perform fn_perform = (pfn_curl_easy_perform)dlsym(lib, "curl_easy_perform");
+    pfn_curl_easy_getinfo fn_getinfo = (pfn_curl_easy_getinfo)dlsym(lib, "curl_easy_getinfo");
+    pfn_curl_easy_cleanup fn_cleanup = (pfn_curl_easy_cleanup)dlsym(lib, "curl_easy_cleanup");
+    pfn_curl_slist_append fn_slist_add = (pfn_curl_slist_append)dlsym(lib, "curl_slist_append");
+    pfn_curl_slist_free_all fn_slist_free = (pfn_curl_slist_free_all)dlsym(lib, "curl_slist_free_all");
+    if (!fn_init || !fn_setopt || !fn_perform || !fn_getinfo || !fn_cleanup || !fn_slist_add || !fn_slist_free) {
+        dlclose(lib);
+        return -10;
+    }
+
+    char *url_c = (char *)malloc((size_t)url_len + 1);
+    if (!url_c) { dlclose(lib); return -2; }
+    memcpy(url_c, url_ptr, (size_t)url_len);
+    url_c[url_len] = '\0';
+
+    ArgusCurl *curl = fn_init();
+    if (!curl) { free(url_c); dlclose(lib); return -11; }
+
+    argus_curl_slist_t *hdrs = NULL;
+    hdrs = fn_slist_add(hdrs, "Content-Type: application/json");
+    hdrs = fn_slist_add(hdrs, stream_sse ? "Accept: text/event-stream, application/json" : "Accept: application/json");
+
+    char *auth_c = NULL;
+    if (auth_header_ptr && auth_header_len > 0) {
+        auth_c = (char *)malloc((size_t)auth_header_len + 1);
+        if (auth_c) {
+            memcpy(auth_c, auth_header_ptr, (size_t)auth_header_len);
+            auth_c[auth_header_len] = '\0';
+            hdrs = fn_slist_add(hdrs, auth_c);
+            secure_zero(auth_c, (size_t)auth_header_len);
+            free(auth_c);
+        }
+    }
+
+    ArgusCurlWriteCtx wctx;
+    wctx.buf = out_buf;
+    wctx.cap = out_cap;
+    wctx.len = 0;
+    wctx.stream_job = stream_sse ? stream_job : NULL;
+
+    long tmo = (long)(timeout_ms > 1000 ? timeout_ms : 30000);
+    fn_setopt(curl, ARGUS_CURLOPT_URL, url_c);
+    fn_setopt(curl, ARGUS_CURLOPT_USERAGENT, "ARGUS-Network-Forensics/0.3");
+    fn_setopt(curl, ARGUS_CURLOPT_POST, 1L);
+    fn_setopt(curl, ARGUS_CURLOPT_HTTPHEADER, hdrs);
+    fn_setopt(curl, ARGUS_CURLOPT_POSTFIELDS, (body_ptr && body_len > 0) ? (const char *)body_ptr : "");
+    fn_setopt(curl, ARGUS_CURLOPT_POSTFIELDSIZE, (long)body_len);
+    fn_setopt(curl, ARGUS_CURLOPT_TIMEOUT_MS, tmo);
+    fn_setopt(curl, ARGUS_CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+    fn_setopt(curl, ARGUS_CURLOPT_SSL_VERIFYPEER, 1L);
+    fn_setopt(curl, ARGUS_CURLOPT_SSL_VERIFYHOST, 2L);
+    fn_setopt(curl, ARGUS_CURLOPT_WRITEFUNCTION, argus_curl_write);
+    fn_setopt(curl, ARGUS_CURLOPT_WRITEDATA, &wctx);
+
+    int rc = fn_perform(curl);
+    long status_code = 0;
+    if (rc == 0) {
+        fn_getinfo(curl, ARGUS_CURLINFO_RESPONSE_CODE, &status_code);
+    }
+
+    fn_slist_free(hdrs);
+    fn_cleanup(curl);
+    free(url_c);
+    dlclose(lib);
+
+    if (out_len) *out_len = wctx.len;
+    return (rc == 0) ? (int32_t)status_code : -13;
+}
 
 int32_t argus_http_post_json(
     const uint8_t *url_ptr, uint64_t url_len,
@@ -667,10 +841,10 @@ int32_t argus_http_post_json(
     uint8_t *out_buf, uint64_t out_cap,
     uint64_t *out_len
 ) {
-    (void)url_ptr; (void)url_len; (void)auth_header_ptr; (void)auth_header_len;
-    (void)body_ptr; (void)body_len; (void)timeout_ms; (void)out_buf; (void)out_cap;
-    if (out_len) { *out_len = 0; }
-    return -10;
+    return posix_http_post_impl(
+        url_ptr, url_len, auth_header_ptr, auth_header_len,
+        body_ptr, body_len, timeout_ms, out_buf, out_cap, out_len, NULL, 0
+    );
 }
 
 int64_t argus_dpapi_protect(const uint8_t *in_ptr, uint64_t in_len, uint8_t *out_buf, uint64_t out_cap) {
@@ -683,6 +857,89 @@ int64_t argus_dpapi_unprotect(const uint8_t *in_ptr, uint64_t in_len, uint8_t *o
     return -10;
 }
 
+#define ARGUS_MAX_ASYNC_JOBS 16
+
+struct ArgusPosixJob {
+    uint64_t id;
+    uint8_t *url;
+    uint64_t url_len;
+    uint8_t *auth;
+    uint64_t auth_len;
+    uint8_t *body;
+    uint64_t body_len;
+    int32_t timeout_ms;
+    int32_t stream_sse;
+    uint8_t *resp_buf;
+    uint64_t resp_cap;
+    uint64_t resp_len;
+    int32_t status_code;
+    int done;
+    int discarded;
+    pthread_t thread;
+    struct ArgusPosixJob *next;
+};
+
+static pthread_mutex_t g_pjob_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pjob_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t g_next_pjob_id = 1;
+static ArgusPosixJob *g_pjobs = NULL;
+
+static uint8_t *pdup_bytes(const uint8_t *src, uint64_t len) {
+    if (!src || len == 0) return NULL;
+    uint8_t *p = (uint8_t *)malloc((size_t)len);
+    if (p) memcpy(p, src, (size_t)len);
+    return p;
+}
+
+static void free_posix_job(ArgusPosixJob *job) {
+    if (!job) return;
+    if (job->auth && job->auth_len > 0) secure_zero(job->auth, (size_t)job->auth_len);
+    free(job->url);
+    free(job->auth);
+    free(job->body);
+    free(job->resp_buf);
+    free(job);
+}
+
+static void posix_append_stream_chunk(ArgusPosixJob *job, const uint8_t *chunk, size_t len) {
+    if (!job || !chunk || len == 0) return;
+    pthread_mutex_lock(&g_pjob_lock);
+    if (!job->discarded && job->resp_buf && job->resp_len < job->resp_cap) {
+        size_t space = (size_t)(job->resp_cap - job->resp_len);
+        size_t take = len < space ? len : space;
+        memcpy(job->resp_buf + job->resp_len, chunk, take);
+        job->resp_len += (uint64_t)take;
+    }
+    pthread_mutex_unlock(&g_pjob_lock);
+}
+
+static void *posix_async_thread(void *param) {
+    ArgusPosixJob *job = (ArgusPosixJob *)param;
+    uint64_t out_len = 0;
+    int32_t status = posix_http_post_impl(
+        job->url, job->url_len, job->auth, job->auth_len, job->body, job->body_len,
+        job->timeout_ms, job->resp_buf, job->resp_cap, &out_len,
+        job->stream_sse ? job : NULL, job->stream_sse
+    );
+    if (job->auth && job->auth_len > 0) {
+        secure_zero(job->auth, (size_t)job->auth_len);
+        free(job->auth);
+        job->auth = NULL;
+        job->auth_len = 0;
+    }
+    pthread_mutex_lock(&g_pjob_lock);
+    if (!job->stream_sse) job->resp_len = out_len;
+    job->status_code = status;
+    job->done = 1;
+    int drop = job->discarded;
+    pthread_cond_broadcast(&g_pjob_cond);
+    pthread_mutex_unlock(&g_pjob_lock);
+    if (drop) {
+        free_posix_job(job);
+    }
+    return NULL;
+}
+
 uint64_t argus_http_post_async_start_ex(
     const uint8_t *url_ptr, uint64_t url_len,
     const uint8_t *auth_header_ptr, uint64_t auth_header_len,
@@ -690,9 +947,49 @@ uint64_t argus_http_post_async_start_ex(
     int32_t timeout_ms,
     int32_t stream_sse
 ) {
-    (void)url_ptr; (void)url_len; (void)auth_header_ptr; (void)auth_header_len;
-    (void)body_ptr; (void)body_len; (void)timeout_ms; (void)stream_sse;
-    return 0;
+    if (!url_ptr || url_len == 0) return 0;
+    ArgusPosixJob *job = (ArgusPosixJob *)calloc(1, sizeof(ArgusPosixJob));
+    if (!job) return 0;
+    job->url = pdup_bytes(url_ptr, url_len);
+    job->url_len = url_len;
+    job->auth = pdup_bytes(auth_header_ptr, auth_header_len);
+    job->auth_len = auth_header_len;
+    job->body = pdup_bytes(body_ptr, body_len);
+    job->body_len = body_len;
+    job->timeout_ms = timeout_ms;
+    job->stream_sse = stream_sse ? 1 : 0;
+    job->resp_cap = 131072;
+    job->resp_buf = (uint8_t *)malloc((size_t)job->resp_cap);
+    if (!job->url || !job->resp_buf) {
+        free_posix_job(job);
+        return 0;
+    }
+    pthread_mutex_lock(&g_pjob_lock);
+    int cnt = 0;
+    for (ArgusPosixJob *c = g_pjobs; c; c = c->next) cnt++;
+    if (cnt >= ARGUS_MAX_ASYNC_JOBS) {
+        pthread_mutex_unlock(&g_pjob_lock);
+        free_posix_job(job);
+        return 0;
+    }
+    job->id = g_next_pjob_id++;
+    job->next = g_pjobs;
+    g_pjobs = job;
+    pthread_mutex_unlock(&g_pjob_lock);
+
+    if (pthread_create(&job->thread, NULL, posix_async_thread, job) != 0) {
+        pthread_mutex_lock(&g_pjob_lock);
+        ArgusPosixJob **pp = &g_pjobs;
+        while (*pp) {
+            if (*pp == job) { *pp = job->next; break; }
+            pp = &(*pp)->next;
+        }
+        pthread_mutex_unlock(&g_pjob_lock);
+        free_posix_job(job);
+        return 0;
+    }
+    pthread_detach(job->thread);
+    return job->id;
 }
 
 uint64_t argus_http_post_async_start(
@@ -701,9 +998,9 @@ uint64_t argus_http_post_async_start(
     const uint8_t *body_ptr, uint64_t body_len,
     int32_t timeout_ms
 ) {
-    (void)url_ptr; (void)url_len; (void)auth_header_ptr; (void)auth_header_len;
-    (void)body_ptr; (void)body_len; (void)timeout_ms;
-    return 0;
+    return argus_http_post_async_start_ex(
+        url_ptr, url_len, auth_header_ptr, auth_header_len, body_ptr, body_len, timeout_ms, 0
+    );
 }
 
 int32_t argus_http_post_async_poll(
@@ -712,19 +1009,86 @@ int32_t argus_http_post_async_poll(
     uint8_t *out_buf, uint64_t out_cap,
     uint64_t *out_len
 ) {
-    (void)job_id; (void)out_buf; (void)out_cap;
-    if (out_status) { *out_status = -10; }
-    if (out_len) { *out_len = 0; }
+    if (out_len) *out_len = 0;
+    if (out_status) *out_status = 0;
+    if (job_id == 0) return -1;
+    pthread_mutex_lock(&g_pjob_lock);
+    ArgusPosixJob **pp = &g_pjobs;
+    while (*pp) {
+        if ((*pp)->id == job_id) {
+            ArgusPosixJob *job = *pp;
+            if (!job->done) {
+                if (job->stream_sse && job->resp_len > 0 && out_buf && out_cap > 0) {
+                    uint64_t take = job->resp_len < out_cap ? job->resp_len : out_cap;
+                    memcpy(out_buf, job->resp_buf, (size_t)take);
+                    if (out_len) *out_len = take;
+                    if (out_status) *out_status = 102;
+                }
+                pthread_mutex_unlock(&g_pjob_lock);
+                return 0;
+            }
+            if (out_status) *out_status = job->status_code;
+            uint64_t take = (out_buf && out_cap > 0) ? (job->resp_len < out_cap ? job->resp_len : out_cap) : 0;
+            if (take > 0) memcpy(out_buf, job->resp_buf, (size_t)take);
+            if (out_len) *out_len = take;
+            *pp = job->next;
+            pthread_mutex_unlock(&g_pjob_lock);
+            free_posix_job(job);
+            return 1;
+        }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_pjob_lock);
     return -1;
 }
 
 void argus_http_post_async_cancel(uint64_t job_id) {
-    (void)job_id;
+    if (job_id == 0) return;
+    pthread_mutex_lock(&g_pjob_lock);
+    ArgusPosixJob **pp = &g_pjobs;
+    while (*pp) {
+        if ((*pp)->id == job_id) {
+            ArgusPosixJob *job = *pp;
+            *pp = job->next;
+            job->discarded = 1;
+            int done = job->done;
+            pthread_cond_broadcast(&g_pjob_cond);
+            pthread_mutex_unlock(&g_pjob_lock);
+            if (done) free_posix_job(job);
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+    pthread_mutex_unlock(&g_pjob_lock);
 }
 
 int32_t argus_http_post_async_wait(uint64_t job_id, int32_t timeout_ms) {
-    (void)job_id; (void)timeout_ms;
-    return -1;
+    if (job_id == 0 || timeout_ms < 0) return -1;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeout_ms / 1000;
+    ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&g_pjob_lock);
+    for (;;) {
+        ArgusPosixJob *cur = g_pjobs;
+        while (cur && cur->id != job_id) cur = cur->next;
+        if (!cur) {
+            pthread_mutex_unlock(&g_pjob_lock);
+            return -1;
+        }
+        if (cur->done) {
+            pthread_mutex_unlock(&g_pjob_lock);
+            return 1;
+        }
+        if (pthread_cond_timedwait(&g_pjob_cond, &g_pjob_lock, &ts) != 0) {
+            pthread_mutex_unlock(&g_pjob_lock);
+            return 0;
+        }
+    }
 }
 
 #endif

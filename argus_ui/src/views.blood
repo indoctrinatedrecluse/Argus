@@ -233,16 +233,34 @@ pub fn draw_flows_tab(s: AppState, mut v: ui.View<Msg>) {
                     let rx_x10 = if f.packets > 0 { (f.retransmissions * 1000) / f.packets } else { 0 }
                     let tput = if dur > 0 { (f.bytes.to_f32() / (dur.to_f32() / 1000000000.0)).to_u64() } else { 0 }
                     let detail = "avg ${fmt_bytes(avg_sz)}/pkt  •  ${fmt_bytes(tput)}/s mean  •  retrans ${rx_x10 / 10}.${rx_x10 % 10}%  •  SACK ${if f.sack_permitted { "permitted" } else { "not offered" }}  •  sack blocks ${f.sack_blocks}"
+                    let diag_opt: Option<argus_core.FlowDiagnosis> = .None
+                    for fd in s.report.flow_diagnoses {
+                        if fd.flow_id == f.id {
+                            diag_opt = .Some(fd.clone())
+                            break
+                        }
+                    }
                     v.col("ft_card_${f.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0 * fscale, style: st_card }) { mut v =>
                         v.on_click(.InspectFlow(f.id))
                         v.row("ft_top_${f.id}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
                             v.text_box("ft_id_${f.id}", "#${f.id}", .Fixed { pt: 26.0 * fscale }, .Hug, st_id)
                             v.text_box("ft_pr_${f.id}", proto_label, .Fixed { pt: proto_w }, .Hug, st_proto)
                             v.text_box("ft_ep_${f.id}", "${f.endpoint_a}  ↔  ${f.endpoint_b}", .Fill, .Hug, st_text)
+                            if diag_opt is .Some(dg) {
+                                let vcol = if dg.severity == "High" { c_red() } else if dg.severity == "Medium" { c_amber() } else if dg.severity == "Low" { c_cyan() } else { c_green() }
+                                let st_vd = v.style(ui.Style { bg: .Some(vcol.with_alpha(0.16)), border: .Some(vcol.with_alpha(0.55)), border_w: 1.0, color: .Some(vcol), radius: 3.0, pad: ui.Insets.xy(5.0, 1.0 * fscale), font: ui.Font { size_pt: 8.8 * fscale }, text_trim: ui.TextTrim.Cap })
+                                v.text_box("ft_vd_${f.id}", dg.verdict, .Hug, .Hug, st_vd)
+                            }
                         }
-                        v.text("ft_me_${f.id}", metrics, st_meta)
+                        v.text_box("ft_me_${f.id}", metrics, .Fill, .Hug, st_meta)
+                        if diag_opt is .Some(dg) {
+                            v.text_box("ft_dg_${f.id}", "Cause: ${dg.primary_cause}  •  Contents: ${dg.likely_contents}", .Fill, .Hug, st_meta)
+                            if show_extra && dg.recommended_checks.len() > 0 {
+                                v.text_box("ft_ck_${f.id}", "Next: ${dg.recommended_checks[0]}", .Fill, .Hug, st_meta)
+                            }
+                        }
                         if show_extra {
-                            v.text("ft_dt_${f.id}", detail, st_meta)
+                            v.text_box("ft_dt_${f.id}", detail, .Fill, .Hug, st_meta)
                         }
                         v.canvas_static("ft_bar_${f.id}", ui.Size { w: content_w, h: bar_h }) { mut c =>
                             let bw = c.bounds.w - 4.0
@@ -754,11 +772,15 @@ pub fn draw_diff_tab(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
                 if s.report.findings.len() > 0 {
+                    let df_cap = if s.report.findings.len() > 40 { 40 } else { s.report.findings.len() }
                     v.col("df_find_c", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_tile }) { mut v =>
-                        v.text("df_find_t", "BASELINE (A) FINDINGS — rule-hit type deltas appear once B loads", st_ct)
-                        for i in 0..s.report.findings.len() {
+                        v.text("df_find_t", "BASELINE (A) FINDINGS (${s.report.findings.len()}) — rule-hit type deltas appear once B loads", st_ct)
+                        for i in 0..df_cap {
                             let fd = s.report.findings[i]
-                            v.text("df_f_$i", "${fd.severity}  •  ${fd.rule_id} ${fd.rule_version}  •  ${fd.title}  •  flow #${fd.flow_id}  •  ${fd.evidence.len()} evidence", st_row)
+                            v.text_box("df_f_$i", "${fd.severity}  •  ${fd.rule_id} ${fd.rule_version}  •  ${fd.title}  •  flow #${fd.flow_id}  •  ${fd.evidence.len()} evidence", .Fill, .Hug, st_row)
+                        }
+                        if s.report.findings.len() > df_cap {
+                            v.text_box("df_f_more", "… ${s.report.findings.len() - df_cap} more findings (open Diagnostics tab to browse all).", .Fill, .Hug, st_row)
                         }
                     }
                 }
