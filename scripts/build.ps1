@@ -1,17 +1,15 @@
 <#
 .SYNOPSIS
-    Check, lint, test, build (and optionally run) the ARGUS workspace.
+    Check, lint, test, build (with embedded ARGUS icon), and optionally package/install/run ARGUS.
 
 .DESCRIPTION
-    Supports both PowerShell-style switches (-Run, -SkipTests) and
-    double-dash flags (--run, --skip-tests). Optionally pass a capture file
-    path (.pcap/.pcapng) to forward to argus_ui.exe when running.
+    Supports PowerShell switches (-Run, -SkipTests, -Release, -Installer, -Version)
+    and GNU-style flags (--run, --skip-tests, --release, --installer).
 
 .EXAMPLE
     .\scripts\build.ps1
     .\scripts\build.ps1 -run
-    .\scripts\build.ps1 -run --skip-tests
-    .\scripts\build.ps1 -Run -SkipTests path\to\capture.pcapng
+    .\scripts\build.ps1 -Release -Installer -Version 0.3.0-poc
 #>
 [CmdletBinding()]
 param(
@@ -23,13 +21,16 @@ param(
 
     [switch]$Release,
 
+    [switch]$Installer,
+
+    [string]$Version = "",
+
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$ExtraArgs
 )
 
 $ErrorActionPreference = "Stop"
 
-# Parse optional GNU-style flags and optional capture path from remaining args.
 $CapturePath = ""
 if ($ExtraArgs) {
     foreach ($arg in $ExtraArgs) {
@@ -38,16 +39,12 @@ if ($ExtraArgs) {
             "-skip-tests"  { $SkipTests = $true }
             "--release"    { $Release = $true }
             "-release"     { $Release = $true }
+            "--installer"  { $Installer = $true }
+            "-installer"   { $Installer = $true }
             "--run"        { $Run = $true }
             "-run"         { $Run = $true }
-            "-h" {
-                Get-Help $PSCommandPath
-                exit 0
-            }
-            "--help" {
-                Get-Help $PSCommandPath
-                exit 0
-            }
+            "-h" { Get-Help $PSCommandPath; exit 0 }
+            "--help" { Get-Help $PSCommandPath; exit 0 }
             default {
                 if ($arg.StartsWith("-")) {
                     Write-Error "Unknown flag: $arg"
@@ -66,11 +63,16 @@ if ($ExtraArgs) {
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
-# Locate blood.exe (PATH -> process BloodPATH -> user BloodPATH -> default).
+if (-not $Version) {
+    $modelFile = Join-Path $RepoRoot "argus_core\src\model.blood"
+    $m = Select-String -Path $modelFile -Pattern 'engine_version\(\)\s*->\s*str\s*\{\s*"([^"]+)"' | Select-Object -First 1
+    if ($m) { $Version = $m.Matches[0].Groups[1].Value } else { $Version = "0.3.0-poc" }
+}
+$Version = $Version.TrimStart("v")
+
 function Find-Blood {
     $cmd = Get-Command blood -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
-
     $candidates = @(
         $(if ($env:BloodPATH) { Join-Path $env:BloodPATH "blood.exe" }),
         $(
@@ -85,7 +87,6 @@ function Find-Blood {
     throw "Could not locate blood.exe. Set BloodPATH or add Blood's bin directory to PATH."
 }
 
-# Ensure clang is on PATH for native builds.
 function Ensure-ClangOnPath {
     if (Get-Command clang -ErrorAction SilentlyContinue) { return }
     $llvmBin = "C:\Program Files\LLVM\bin"
@@ -94,6 +95,19 @@ function Ensure-ClangOnPath {
         return
     }
     throw "Could not locate clang.exe (Clang 16+ is required for native builds)."
+}
+
+function Find-Iscc {
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    foreach ($p in @(
+        "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+        "C:\Program Files\Inno Setup 6\ISCC.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+    )) {
+        if ($p -and (Test-Path -LiteralPath $p)) { return $p }
+    }
+    return $null
 }
 
 function Invoke-Step {
@@ -108,7 +122,7 @@ function Invoke-Step {
 $Blood = Find-Blood
 Ensure-ClangOnPath
 
-Write-Host "ARGUS build (root: $RepoRoot)" -ForegroundColor DarkGray
+Write-Host "ARGUS build (root: $RepoRoot, version: $Version)" -ForegroundColor DarkGray
 Write-Host "  blood: $Blood" -ForegroundColor DarkGray
 
 Push-Location -LiteralPath $RepoRoot
@@ -129,32 +143,62 @@ try {
 
     $CliOut = Join-Path $TargetDir "argus.exe"
     $UiOut  = Join-Path $TargetDir "argus_ui.exe"
+    $IcoPath = Join-Path $RepoRoot "assets\argus.ico"
 
     $BuildMode = if ($Release) { "--release" } else { "--dev" }
     Invoke-Step "blood build argus_cli ($BuildMode)" { & $Blood build $BuildMode argus_cli.main -o $CliOut }
     Invoke-Step "blood build argus_ui ($BuildMode)"  { & $Blood build $BuildMode argus_ui.main -o $UiOut }
 
+    if (Test-Path -LiteralPath $IcoPath) {
+        $EmbedScript = Join-Path $PSScriptRoot "embed_icon.ps1"
+        Write-Host "==> embedding app icon into executables" -ForegroundColor Cyan
+        & $EmbedScript -ExePath $CliOut -IcoPath $IcoPath
+        & $EmbedScript -ExePath $UiOut  -IcoPath $IcoPath
+    } else {
+        Write-Host "==> warning: $IcoPath not found (run scripts\generate_icon.ps1)" -ForegroundColor Yellow
+    }
+
     Write-Host "Build complete:" -ForegroundColor Green
     Write-Host "  CLI: $CliOut"
     Write-Host "  UI:  $UiOut"
 
+    $DistDir = Join-Path $RepoRoot "dist"
     if ($Release) {
-        $DistDir = Join-Path $RepoRoot "dist"
-        $StageDir = Join-Path $DistDir "argus-v0.3.0-poc-windows-x64"
-        $ZipOut = Join-Path $DistDir "argus-v0.3.0-poc-windows-x64.zip"
+        $StageDir = Join-Path $DistDir "argus-v$Version-windows-x64-portable"
+        $ZipOut   = Join-Path $DistDir "argus-v$Version-windows-x64-portable.zip"
         if (Test-Path -LiteralPath $StageDir) { Remove-Item -Recurse -Force -LiteralPath $StageDir }
         if (Test-Path -LiteralPath $ZipOut) { Remove-Item -Force -LiteralPath $ZipOut }
         New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "fixtures") | Out-Null
+        New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "assets") | Out-Null
         Copy-Item -LiteralPath $CliOut -Destination $StageDir
         Copy-Item -LiteralPath $UiOut -Destination $StageDir
         Copy-Item -LiteralPath (Join-Path $RepoRoot "LICENSE") -Destination $StageDir
         Copy-Item -LiteralPath (Join-Path $RepoRoot "NOTICE") -Destination $StageDir
+        Copy-Item -LiteralPath (Join-Path $RepoRoot "README.md") -Destination $StageDir
+        if (Test-Path -LiteralPath $IcoPath) {
+            Copy-Item -LiteralPath $IcoPath -Destination (Join-Path $StageDir "assets")
+        }
         Copy-Item -LiteralPath (Join-Path $RepoRoot "fixtures\mixed_protocols.pcap") -Destination (Join-Path $StageDir "fixtures")
         Copy-Item -LiteralPath (Join-Path $RepoRoot "fixtures\README.md") -Destination (Join-Path $StageDir "fixtures")
         Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipOut -Force
         $Hash = (Get-FileHash -Path $ZipOut -Algorithm SHA256).Hash.ToLower()
-        Write-Host "Release bundle: $ZipOut" -ForegroundColor Green
+        Write-Host "Portable bundle: $ZipOut" -ForegroundColor Green
         Write-Host "  SHA-256: $Hash"
+    }
+
+    if ($Installer) {
+        $Iscc = Find-Iscc
+        if (-not $Iscc) {
+            throw "Inno Setup 6 (ISCC.exe) not found. Install Inno Setup 6 (e.g. 'choco install innosetup -y' or 'winget install JRSoftware.InnoSetup')."
+        }
+        $IssPath = Join-Path $RepoRoot "installer\argus.iss"
+        Invoke-Step "building Windows Setup installer (Inno Setup)" {
+            & $Iscc "/DMyAppVersion=$Version" $IssPath
+        }
+        $SetupExe = Join-Path $DistDir "argus-v$Version-windows-x64-setup.exe"
+        $SetupHash = (Get-FileHash -Path $SetupExe -Algorithm SHA256).Hash.ToLower()
+        Write-Host "Setup installer: $SetupExe" -ForegroundColor Green
+        Write-Host "  SHA-256: $SetupHash"
     }
 
     if ($Run) {

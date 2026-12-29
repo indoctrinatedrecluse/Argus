@@ -169,7 +169,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_heading("dm_h2b", "Sample MCP Client Configuration", st_h2, mut v)
                         doc_code("dm_cfg", "{\n  \"mcpServers\": {\n    \"argus\": {\n      \"command\": \"D:\\\\Projects\\\\Argus\\\\target\\\\argus.exe\",\n      \"args\": [\"--mcp\"]\n    }\n  }\n}", st_code, mut v)
                         doc_heading("dm_h2c", "Build Scripts, Fixtures & Differential Checks", st_h2, mut v)
-                        doc_code("dm_bld", ".\\scripts\\build.ps1 [-run] [-SkipTests] [-Release]  PowerShell check/lint/test/build/bundle\n./scripts/build.sh [--run] [--skip-tests] [--release]  Cygwin Bash (LF, igncr-safe)\n.\\scripts\\diff_tshark.ps1 fixtures\\mixed_protocols.pcap  Optional tshark differential check", st_code, mut v)
+                        doc_code("dm_bld", ".\\scripts\\build.ps1 [-run] [-SkipTests] [-Release] [-Installer] [-Version X]  Check/lint/test/build/embed icon/bundle/setup\n.\\scripts\\generate_icon.ps1                                 Render assets\\argus.png + assets\\argus.ico\n./scripts/build.sh [--run] [--skip-tests] [--release]        Cygwin Bash (LF, igncr-safe)\n.\\scripts\\diff_tshark.ps1 fixtures\\mixed_protocols.pcap      Optional tshark differential check", st_code, mut v)
                     }
                     .Architecture => {
                         doc_heading("dar_h1", "Architecture & Known Limits", st_h1, mut v)

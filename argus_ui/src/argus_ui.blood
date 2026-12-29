@@ -916,6 +916,7 @@ pub fn main() -> u8 {
         if args.len() > 0 {
             load_capture_from_path(mut state, args[0].clone())
         }
+        argus_capture.install_window_icon()
 
         provide { ui.WindowHost } {
             ui.app.run(

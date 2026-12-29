@@ -566,6 +566,70 @@ int32_t argus_relaunch_elevated(void) {
     return 0;
 }
 
+typedef struct argus_icon_ctx {
+    DWORD pid;
+    HICON h_big;
+    HICON h_small;
+    int applied;
+} argus_icon_ctx_t;
+
+static BOOL CALLBACK apply_icon_enum_cb(HWND hwnd, LPARAM lparam) {
+    argus_icon_ctx_t *ctx = (argus_icon_ctx_t *)lparam;
+    DWORD wpid = 0;
+    GetWindowThreadProcessId(hwnd, &wpid);
+    if (wpid == ctx->pid && IsWindowVisible(hwnd) && GetWindow(hwnd, GW_OWNER) == NULL) {
+        if (ctx->h_big) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)ctx->h_big);
+        if (ctx->h_small) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)ctx->h_small);
+        ctx->applied = 1;
+    }
+    return TRUE;
+}
+
+static DWORD WINAPI apply_icon_worker(LPVOID unused) {
+    (void)unused;
+    HMODULE hmod = GetModuleHandleW(NULL);
+    int cx_big = GetSystemMetrics(SM_CXICON);
+    int cy_big = GetSystemMetrics(SM_CYICON);
+    int cx_sm = GetSystemMetrics(SM_CXSMICON);
+    int cy_sm = GetSystemMetrics(SM_CYSMICON);
+    HICON h_big = (HICON)LoadImageW(hmod, MAKEINTRESOURCEW(1), IMAGE_ICON, cx_big, cy_big, LR_DEFAULTCOLOR);
+    HICON h_small = (HICON)LoadImageW(hmod, MAKEINTRESOURCEW(1), IMAGE_ICON, cx_sm, cy_sm, LR_DEFAULTCOLOR);
+    if (!h_big && !h_small) {
+        wchar_t path[4096];
+        DWORD n = GetModuleFileNameW(NULL, path, 4096);
+        if (n > 0 && n < 4096) {
+            wchar_t *slash = wcsrchr(path, L'\\');
+            if (slash) {
+                wcscpy(slash + 1, L"assets\\argus.ico");
+                h_big = (HICON)LoadImageW(NULL, path, IMAGE_ICON, cx_big, cy_big, LR_LOADFROMFILE);
+                h_small = (HICON)LoadImageW(NULL, path, IMAGE_ICON, cx_sm, cy_sm, LR_LOADFROMFILE);
+            }
+        }
+    }
+    if (!h_big && !h_small) {
+        return 0;
+    }
+    argus_icon_ctx_t ctx;
+    ctx.pid = GetCurrentProcessId();
+    ctx.h_big = h_big;
+    ctx.h_small = h_small;
+    ctx.applied = 0;
+    for (int i = 0; i < 100 && !ctx.applied; i++) {
+        Sleep(100);
+        EnumWindows(apply_icon_enum_cb, (LPARAM)&ctx);
+    }
+    return 0;
+}
+
+int32_t argus_install_window_icon(void) {
+    HANDLE th = CreateThread(NULL, 0, apply_icon_worker, NULL, 0, NULL);
+    if (!th) {
+        return -1;
+    }
+    CloseHandle(th);
+    return 0;
+}
+
 int32_t argus_system_dpi(void) {
     typedef UINT (WINAPI *pfn_GetDpiForSystem)(void);
     HMODULE u32 = GetModuleHandleA("user32.dll");
@@ -606,6 +670,7 @@ int64_t argus_save_pcap_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)ca
 int64_t argus_save_any_dialog(const uint8_t *default_name, uint64_t name_len, uint8_t *buf, uint64_t cap) { (void)default_name; (void)name_len; (void)buf; (void)cap; return 0; }
 int32_t argus_copy_clipboard(const uint8_t *text, uint64_t len) { (void)text; (void)len; return -10; }
 int32_t argus_relaunch_elevated(void) { return -10; }
+int32_t argus_install_window_icon(void) { return 0; }
 int32_t argus_system_dpi(void) { return 96; }
 
 #endif

@@ -13,6 +13,7 @@ Package {
             "argus_save_any_dialog",
             "argus_copy_clipboard",
             "argus_relaunch_elevated",
+            "argus_install_window_icon",
             "argus_system_dpi",
             "argus_is_elevated",
             "argus_pktmon_available",

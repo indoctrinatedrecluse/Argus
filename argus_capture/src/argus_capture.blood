@@ -11,6 +11,7 @@ extern service NativePcap {
     fn save_any_dialog(@ptr default_name: [u8], name_len: u64, @ptr mut buf: [u8], cap: u64) -> i64 = "argus_save_any_dialog"
     fn copy_clipboard(@ptr text: [u8], len: u64) -> i32 = "argus_copy_clipboard"
     fn relaunch_elevated() -> i32 = "argus_relaunch_elevated"
+    fn install_window_icon() -> i32 = "argus_install_window_icon"
     fn system_dpi() -> i32 = "argus_system_dpi"
     fn is_elevated() -> i32 = "argus_is_elevated"
     fn pktmon_available() -> i32 = "argus_pktmon_available"
@@ -197,4 +198,10 @@ pub fn copy_to_clipboard(text: str) -> bool needs { NativePcap } {
 /// Returns `0` when the elevated instance was launched, negative on cancel/failure.
 pub fn relaunch_as_admin() -> i32 needs { NativePcap } {
     NativePcap.relaunch_elevated()
+}
+
+/// Start a one-shot background thread that applies the embedded ARGUS window/title-bar icon
+/// (both `ICON_BIG` and `ICON_SMALL`) as soon as the main top-level window appears.
+pub fn install_window_icon() needs { NativePcap } {
+    let _ = NativePcap.install_window_icon()
 }

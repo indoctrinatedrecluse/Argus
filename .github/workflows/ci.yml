@@ -30,7 +30,31 @@ jobs:
           "BloodPATH=$binDir" | Out-File -FilePath $env:GITHUB_ENV -Append
           $binDir | Out-File -FilePath $env:GITHUB_PATH -Append
 
-      - name: Check, lint, test, and build ARGUS
+      - name: Ensure Clang is on PATH
+        shell: pwsh
+        run: |
+          if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
+            $llvmBin = "C:\Program Files\LLVM\bin"
+            if (Test-Path "$llvmBin\clang.exe") {
+              $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Append
+            } else {
+              throw "clang.exe not found on runner"
+            }
+          }
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.LOCALAPPDATA }}\blood\cache
+          key: blood-pkgs-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ env.BLOOD_VERSION }}-
+
+      - name: Fetch locked Blood dependencies
+        shell: pwsh
+        run: blood pkg fetch
+
+      - name: Check, lint, test, and build ARGUS (with embedded icon)
         shell: pwsh
         run: .\scripts\build.ps1
 
@@ -51,6 +75,7 @@ jobs:
           path: |
             target/argus.exe
             target/argus_ui.exe
+            assets/argus.ico
             LICENSE
             NOTICE
             fixtures/mixed_protocols.pcap

@@ -189,6 +189,14 @@ echo "==> blood build argus_cli ($BUILD_MODE)"
 echo "==> blood build argus_ui ($BUILD_MODE)"
 "$BLOOD" build "$BUILD_MODE" argus_ui.main -o "$UI_OUT"
 
+if [ -f "$REPO_ROOT/assets/argus.ico" ] && command -v powershell.exe >/dev/null 2>&1; then
+    echo "==> embedding app icon into executables"
+    EMBED_PS="$(to_native_path "$REPO_ROOT/scripts/embed_icon.ps1")"
+    ICO_WIN="$(to_native_path "$REPO_ROOT/assets/argus.ico")"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$EMBED_PS" -ExePath "$CLI_OUT" -IcoPath "$ICO_WIN"
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$EMBED_PS" -ExePath "$UI_OUT"  -IcoPath "$ICO_WIN"
+fi
+
 echo "Build complete:"
 echo "  CLI: $CLI_OUT"
 echo "  UI:  $UI_OUT"
