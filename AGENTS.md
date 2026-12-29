@@ -30,4 +30,4 @@
   - `blood check` passes with zero errors
   - `blood lint` passes with **0 lint findings**
   - `blood test` passes (including native `argus_ai` DPAPI & async tests)
-  - No secrets, `.pcap`/`.pcapng` (outside `fixtures/`), `.etl`, `.dpapi`, or `target/` binaries committed
+  - No secrets, `.pcap`/`.pcapng` (outside `fixtures/` or `examples/`), `.etl`, `.dpapi`, or `target/` binaries committed

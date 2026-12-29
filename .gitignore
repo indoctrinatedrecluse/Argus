@@ -11,7 +11,7 @@ dist/
 *.ll
 *.bc
 
-# Local packet captures & sensitive runtime files (keep only sanitized fixtures in fixtures/)
+# Local packet captures & sensitive runtime files (keep only sanitized captures in fixtures/ and examples/)
 *.pcap
 *.pcapng
 *.etl
@@ -21,6 +21,8 @@ secrets.dpapi
 ai_config.json
 !fixtures/*.pcap
 !fixtures/*.pcapng
+!examples/*.pcap
+!examples/*.pcapng
 
 # OS / editor noise
 .DS_Store
