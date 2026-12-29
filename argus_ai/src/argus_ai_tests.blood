@@ -59,25 +59,18 @@ test "async background chat job finishes cleanly on invalid url" {
         let sec = empty_secrets()
         let started = start_chat_async(cfg, sec, .Ollama, "hello", "test")
         let .Ok(handle) = started else { assert false; return }
-        let finished = false
-        for _ in 0..200 {
-            let res = poll_chat_async(handle)
-            match res {
-                .Pending => {}
-                .Streaming(_) => {}
-                .Done(resp) => {
-                    assert !resp.ok
-                    assert resp.status_code == -3i32 || resp.status_code == -4i32
-                    finished = true
-                    break
-                }
-                .Missing => {
-                    assert false
-                    break
-                }
+        // Name resolution for a malformed host can take seconds on a loaded runner, so
+        // block on the worker's completion event instead of guessing a poll budget.
+        assert wait_chat_async(handle, 15000i32)
+        match poll_chat_async(handle) {
+            .Done(resp) => {
+                assert !resp.ok
+                assert resp.status_code == -3i32 || resp.status_code == -4i32
+            }
+            _ => {
+                assert false
             }
         }
-        assert finished
     }
 }
 

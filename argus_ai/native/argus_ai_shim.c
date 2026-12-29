@@ -303,7 +303,8 @@ int64_t argus_dpapi_unprotect(
 
 /*
  * Background WinHTTP POST worker (keeps the native UI thread responsive).
- * Call start -> poll (returns 0 pending, 1 done, -1 invalid) -> optional cancel.
+ * Call start -> optional wait (returns 0 running, 1 done, -1 unknown) ->
+ * poll (returns 0 pending, 1 done, -1 invalid) -> optional cancel.
  */
 #define ARGUS_MAX_ASYNC_JOBS 16
 
@@ -324,6 +325,7 @@ typedef struct ArgusAsyncJob {
     volatile LONG done;
     volatile LONG discarded;
     HANDLE thread;
+    HANDLE done_ev;
     struct ArgusAsyncJob *next;
 } ArgusAsyncJob;
 
@@ -350,6 +352,7 @@ static void free_async_job(ArgusAsyncJob *job) {
     if (job->body) { HeapFree(GetProcessHeap(), 0, job->body); }
     if (job->resp_buf) { HeapFree(GetProcessHeap(), 0, job->resp_buf); }
     if (job->thread) { CloseHandle(job->thread); }
+    if (job->done_ev) { CloseHandle(job->done_ev); }
     HeapFree(GetProcessHeap(), 0, job);
 }
 
@@ -406,6 +409,9 @@ static DWORD WINAPI async_post_thread(LPVOID param) {
     LONG drop = job->discarded;
     if (!drop) {
         InterlockedExchange(&job->done, 1);
+        if (job->done_ev) {
+            SetEvent(job->done_ev);
+        }
     }
     LeaveCriticalSection(&g_job_lock);
 
@@ -457,6 +463,9 @@ uint64_t argus_http_post_async_start_ex(
         free_async_job(job);
         return 0;
     }
+
+    /* Manual-reset completion signal, created before the job is published so a waiter never sees it unset. */
+    job->done_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
 
     EnterCriticalSection(&g_job_lock);
     uint64_t id = g_next_job_id++;
@@ -571,6 +580,10 @@ void argus_http_post_async_cancel(uint64_t job_id) {
                 finished = target;
             } else {
                 target->discarded = 1;
+                /* Wake anyone blocked in argus_http_post_async_wait: the job is gone. */
+                if (target->done_ev) {
+                    SetEvent(target->done_ev);
+                }
             }
             break;
         }
@@ -583,6 +596,65 @@ void argus_http_post_async_cancel(uint64_t job_id) {
         }
         free_async_job(finished);
     }
+}
+
+/*
+ * Block until a job completes or timeout_ms elapses.
+ * Returns 1 done, 0 still running, -1 unknown job.
+ * The event handle is duplicated under the list lock so a concurrent poll or
+ * cancel cannot close the owner's handle while this thread is waiting.
+ */
+int32_t argus_http_post_async_wait(uint64_t job_id, int32_t timeout_ms) {
+    if (job_id == 0 || timeout_ms < 0) {
+        return -1;
+    }
+    InitOnceExecuteOnce(&g_job_init, init_job_lock_cb, NULL, NULL);
+
+    HANDLE ev = NULL;
+    int32_t known = 0;
+    EnterCriticalSection(&g_job_lock);
+    ArgusAsyncJob *cur = g_jobs;
+    while (cur) {
+        if (cur->id == job_id) {
+            known = 1;
+            if (cur->done) {
+                LeaveCriticalSection(&g_job_lock);
+                return 1;
+            }
+            if (cur->done_ev) {
+                DuplicateHandle(GetCurrentProcess(), cur->done_ev, GetCurrentProcess(),
+                                &ev, 0, FALSE, DUPLICATE_SAME_ACCESS);
+            }
+            break;
+        }
+        cur = cur->next;
+    }
+    LeaveCriticalSection(&g_job_lock);
+
+    if (!known) {
+        return -1;
+    }
+    if (!ev) {
+        /* Handle duplication failed or the job was cancelled: nothing to block on. */
+        return 0;
+    }
+    DWORD wr = WaitForSingleObject(ev, (DWORD)timeout_ms);
+    CloseHandle(ev);
+    if (wr != WAIT_OBJECT_0) {
+        return 0;
+    }
+    int32_t state = -1;
+    EnterCriticalSection(&g_job_lock);
+    ArgusAsyncJob *cur2 = g_jobs;
+    while (cur2) {
+        if (cur2->id == job_id) {
+            state = cur2->done ? 1 : 0;
+            break;
+        }
+        cur2 = cur2->next;
+    }
+    LeaveCriticalSection(&g_job_lock);
+    return state;
 }
 
 #else
@@ -648,6 +720,11 @@ int32_t argus_http_post_async_poll(
 
 void argus_http_post_async_cancel(uint64_t job_id) {
     (void)job_id;
+}
+
+int32_t argus_http_post_async_wait(uint64_t job_id, int32_t timeout_ms) {
+    (void)job_id; (void)timeout_ms;
+    return -1;
 }
 
 #endif

@@ -303,6 +303,11 @@ pub fn poll_chat_async(handle: AiJobHandle) -> AiPollResult needs { AiNative } {
     }
 }
 
+/// Block until a background job settles or `timeout_ms` elapses (true = final result ready).
+pub fn wait_chat_async(handle: AiJobHandle, timeout_ms: i32) -> bool needs { AiNative } {
+    AiNative.http_post_async_wait(handle.id, timeout_ms) == 1i32
+}
+
 /// Best-effort cancel/discard of an in-flight background AI request.
 pub fn cancel_chat_async(job_id: u64) needs { AiNative } {
     if job_id > 0 {
