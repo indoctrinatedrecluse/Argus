@@ -1,0 +1,17 @@
+{
+  "recent_captures": [],
+  "saved_filters": [
+    { "name": "Anomalies Only", "expr": "has_finding" },
+    { "name": "Malformed / Frag", "expr": "malformed || frag" },
+    { "name": "TCP SYN / RST", "expr": "syn || rst" },
+    { "name": "DNS Lookups", "expr": "dns" },
+    { "name": "TLS / QUIC", "expr": "tls || quic" },
+    { "name": "HTTP / WebSocket", "expr": "http || ws" },
+    { "name": "Large Frames", "expr": "len > 200" }
+  ],
+  "compact_density": false,
+  "accent_amber": false,
+  "last_tab": 0,
+  "pane_max": 0,
+  "auto_check_updates": false
+}

@@ -23,6 +23,7 @@ ai_config.json
 !fixtures/*.pcapng
 !examples/*.pcap
 !examples/*.pcapng
+!examples/*.keylog
 
 # OS / editor noise
 .DS_Store

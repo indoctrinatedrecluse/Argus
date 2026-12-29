@@ -212,9 +212,7 @@ try {
         Copy-Item -Path (Join-Path $RepoRoot "fixtures\*.pcap") -Destination (Join-Path $StageDir "fixtures") -Force
         Copy-Item -Path (Join-Path $RepoRoot "fixtures\*.pcapng") -Destination (Join-Path $StageDir "fixtures") -Force
         Copy-Item -LiteralPath (Join-Path $RepoRoot "fixtures\README.md") -Destination (Join-Path $StageDir "fixtures")
-        Copy-Item -Path (Join-Path $RepoRoot "examples\*.pcap") -Destination (Join-Path $StageDir "examples") -Force
-        Copy-Item -Path (Join-Path $RepoRoot "examples\*.pcapng") -Destination (Join-Path $StageDir "examples") -Force
-        Copy-Item -LiteralPath (Join-Path $RepoRoot "examples\README.md") -Destination (Join-Path $StageDir "examples")
+        Copy-Item -Path (Join-Path $RepoRoot "examples\*") -Destination (Join-Path $StageDir "examples") -Force
         Compress-Archive -Path "$StageDir\*" -DestinationPath $ZipOut -Force
         $Hash = (Get-FileHash -Path $ZipOut -Algorithm SHA256).Hash.ToLower()
         Write-Host "Portable bundle: $ZipOut" -ForegroundColor Green

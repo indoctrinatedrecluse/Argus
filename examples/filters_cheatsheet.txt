@@ -1,0 +1,51 @@
+# ARGUS Display Filter & Payload Search Cheat Sheet
+# Paste any expression into the Analysis left-sidebar Filters box (Ctrl+F)
+# or the Payload / 0xhex search box right below it.
+
+## 1. Quick Diagnostic Filters
+has_finding
+malformed
+frag
+rst
+syn
+fin
+ack
+psh
+
+## 2. Protocol Filters
+tcp
+udp
+dns
+tls
+http
+ws
+quic
+dhcp
+arp
+proto == quic
+tls || quic
+http || ws
+syn || rst
+
+## 3. Host, Port & Length Comparisons
+ip == 10.10.0.5
+src.port == 443 || dst.port == 443
+tcp.port == 80 && syn
+len > 100
+info == "HTTP"
+ip == 10.10.0.5 && !ack
+
+## 4. Payload Search Examples (try on examples/*.pcap)
+# ASCII (case-insensitive) on 04_http_and_http2_web.pcap:
+ArgusLearn
+Content-Length
+
+# Raw hex bytes on 04_http_and_http2_web.pcap (HTTP/2 preface "PRI"):
+0x505249
+
+# ASCII on 05_tls_and_websocket.pcap:
+hello
+pong
+
+# ASCII on 01_basics_mixed_protocols.pcap:
+lab-host

@@ -330,7 +330,7 @@ if [ "$RELEASE" -eq 1 ]; then
             cp -f "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$REPO_ROOT/CHANGELOG.md" "$STAGE/"
             [ -f "$REPO_ROOT/assets/argus.png" ] && cp -f "$REPO_ROOT/assets/argus.png" "$STAGE/assets/"
             cp -f "$REPO_ROOT"/fixtures/*.pcap "$REPO_ROOT"/fixtures/*.pcapng "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
-            cp -f "$REPO_ROOT"/examples/*.pcap "$REPO_ROOT"/examples/*.pcapng "$REPO_ROOT/examples/README.md" "$STAGE/examples/"
+            cp -f "$REPO_ROOT"/examples/* "$STAGE/examples/"
             tar -czf "$TAR" -C "$DIST_DIR" "$(basename "$STAGE")"
             echo "Portable bundle: $TAR"
             ;;
@@ -346,7 +346,7 @@ if [ "$RELEASE" -eq 1 ]; then
             cp -f "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$REPO_ROOT/CHANGELOG.md" "$STAGE/"
             [ -f "$REPO_ROOT/assets/argus.png" ] && cp -f "$REPO_ROOT/assets/argus.png" "$STAGE/assets/"
             cp -f "$REPO_ROOT"/fixtures/*.pcap "$REPO_ROOT"/fixtures/*.pcapng "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
-            cp -f "$REPO_ROOT"/examples/*.pcap "$REPO_ROOT"/examples/*.pcapng "$REPO_ROOT/examples/README.md" "$STAGE/examples/"
+            cp -f "$REPO_ROOT"/examples/* "$STAGE/examples/"
             tar -czf "$TAR" -C "$DIST_DIR" "$(basename "$STAGE")"
             echo "Portable bundle: $TAR"
             ;;
@@ -367,7 +367,7 @@ if [ "$RELEASE" -eq 1 ]; then
                 cp -f "$ICO" "$STAGE/assets/argus.ico"
             fi
             cp -f "$REPO_ROOT"/fixtures/*.pcap "$REPO_ROOT"/fixtures/*.pcapng "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
-            cp -f "$REPO_ROOT"/examples/*.pcap "$REPO_ROOT"/examples/*.pcapng "$REPO_ROOT/examples/README.md" "$STAGE/examples/"
+            cp -f "$REPO_ROOT"/examples/* "$STAGE/examples/"
             if run_ps_cmd "Compress-Archive -Path '$(to_native_path "$STAGE")\*' -DestinationPath '$(to_native_path "$ZIP")' -Force"; then
                 :
             elif command -v zip >/dev/null 2>&1; then
