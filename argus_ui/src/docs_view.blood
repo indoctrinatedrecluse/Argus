@@ -108,7 +108,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("da_p7", "• Reports: Preview and export the complete deterministic JSON report (never contains API keys) inside a bordered code panel, with a responsive header and status line that wrap cleanly on narrow windows.", st_body, mut v)
                         doc_para("da_p8", "• Capture: Scrollable responsive layout keeps the offline loader, Recent Captures, loaded-capture metadata, pktmon live-capture controls (with UAC 'Relaunch as Admin'), and Npcap adapter list reachable at any window height or width.", st_body, mut v)
                         doc_para("da_p9", "• Linktypes & Protocol Depth: Supports Ethernet (incl. QinQ 802.1Q/802.1ad up to 2 VLAN tags, MAC/VLAN display), BSD Loopback (0), Raw IP (101), Linux SLL (113), Linux SLL2 (276); IPv4 TTL/DF/DSCP & RFC 1071 header checksum verification; ICMPv6 NDP labels; bounded IPv4/IPv6 fragment reassembly; DNS-over-TCP, EDNS0 OPT, and A/AAAA/CNAME answer+TTL decoding (RULE-DNS-LOW-TTL); HTTP/2 preface & RFC 9113 frame framing; HTTP/1.x chunked flag; coalesced multi-frame WebSocket; ARP IP-to-MAC conflict detection (RULE-ARP-CONFLICT); TLS JA3/JA3S MD5 fingerprints; lightweight SSH/NTP/mDNS/SSDP labels; and TCP Window/Throughput chart. All tabs apply consistent DPI scaling.", st_body, mut v)
-                        doc_para("da_p10", "• Investigation Power Tools: Payload ASCII/hex search (0x...), Go to Packet # (Ctrl+G), Timeline Zoom ([ / ] / ×), Pane Maximize/Restore (⤢/⤡), Diagnostics severity filter strip (All/H/M/L), per-packet Bookmarks/Notes (%APPDATA%\\Argus\\notes\\<fp>.json), TCP flag bitfield strip (CWR..FIN), clickable Protocols breakdown, color-coded Diff badges, pktmon snaplen presets, Display Preferences (Cyber Cyan / Amber Terminal, Density), and CSV / Markdown / HTML / filtered PCAP / TCP stream exports.", st_body, mut v)
+                        doc_para("da_p10", "• Investigation Power Tools: Payload ASCII/hex search (0x...), Go to Packet # (Ctrl+G), Timeline Zoom ([ / ] / ×), Pane Maximize/Restore (⤢/⤡), Diagnostics severity filter strip (All/H/M/L), per-packet Bookmarks/Notes (%APPDATA%\\Argus\\notes\\<fp>.json), TCP flag bitfield strip (CWR..FIN), Byte-Offset Anatomy + Entropy/Content Sniffing + Flow Diagnosis in Inspector -> Fields, clickable Protocols breakdown, color-coded Diff badges, pktmon snaplen presets, Display Preferences (Cyber Cyan / Amber Terminal, Density), and CSV / Markdown / HTML / filtered PCAP / TCP stream exports.", st_body, mut v)
                     }
                     .RulesRef => {
                         doc_heading("dr_h1", "Deterministic Diagnostic Rules (12 Families)", st_h1, mut v)
@@ -126,7 +126,15 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("dr_r11", "11. WebSocket (RFC 6455) — HTTP Upgrade detection, unmasked client frames, non-zero RSV bits, malformed frame lengths, and close error codes.", st_body, mut v)
                         doc_para("dr_r12", "12. QUIC (RFC 9000) — Long-header detection (v1, v2, Version Negotiation), DCID/SCID/Initial token length, RULE-QUIC-VERSION-NEG, and RULE-QUIC-MALFORMED.", st_body, mut v)
                         doc_para("dr_r13", "13. ARP Conflicts — IP-to-MAC binding changes (RULE-ARP-CONFLICT, High) for duplicate IP or possible ARP spoofing detection.", st_body, mut v)
-                        doc_para("dr_r14", "14. DNS Low TTL & IPv4 Checksum — RULE-DNS-LOW-TTL (<60s fast-flux/CDN indicator) and RULE-IP-BAD-CHECKSUM (non-zero IPv4 header mismatch, offload-aware).", st_body, mut v)
+                        doc_para("dr_r14", "14. DNS Low TTL & IPv4 Checksum — RULE-DNS-LOW-TTL (<60s) and RULE-IP-BAD-CHECKSUM (offload-aware RFC 1071 check).", st_body, mut v)
+                        doc_para("dr_r15", "15. DNS Tunnel Heuristic — RULE-DNS-TUNNEL-HINT (QNAME >= 100 chars or label >= 48 chars).", st_body, mut v)
+                        doc_para("dr_r16", "16. TCP Zero-Window — RULE-TCP-ZERO-WINDOW (High): receiver window=0 backpressure.", st_body, mut v)
+                        doc_para("dr_r17", "17. TCP RST Burst — RULE-TCP-RST-BURST (Medium): multiple RSTs on a single flow.", st_body, mut v)
+                        doc_para("dr_r18", "18. TCP Keep-Alive & PAWS — RULE-TCP-KEEPALIVE (Low) and RULE-TCP-PAWS-REGRESS (Medium, RFC 7323 TSval regression).", st_body, mut v)
+                        doc_para("dr_r19", "19. ICMP / ICMPv6 Errors — RULE-ICMP-ERROR: PMTUD Fragmentation Needed / Packet Too Big (High), Unreachable / Time Exceeded (Medium), Redirect (Low).", st_body, mut v)
+                        doc_para("dr_r20", "20. Cleartext Auth Exposure — RULE-CLEARTEXT-AUTH (High): presence-only detection for HTTP Basic Auth, FTP/POP3 USER/PASS, SMTP AUTH (never stores credentials).", st_body, mut v)
+                        doc_para("dr_r21", "21. SMB2/3 Errors — RULE-SMB-ERROR (Medium): non-zero NT_STATUS responses on MS-SMB2 frames.", st_body, mut v)
+                        doc_para("dr_r22", "22. Legacy SSHv1 & SNMPv1/v2c — RULE-SSH-LEGACY (High) and RULE-SNMP-CLEARTEXT (Low).", st_body, mut v)
                     }
                     .AiByok => {
                         doc_heading("dai_h1", "AI Analyze (Option A — In-App BYOK)", st_h1, mut v)
@@ -152,7 +160,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("dm_t2", "• argus_summarize_evidence(path, redact?) — budgeted (~12 KiB) Markdown Evidence Bundle", st_body, mut v)
                         doc_para("dm_t3", "• argus_diff_captures(baseline_path, compare_path) — host/rule/TLS/DNS diff JSON", st_body, mut v)
                         doc_para("dm_t6", "• argus_filter_packets(path, filter, limit?, offset?) — display-filter query with pagination", st_body, mut v)
-                        doc_para("dm_t7", "• argus_get_packet(path, packet_id) — single decoded packet record and byte spans", st_body, mut v)
+                        doc_para("dm_t7", "• argus_get_packet(path, packet_id) — full PacketExplanation (byte-offset anatomy, Shannon entropy, magic content signature, stream parts, flow diagnosis & related findings)", st_body, mut v)
                         doc_para("dm_t8", "• argus_follow_stream(path, flow_id) — reassembled TCP stream summary and previews", st_body, mut v)
                         doc_para("dm_t9", "• argus_explain_finding(path, rule_id) — findings matching a rule ID with EvidenceRefs", st_body, mut v)
                         doc_para("dm_t4", "• argus_list_devices() — optional Npcap adapter inventory", st_body, mut v)

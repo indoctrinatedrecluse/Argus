@@ -1,0 +1,204 @@
+namespace argus_core
+
+/// Deep TCP behavioral anomaly event (Zero-Window, RST burst, Keep-Alive, PAWS regression).
+@derive(Eq, std.Json)
+pub struct TcpAnomalyEvent {
+    pub packet_id: u64
+    pub flow_id: u64
+    pub kind: str
+    pub severity: str
+    pub note: str
+    pub span: ByteSpan
+}
+
+/// Deep ICMP / ICMPv6 diagnostic event (PMTUD blackhole, unreachable, TTL exceeded, redirect).
+@derive(Eq, std.Json)
+pub struct IcmpEvent {
+    pub packet_id: u64
+    pub net_proto: str
+    pub icmp_type: u8
+    pub icmp_code: u8
+    pub kind: str
+    pub severity: str
+    pub note: str
+    pub span: ByteSpan
+}
+
+priv fn extract_tcp_tsval(data: [u8], pkt: PacketRecord) -> Option<u32> {
+    if !pkt.has_l4_span || pkt.l4_span.end > data.len() || pkt.l4_span.end - pkt.l4_span.start <= 20 {
+        return .None
+    }
+    let op = pkt.l4_span.start + 20
+    let end = pkt.l4_span.end
+    let guard: u64 = 0
+    while op < end && guard < 40 {
+        guard = guard + 1
+        let kind = data[op]
+        if kind == 0u8 { return .None }
+        if kind == 1u8 { op = op + 1; continue }
+        if op + 1 >= end { return .None }
+        let ol = data[op + 1].to_u64()
+        if ol < 2 || op + ol > end { return .None }
+        if kind == 8u8 && ol == 10 {
+            return .Some(read_u32_be(data, op + 2))
+        }
+        op = op + ol
+    }
+    .None
+}
+
+/// Detect deep TCP anomalies (Zero-Window, Keep-Alive, RST bursts, PAWS TSval regressions)
+/// and ICMP/ICMPv6 error events (Unreachable, Packet Too Big / PMTUD, TTL Exceeded, Redirect).
+pub fn detect_tcp_and_icmp_events(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> (Vec<TcpAnomalyEvent>, Vec<IcmpEvent>) {
+    let tcp_events: Vec<TcpAnomalyEvent> = []
+    let icmp_events: Vec<IcmpEvent> = []
+
+    let last_tsval: Map<str, u32> = Map.new()
+    let last_seq_end: Map<str, u32> = Map.new()
+    let rst_counts: Map<u64, u64> = Map.new()
+
+    for idx in 0..packets.len() {
+        let pkt = packets[idx]
+        let fid = packet_flow_ids[idx]
+
+        if pkt.transport_proto == "TCP" && pkt.has_l4_span {
+            let f = pkt.tcp_flags
+            let is_rst = (f & 0x04u8) != 0u8
+            let is_fin = (f & 0x01u8) != 0u8
+            let is_syn = (f & 0x02u8) != 0u8
+            let is_ack = (f & 0x10u8) != 0u8
+
+            // Zero-window (receiver buffer exhausted; skip RST/FIN teardown frames)
+            if pkt.tcp_window == 0u16 && !is_rst && !is_fin && !is_syn && tcp_events.len() < 256 {
+                tcp_events.push(TcpAnomalyEvent {
+                    packet_id: pkt.id, flow_id: fid,
+                    kind: "ZERO_WINDOW", severity: "High",
+                    note: "Receiver advertised TCP window=0 (backpressure / stalled consumer).",
+                    span: pkt.l4_span,
+                })
+            }
+
+            // RST count tracking per flow
+            if is_rst {
+                let cnt = (rst_counts.lookup(fid) ?? 0) + 1
+                rst_counts.insert(fid, cnt)
+                if cnt == 2 && tcp_events.len() < 256 {
+                    tcp_events.push(TcpAnomalyEvent {
+                        packet_id: pkt.id, flow_id: fid,
+                        kind: "RST_BURST", severity: "Medium",
+                        note: "Multiple TCP RST packets observed on flow #$fid (abrupt connection teardown or firewall reset).",
+                        span: pkt.l4_span,
+                    })
+                }
+            }
+
+            // Keep-alive probe heuristic: ACK with 0 or 1 byte payload at expected_seq - 1
+            let dir_key = "$fid|${pkt.src_ip}:${pkt.src_port}"
+            if is_ack && !is_syn && !is_fin && !is_rst && pkt.payload_len <= 1 {
+                if last_seq_end.lookup(dir_key) is .Some(prev_end) {
+                    if seq_diff_u32(pkt.tcp_seq, prev_end) == -1 && tcp_events.len() < 256 {
+                        tcp_events.push(TcpAnomalyEvent {
+                            packet_id: pkt.id, flow_id: fid,
+                            kind: "KEEPALIVE", severity: "Low",
+                            note: "Possible TCP keep-alive probe (seq = next_expected - 1, len=${pkt.payload_len}).",
+                            span: pkt.l4_span,
+                        })
+                    }
+                }
+            }
+            if pkt.payload_len > 0 || is_syn || is_fin {
+                let step = pkt.payload_len.to_u32() + (if is_syn { 1u32 } else { 0u32 }) + (if is_fin { 1u32 } else { 0u32 })
+                last_seq_end.insert(dir_key.clone(), wrap_add_u32(pkt.tcp_seq, step))
+            }
+
+            // RFC 7323 PAWS / TSval regression check
+            if extract_tcp_tsval(data, pkt) is .Some(tsv) {
+                if last_tsval.lookup(dir_key) is .Some(prev_ts) {
+                    let delta = seq_diff_u32(tsv, prev_ts)
+                    if delta < -1000 && tcp_events.len() < 256 {
+                        tcp_events.push(TcpAnomalyEvent {
+                            packet_id: pkt.id, flow_id: fid,
+                            kind: "PAWS_TS_REGRESS", severity: "Medium",
+                            note: "TCP timestamp TSval regressed ($prev_ts -> $tsv); indicates severe reordering, NAT/ECMP reuse, or spoofed segment.",
+                            span: pkt.l4_span,
+                        })
+                    }
+                }
+                if last_tsval.lookup(dir_key) is .Some(prev_ts) {
+                    if seq_diff_u32(tsv, prev_ts) > 0 { last_tsval.insert(dir_key, tsv) }
+                } else {
+                    last_tsval.insert(dir_key, tsv)
+                }
+            }
+        } else if pkt.transport_proto == "ICMP" && pkt.has_l4_span && pkt.l4_span.end <= data.len() && pkt.l4_span.end - pkt.l4_span.start >= 2 {
+            let t = data[pkt.l4_span.start]
+            let c = data[pkt.l4_span.start + 1]
+            if icmp_events.len() < 128 {
+                if t == 3u8 {
+                    let is_frag = c == 4u8
+                    icmp_events.push(IcmpEvent {
+                        packet_id: pkt.id, net_proto: "IPv4", icmp_type: t, icmp_code: c,
+                        kind: if is_frag { "PMTUD_FRAG_NEEDED" } else { "DEST_UNREACHABLE" },
+                        severity: if is_frag { "High" } else { "Medium" },
+                        note: if is_frag { "ICMP Fragmentation Needed (code 4): potential Path MTU Discovery issue." } else { "ICMP Destination Unreachable (code $c)." },
+                        span: pkt.l4_span,
+                    })
+                } else if t == 11u8 {
+                    icmp_events.push(IcmpEvent {
+                        packet_id: pkt.id, net_proto: "IPv4", icmp_type: t, icmp_code: c,
+                        kind: "TIME_EXCEEDED", severity: "Medium",
+                        note: if c == 0u8 { "ICMP TTL Exceeded in transit (traceroute hop or routing loop)." } else { "ICMP fragment reassembly time exceeded." },
+                        span: pkt.l4_span,
+                    })
+                } else if t == 5u8 {
+                    icmp_events.push(IcmpEvent {
+                        packet_id: pkt.id, net_proto: "IPv4", icmp_type: t, icmp_code: c,
+                        kind: "REDIRECT", severity: "Low",
+                        note: "ICMP Redirect (code $c): asymmetric routing or potential redirection.",
+                        span: pkt.l4_span,
+                    })
+                }
+            }
+        } else if pkt.transport_proto == "ICMPv6" && pkt.has_l4_span && pkt.l4_span.end <= data.len() && pkt.l4_span.end - pkt.l4_span.start >= 2 {
+            let t = data[pkt.l4_span.start]
+            let c = data[pkt.l4_span.start + 1]
+            if icmp_events.len() < 128 {
+                if t == 2u8 {
+                    icmp_events.push(IcmpEvent {
+                        packet_id: pkt.id, net_proto: "IPv6", icmp_type: t, icmp_code: c,
+                        kind: "PMTUD_PACKET_TOO_BIG", severity: "High",
+                        note: "ICMPv6 Packet Too Big: potential Path MTU Discovery issue.",
+                        span: pkt.l4_span,
+                    })
+                } else if t == 1u8 {
+                    icmp_events.push(IcmpEvent {
+                        packet_id: pkt.id, net_proto: "IPv6", icmp_type: t, icmp_code: c,
+                        kind: "DEST_UNREACHABLE", severity: "Medium",
+                        note: "ICMPv6 Destination Unreachable (code $c).",
+                        span: pkt.l4_span,
+                    })
+                } else if t == 3u8 {
+                    icmp_events.push(IcmpEvent {
+                        packet_id: pkt.id, net_proto: "IPv6", icmp_type: t, icmp_code: c,
+                        kind: "TIME_EXCEEDED", severity: "Medium",
+                        note: "ICMPv6 Time Exceeded (code $c): traceroute hop, routing loop, or fragment expiry.",
+                        span: pkt.l4_span,
+                    })
+                } else if t == 137u8 {
+                    icmp_events.push(IcmpEvent {
+                        packet_id: pkt.id, net_proto: "IPv6", icmp_type: t, icmp_code: c,
+                        kind: "REDIRECT", severity: "Low",
+                        note: "ICMPv6 Redirect (NDP).",
+                        span: pkt.l4_span,
+                    })
+                }
+            }
+        }
+    }
+
+    (tcp_events, icmp_events)
+}

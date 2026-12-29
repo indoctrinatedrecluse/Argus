@@ -1,0 +1,288 @@
+namespace argus_core
+
+/// One logical typed part inside a bidirectional flow's reconstructed stream.
+@derive(Eq, std.Json)
+pub struct StreamPart {
+    pub order: u64
+    pub packet_id: u64
+    pub flow_id: u64
+    pub direction: str
+    pub offset_start: u64
+    pub offset_end: u64
+    pub layer: str
+    pub kind: str
+    pub label: str
+    pub content_kind: str
+    pub entropy_x100: u64
+    pub span: ByteSpan
+}
+
+/// Deterministic per-flow forensic verdict derived strictly from observed packets,
+/// findings, entropy, and stream anatomy.
+@derive(Eq, std.Json)
+pub struct FlowDiagnosis {
+    pub flow_id: u64
+    pub protocol: str
+    pub endpoints: str
+    pub verdict: str
+    pub severity: str
+    pub primary_cause: str
+    pub likely_contents: str
+    pub part_count: u64
+    pub evidence_packet_ids: Vec<u64>
+    pub recommended_checks: Vec<str>
+}
+
+/// Complete deterministic self-explanation for a single packet ID.
+@derive(Eq, std.Json)
+pub struct PacketExplanation {
+    pub packet_id: u64
+    pub stack: str
+    pub summary: str
+    pub content_sig: ContentSignature
+    pub anatomy: Vec<FieldSpan>
+    pub stream_parts: Vec<StreamPart>
+    pub flow_diagnosis: Option<FlowDiagnosis>
+    pub related_findings: Vec<str>
+    pub notes: Vec<str>
+}
+
+/// Segment each flow's packets into typed logical stream parts (bounded for large captures).
+pub fn build_stream_parts(
+    data: [u8],
+    packets: [PacketRecord],
+    flows: [FlowSummary],
+    packet_flow_ids: [u64],
+) -> Vec<StreamPart> {
+    let out: Vec<StreamPart> = []
+    let flow_orders: Map<u64, u64> = Map.new()
+    let flow_offsets: Map<str, u64> = Map.new()
+
+    for idx in 0..packets.len() {
+        if out.len() >= 1024 { break }
+        let pkt = packets[idx]
+        let fid = packet_flow_ids[idx]
+        if fid == 0 || fid > flows.len() { continue }
+        let fl = flows[fid - 1]
+        let src_ep = fmt_endpoint(pkt.src_ip, pkt.src_port)
+        let dir = if src_ep == fl.endpoint_a { "A->B" } else { "B->A" }
+        let ord = (flow_orders.lookup(fid) ?? 0) + 1
+        flow_orders.insert(fid, ord)
+
+        let off_key = "$fid|$dir"
+        let off_start = flow_offsets.lookup(off_key) ?? 0
+        let off_end = off_start + pkt.payload_len
+        flow_offsets.insert(off_key, off_end)
+
+        let kind = "DATA"
+        let label = ""
+        let layer = if pkt.app_proto.len() > 0 { pkt.app_proto.clone() } else { pkt.transport_proto.clone() }
+        let ent: u64 = 0
+        let ckind = "empty"
+
+        if pkt.transport_proto == "TCP" && pkt.payload_len == 0 {
+            let f = pkt.tcp_flags
+            if (f & 0x04u8) != 0u8 {
+                kind = "TEARDOWN_RST"; label = "TCP RST"
+            } else if (f & 0x01u8) != 0u8 {
+                kind = "TEARDOWN_FIN"; label = "TCP FIN"
+            } else if (f & 0x02u8) != 0u8 && (f & 0x10u8) != 0u8 {
+                kind = "HANDSHAKE_SYNACK"; label = "TCP SYN-ACK"
+            } else if (f & 0x02u8) != 0u8 {
+                kind = "HANDSHAKE_SYN"; label = "TCP SYN"
+            } else {
+                kind = "CONTROL_ACK"; label = "TCP ACK (win=${pkt.tcp_window})"
+            }
+        } else if pkt.has_payload_span && pkt.payload_span.end <= data.len() {
+            let sig = identify_payload_content(data[pkt.payload_span.start..pkt.payload_span.end], pkt.app_proto)
+            ent = sig.entropy_x100
+            ckind = sig.kind.clone()
+            if pkt.app_proto == "TLS" {
+                kind = "TLS_RECORD"; label = if pkt.info.len() > 0 { pkt.info.clone() } else { sig.kind.clone() }
+            } else if pkt.app_proto == "HTTP" {
+                kind = if pkt.info.contains("HTTP/2 Preface") { "H2_PREFACE" } else { "HTTP_MESSAGE" }
+                label = if pkt.info.len() > 0 { pkt.info.clone() } else { sig.kind.clone() }
+            } else if pkt.app_proto == "WS" {
+                kind = "WS_FRAME"; label = if pkt.info.len() > 0 { pkt.info.clone() } else { "WebSocket frame" }
+            } else if pkt.app_proto == "DNS" || pkt.app_proto == "mDNS" {
+                kind = "DNS_MESSAGE"; label = "DNS ${pkt.payload_len}B"
+            } else if pkt.app_proto == "DHCP" {
+                kind = "DHCP_MESSAGE"; label = "DHCP ${pkt.payload_len}B"
+            } else if pkt.app_proto == "QUIC" {
+                kind = "QUIC_PACKET"; label = if pkt.info.len() > 0 { pkt.info.clone() } else { "QUIC ${pkt.payload_len}B" }
+            } else {
+                kind = "APP_PAYLOAD"; label = "${sig.kind} (${pkt.payload_len}B)"
+            }
+        } else {
+            continue
+        }
+
+        out.push(StreamPart {
+            order: ord,
+            packet_id: pkt.id,
+            flow_id: fid,
+            direction: dir,
+            offset_start: off_start,
+            offset_end: off_end,
+            layer: layer,
+            kind: kind,
+            label: label,
+            content_kind: ckind,
+            entropy_x100: ent,
+            span: if pkt.has_payload_span { pkt.payload_span } else { pkt.l4_span },
+        })
+    }
+    out
+}
+
+/// Produce deterministic forensic verdicts for every flow summarizing cause, contents, and next checks.
+pub fn diagnose_flows(
+    flows: [FlowSummary],
+    findings: [Finding],
+    stream_parts: [StreamPart],
+) -> Vec<FlowDiagnosis> {
+    let out: Vec<FlowDiagnosis> = []
+    for fl in flows {
+        let worst_sev = "OK"
+        let worst_rank: u8 = 0u8
+        let primary = "No rule violations detected on this flow."
+        let ev_ids: Vec<u64> = []
+        let checks: Vec<str> = []
+
+        for f in findings {
+            if f.flow_id != fl.id { continue }
+            let r: u8 = if f.severity == "High" { 3u8 } else if f.severity == "Medium" { 2u8 } else { 1u8 }
+            if r > worst_rank {
+                worst_rank = r
+                worst_sev = f.severity.clone()
+                primary = "${f.rule_id}: ${f.title}"
+            }
+            for ev in f.evidence {
+                if ev.packet_id > 0 && ev_ids.len() < 8 && !contains_id(ev_ids, ev.packet_id) {
+                    ev_ids.push(ev.packet_id)
+                }
+            }
+        }
+
+        let content_kinds: Set<str> = Set.new()
+        let content_summary = ""
+        let parts_n: u64 = 0
+        for sp in stream_parts {
+            if sp.flow_id != fl.id { continue }
+            parts_n = parts_n + 1
+            if sp.content_kind != "empty" && !content_kinds.contains(sp.content_kind) && content_kinds.len() < 4 {
+                content_kinds.insert(sp.content_kind.clone())
+                if content_summary.len() > 0 { content_summary.push(", ") }
+                content_summary.push(sp.content_kind)
+            }
+        }
+        if content_summary.len() == 0 { content_summary = "control/header-only packets" }
+
+        let verdict = if worst_rank >= 3u8 {
+            "Impaired / High-Risk"
+        } else if worst_rank == 2u8 {
+            "Degraded / Warning"
+        } else if worst_rank == 1u8 {
+            "Informational Anomaly"
+        } else {
+            "Healthy"
+        }
+
+        if fl.retransmissions > 0 || fl.dup_acks > 0 {
+            checks.push("Inspect loss/reordering along the path (retrans=${fl.retransmissions}, dup_acks=${fl.dup_acks}).")
+        }
+        if fl.rst_count > 0 {
+            checks.push("Verify whether TCP RST (${fl.rst_count}) originated from peer timeout, app crash, or middlebox.")
+        }
+        if fl.protocol == "TCP" && fl.syn_count > 0 && fl.syn_ack_count == 0 {
+            checks.push("Check firewall ACLs, server reachability, or asymmetric routing (SYN without SYN-ACK).")
+        }
+        if checks.len() == 0 && worst_rank > 0u8 {
+            checks.push("Review cited evidence packet(s) in Inspector -> Hex & Reconstructed tabs.")
+        }
+
+        out.push(FlowDiagnosis {
+            flow_id: fl.id,
+            protocol: fl.protocol.clone(),
+            endpoints: "${fl.endpoint_a} <-> ${fl.endpoint_b}",
+            verdict: verdict,
+            severity: worst_sev,
+            primary_cause: primary,
+            likely_contents: content_summary,
+            part_count: parts_n,
+            evidence_packet_ids: ev_ids,
+            recommended_checks: checks,
+        })
+    }
+    out
+}
+
+/// Produce a complete deterministic self-explanation of a single packet ID.
+pub fn explain_packet(data: [u8], report: AnalysisReport, packet_id: u64) -> Option<PacketExplanation> {
+    if packet_id == 0 || packet_id > report.packets.len() {
+        return .None
+    }
+    let pkt = report.packets[packet_id - 1]
+    let stack = pkt.link_proto.clone()
+    if pkt.net_proto.len() > 0 { stack.push(" / ${pkt.net_proto}") }
+    if pkt.transport_proto.len() > 0 { stack.push(" / ${pkt.transport_proto}") }
+    if pkt.app_proto.len() > 0 { stack.push(" / ${pkt.app_proto}") }
+
+    let sig = if pkt.has_payload_span && pkt.payload_span.end <= data.len() {
+        identify_payload_content(data[pkt.payload_span.start..pkt.payload_span.end], pkt.app_proto)
+    } else {
+        ContentSignature { kind: "header-only", confidence: "exact", entropy_x100: 0, is_printable: false, detail: "no application payload bytes" }
+    }
+    let anatomy = build_packet_anatomy(data, pkt)
+
+    let my_parts: Vec<StreamPart> = []
+    let my_fid: u64 = 0
+    for sp in report.stream_parts {
+        if sp.packet_id == packet_id {
+            my_parts.push(sp.clone())
+            if my_fid == 0 { my_fid = sp.flow_id }
+        }
+    }
+
+    let my_diag: Option<FlowDiagnosis> = .None
+    if my_fid > 0 {
+        for fd in report.flow_diagnoses {
+            if fd.flow_id == my_fid {
+                my_diag = .Some(fd.clone())
+                break
+            }
+        }
+    }
+
+    let rel_findings: Vec<str> = []
+    for f in report.findings {
+        for ev in f.evidence {
+            if ev.packet_id == packet_id {
+                rel_findings.push("${f.severity} ${f.rule_id}: ${f.title} (${ev.field_path})")
+                break
+            }
+        }
+    }
+
+    let notes: Vec<str> = []
+    if pkt.is_truncated { notes.push("Packet is truncated; missing trailing bytes cannot be decoded.") }
+    if pkt.is_malformed { notes.push("Header marked malformed: ${pkt.error_note}") }
+    if pkt.bad_ip_checksum { notes.push("Non-zero IPv4 header checksum mismatch (verify NIC TX checksum offload).") }
+    if pkt.is_fragment { notes.push("IP fragment (id=${pkt.ip_id}, off=${pkt.ip_frag_offset}, MF=${pkt.ip_more_fragments}).") }
+    if sig.entropy_x100 >= 720 && pkt.payload_len >= 32 {
+        notes.push("High payload entropy (${sig.entropy_x100 / 100}.${sig.entropy_x100 % 100} bpb): likely encrypted or compressed.")
+    }
+
+    let summary = "Packet #${pkt.id} [$stack] ${pkt.src_ip}:${pkt.src_port} -> ${pkt.dst_ip}:${pkt.dst_port} (${pkt.origlen}B, payload=${pkt.payload_len}B, content='${sig.kind}', entropy=${sig.entropy_x100 / 100}.${sig.entropy_x100 % 100} bpb)"
+    .Some(PacketExplanation {
+        packet_id: packet_id,
+        stack: stack,
+        summary: summary,
+        content_sig: sig,
+        anatomy: anatomy,
+        stream_parts: my_parts,
+        flow_diagnosis: my_diag,
+        related_findings: rel_findings,
+        notes: notes,
+    })
+}

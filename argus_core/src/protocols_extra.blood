@@ -1,0 +1,245 @@
+namespace argus_core
+
+/// Structured finding/event extracted by deep secondary protocol dissectors
+/// (STUN/TURN, SMB2/3, NTP, SSH, MQTT, SNMP, Syslog, and presence-only cleartext auth).
+@derive(Eq, std.Json)
+pub struct ExtraProtoEvent {
+    pub packet_id: u64
+    pub flow_id: u64
+    pub protocol: str
+    pub kind: str
+    pub summary: str
+    pub is_error: bool
+    pub is_security_signal: bool
+    pub span: ByteSpan
+}
+
+priv fn smb2_cmd_name(cmd: u16) -> str {
+    match cmd {
+        0 => "NEGOTIATE",
+        1 => "SESSION_SETUP",
+        2 => "LOGOFF",
+        3 => "TREE_CONNECT",
+        4 => "TREE_DISCONNECT",
+        5 => "CREATE",
+        6 => "CLOSE",
+        7 => "FLUSH",
+        8 => "READ",
+        9 => "WRITE",
+        14 => "QUERY_DIRECTORY",
+        15 => "CHANGE_NOTIFY",
+        16 => "QUERY_INFO",
+        17 => "SET_INFO",
+        _ => "CMD_$cmd",
+    }
+}
+
+priv fn mqtt_type_name(t: u8) -> str {
+    match t {
+        1 => "CONNECT",
+        2 => "CONNACK",
+        3 => "PUBLISH",
+        4 => "PUBACK",
+        8 => "SUBSCRIBE",
+        9 => "SUBACK",
+        10 => "UNSUBSCRIBE",
+        12 => "PINGREQ",
+        13 => "PINGRESP",
+        14 => "DISCONNECT",
+        _ => "TYPE_$t",
+    }
+}
+
+priv fn stun_msg_name(mt: u16) -> str {
+    match mt {
+        0x0001u16 => "Binding Request",
+        0x0101u16 => "Binding Success",
+        0x0111u16 => "Binding Error",
+        0x0003u16 => "Allocate Request",
+        0x0103u16 => "Allocate Success",
+        0x0113u16 => "Allocate Error",
+        _ => "STUN 0x${fmt_hex_byte((mt >> 8).to_u8())}${fmt_hex_byte((mt & 0xffu16).to_u8())}",
+    }
+}
+
+priv fn ntp_mode_name(m: u8) -> str {
+    match m {
+        1 => "Symmetric Active",
+        2 => "Symmetric Passive",
+        3 => "Client",
+        4 => "Server",
+        5 => "Broadcast",
+        6 => "Control",
+        _ => "Mode $m",
+    }
+}
+
+priv fn read_u32_le_x(data: [u8], pos: u64) -> u32 {
+    data[pos].to_u32()
+        | (data[pos + 1].to_u32() << 8)
+        | (data[pos + 2].to_u32() << 16)
+        | (data[pos + 3].to_u32() << 24)
+}
+
+priv fn read_u16_le_x(data: [u8], pos: u64) -> u16 {
+    data[pos].to_u16() | (data[pos + 1].to_u16() << 8)
+}
+
+/// Deep pure-ByteSpan parser for STUN/TURN, SMB2/3, NTP, SSH, MQTT, SNMP, Syslog,
+/// and presence-only cleartext credential exposure (NEVER stores secret values).
+pub fn analyze_extra_protocols(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<ExtraProtoEvent> {
+    let out: Vec<ExtraProtoEvent> = []
+    for idx in 0..packets.len() {
+        if out.len() >= 512 { break }
+        let pkt = packets[idx]
+        if !pkt.has_payload_span { continue }
+        let s = pkt.payload_span.start
+        let e = pkt.payload_span.end
+        if e <= s || e > data.len() { continue }
+        let plen = e - s
+        let fid = packet_flow_ids[idx]
+        let slice = data[s..e]
+
+        // 1. STUN / TURN (RFC 8489): UDP/TCP, >=20 bytes, magic cookie 0x2112a442 at offset 4
+        if plen >= 20 && slice[4] == 0x21u8 && slice[5] == 0x12u8 && slice[6] == 0xa4u8 && slice[7] == 0x42u8 {
+            let mtype = read_u16_be(data, s)
+            let is_err = (mtype & 0x0110u16) == 0x0110u16
+            let tx_hex = "${fmt_hex_byte(slice[8])}${fmt_hex_byte(slice[9])}${fmt_hex_byte(slice[10])}${fmt_hex_byte(slice[11])}"
+            out.push(ExtraProtoEvent {
+                packet_id: pkt.id, flow_id: fid, protocol: "STUN",
+                kind: stun_msg_name(mtype),
+                summary: "${stun_msg_name(mtype)} (txid=$tx_hex...)",
+                is_error: is_err, is_security_signal: false, span: pkt.payload_span,
+            })
+            continue
+        }
+
+        // 2. SMB2/3 (MS-SMB2): magic 0xfe 'S' 'M' 'B' (either direct or after 4-byte NetBIOS len on TCP 445)
+        let smb_off: u64 = if plen >= 64 && slice[0] == 0xfeu8 && slice[1] == 83u8 && slice[2] == 77u8 && slice[3] == 66u8 {
+            0
+        } else if plen >= 68 && slice[0] == 0u8 && slice[4] == 0xfeu8 && slice[5] == 83u8 && slice[6] == 77u8 && slice[7] == 66u8 {
+            4
+        } else {
+            999999
+        }
+        if smb_off < 10 && s + smb_off + 64 <= e {
+            let base = s + smb_off
+            let status = read_u32_le_x(data, base + 8)
+            let cmd = read_u16_le_x(data, base + 12)
+            let flags = read_u32_le_x(data, base + 16)
+            let is_resp = (flags & 1u32) != 0u32
+            let is_err = status != 0u32 && status != 0x00000103u32 && status != 0xc0000016u32 // ignore PENDING / MORE_PROCESSING
+            let dir_s = if is_resp { "Response" } else { "Request" }
+            let st_s = if status != 0u32 { " NTSTATUS=0x${fmt_hex_byte(((status >> 24) & 0xffu32).to_u8())}${fmt_hex_byte(((status >> 16) & 0xffu32).to_u8())}${fmt_hex_byte(((status >> 8) & 0xffu32).to_u8())}${fmt_hex_byte((status & 0xffu32).to_u8())}" } else { "" }
+            out.push(ExtraProtoEvent {
+                packet_id: pkt.id, flow_id: fid, protocol: "SMB2",
+                kind: "${smb2_cmd_name(cmd)} $dir_s",
+                summary: "SMB2 ${smb2_cmd_name(cmd)} $dir_s$st_s",
+                is_error: is_err, is_security_signal: is_err, span: ByteSpan { start: base, end: base + 64 },
+            })
+            continue
+        }
+
+        // 3. NTP (RFC 5905): UDP 123, >= 48 bytes
+        if pkt.transport_proto == "UDP" && (pkt.src_port == 123u16 || pkt.dst_port == 123u16) && plen >= 48 {
+            let b0 = slice[0]
+            let ver = (b0 >> 3) & 0x07u8
+            let mode = b0 & 0x07u8
+            let stratum = slice[1]
+            out.push(ExtraProtoEvent {
+                packet_id: pkt.id, flow_id: fid, protocol: "NTP",
+                kind: "v$ver ${ntp_mode_name(mode)}",
+                summary: "NTPv$ver ${ntp_mode_name(mode)} stratum=$stratum",
+                is_error: stratum == 0u8 && mode == 4u8, is_security_signal: false, span: pkt.payload_span,
+            })
+            continue
+        }
+
+        // 4. SSH Banner (RFC 4253)
+        if pkt.transport_proto == "TCP" && plen >= 8 {
+            let cap = if plen < 64 { plen } else { 64 }
+            let txt = std.text.from_utf8_lossy(data[s..s + cap])
+            if txt.starts_with("SSH-") {
+                let first_ln = txt.lines()[0].trim()
+                let weak_ssh = first_ln.starts_with("SSH-1.")
+                out.push(ExtraProtoEvent {
+                    packet_id: pkt.id, flow_id: fid, protocol: "SSH",
+                    kind: if weak_ssh { "Legacy SSHv1 Banner" } else { "SSH Banner" },
+                    summary: "Banner: $first_ln",
+                    is_error: weak_ssh, is_security_signal: weak_ssh, span: ByteSpan { start: s, end: s + first_ln.len() },
+                })
+                continue
+            }
+        }
+
+        // 5. MQTT (TCP 1883 / 8883)
+        if pkt.transport_proto == "TCP" && (pkt.src_port == 1883u16 || pkt.dst_port == 1883u16) && plen >= 2 {
+            let mt = (slice[0] >> 4) & 0x0fu8
+            let qos = (slice[0] >> 1) & 0x03u8
+            if mt >= 1u8 && mt <= 14u8 {
+                out.push(ExtraProtoEvent {
+                    packet_id: pkt.id, flow_id: fid, protocol: "MQTT",
+                    kind: mqtt_type_name(mt),
+                    summary: "MQTT ${mqtt_type_name(mt)} QoS=$qos len=$plen",
+                    is_error: false, is_security_signal: false, span: pkt.payload_span,
+                })
+                continue
+            }
+        }
+
+        // 6. SNMP (UDP 161 / 162, BER SEQUENCE 0x30)
+        if pkt.transport_proto == "UDP" && (pkt.src_port == 161u16 || pkt.dst_port == 161u16 || pkt.src_port == 162u16 || pkt.dst_port == 162u16) && plen >= 7 && slice[0] == 0x30u8 {
+            let ver_s = if slice[2] == 0x02u8 && slice[3] == 0x01u8 {
+                match slice[4] {
+                    0 => "v1",
+                    1 => "v2c",
+                    3 => "v3",
+                    _ => "v?",
+                }
+            } else { "v?" }
+            let cleartext_snmp = ver_s == "v1" || ver_s == "v2c"
+            out.push(ExtraProtoEvent {
+                packet_id: pkt.id, flow_id: fid, protocol: "SNMP",
+                kind: "SNMP$ver_s",
+                summary: "SNMP$ver_s packet (${if cleartext_snmp { "cleartext community" } else { "USM/v3" }})",
+                is_error: false, is_security_signal: cleartext_snmp, span: pkt.payload_span,
+            })
+            continue
+        }
+
+        // 7. Presence-only cleartext credential detection (NEVER stores or echoes secret bytes!)
+        if pkt.transport_proto == "TCP" && plen >= 6 {
+            let scan_cap = if plen < 1024 { plen } else { 1024 }
+            let txt = std.text.from_utf8_lossy(data[s..s + scan_cap])
+            let low = txt.replace("Authorization:", "authorization:").replace("Basic ", "basic ")
+            if low.contains("authorization: basic ") {
+                out.push(ExtraProtoEvent {
+                    packet_id: pkt.id, flow_id: fid, protocol: "HTTP",
+                    kind: "Cleartext Basic Auth",
+                    summary: "HTTP Basic Authentication header present (value redacted; plaintext over TCP).",
+                    is_error: true, is_security_signal: true, span: pkt.payload_span,
+                })
+            } else if (pkt.dst_port == 21u16 || pkt.dst_port == 110u16) && (txt.starts_with("PASS ") || txt.starts_with("USER ")) {
+                let verb = if txt.starts_with("PASS ") { "PASS" } else { "USER" }
+                out.push(ExtraProtoEvent {
+                    packet_id: pkt.id, flow_id: fid, protocol: if pkt.dst_port == 21u16 { "FTP" } else { "POP3" },
+                    kind: "Cleartext $verb",
+                    summary: "Cleartext credential command ($verb) observed on port ${pkt.dst_port} (value redacted).",
+                    is_error: true, is_security_signal: true, span: pkt.payload_span,
+                })
+            } else if pkt.dst_port == 25u16 && (txt.starts_with("AUTH PLAIN") || txt.starts_with("AUTH LOGIN")) {
+                out.push(ExtraProtoEvent {
+                    packet_id: pkt.id, flow_id: fid, protocol: "SMTP",
+                    kind: "Cleartext SMTP AUTH",
+                    summary: "SMTP AUTH PLAIN/LOGIN observed on port 25 (value redacted).",
+                    is_error: true, is_security_signal: true, span: pkt.payload_span,
+                })
+            }
+        }
+    }
+    out
+}

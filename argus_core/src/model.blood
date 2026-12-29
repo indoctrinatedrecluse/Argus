@@ -348,6 +348,11 @@ pub struct AnalysisReport {
     pub quic_packets: Vec<QuicPacketRecord> = []
     pub http2_frames: Vec<Http2Frame> = []
     pub arp_conflicts: Vec<ArpConflict> = []
+    pub extra_events: Vec<ExtraProtoEvent> = []
+    pub tcp_anomalies: Vec<TcpAnomalyEvent> = []
+    pub icmp_events: Vec<IcmpEvent> = []
+    pub stream_parts: Vec<StreamPart> = []
+    pub flow_diagnoses: Vec<FlowDiagnosis> = []
     pub reassembled_fragments: Vec<ReassembledDatagram> = []
     pub tcp_streams: Vec<TcpStreamSummary>
     pub findings: Vec<Finding>

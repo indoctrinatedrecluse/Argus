@@ -204,11 +204,11 @@ priv fn handle_mcp_tool_call(
         try {
             let raw = std.sys.Fs.read(path)?
             let rep = argus_core.analyze_capture(raw)?
-            if pid == 0 || pid > rep.packets.len() {
-                write_mcp_tool_text(id_raw, "packet_id $pid out of range (1..${rep.packets.len()})", true)?
-            } else {
-                let pj = std.json.format_pretty(std.json.encode(rep.packets[pid - 1]))?
+            if argus_core.explain_packet(raw, rep, pid) is .Some(ex) {
+                let pj = std.json.format_pretty(std.json.encode(ex))?
                 write_mcp_tool_text(id_raw, pj, false)?
+            } else {
+                write_mcp_tool_text(id_raw, "packet_id $pid out of range (1..${rep.packets.len()})", true)?
             }
         } catch {
             std.sys.IoError { .. } => write_mcp_tool_text(id_raw, "failed to read capture file", true)?

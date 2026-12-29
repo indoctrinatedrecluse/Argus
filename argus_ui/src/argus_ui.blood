@@ -692,11 +692,20 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                     .Ascii => v.text("asc_body", s.caches.ascii_dump, st_text),
                     .Fields => {
                         v.text("fd_1", "packet.id = ${sel_pkt.id}   caplen=${sel_pkt.caplen}   origlen=${sel_pkt.origlen}", st_text)
-                        v.text("fd_2", "frame.span = [${sel_pkt.data_span.start}, ${sel_pkt.data_span.end})", st_text)
-                        v.text("fd_3", "l2.span = [${sel_pkt.l2_span.start}, ${sel_pkt.l2_span.end})  (${sel_pkt.link_proto})", st_text)
-                        v.text("fd_4", "l3.span = [${sel_pkt.l3_span.start}, ${sel_pkt.l3_span.end})  (${sel_pkt.net_proto})", st_text)
-                        v.text("fd_5", "l4.span = [${sel_pkt.l4_span.start}, ${sel_pkt.l4_span.end})  (${sel_pkt.transport_proto})", st_text)
-                        v.text("fd_6", "payload.span = [${sel_pkt.payload_span.start}, ${sel_pkt.payload_span.end})  (${sel_pkt.payload_len} B)", st_text)
+                        if argus_core.explain_packet(s.capture_bytes, s.report, sel_pkt.id) is .Some(ex) {
+                            let ent_i = ex.content_sig.entropy_x100
+                            v.text("fd_sig", "Content: ${ex.content_sig.kind} (${ex.content_sig.confidence}) • entropy=${ent_i / 100}.${ent_i % 100} bpb", st_text)
+                            if ex.flow_diagnosis is .Some(fd) {
+                                v.text("fd_diag", "Flow #${fd.flow_id} [${fd.verdict}]: ${fd.primary_cause} • contents: ${fd.likely_contents}", st_muted)
+                            }
+                            let acap = if ex.anatomy.len() < 32 { ex.anatomy.len() } else { 32 }
+                            for ai in 0..acap {
+                                let af = ex.anatomy[ai]
+                                v.text("fd_a_$ai", "[${af.layer}] ${af.name} = ${af.value}  [${af.span.start}..${af.span.end})", st_muted)
+                            }
+                        } else {
+                            v.text("fd_2", "frame.span = [${sel_pkt.data_span.start}, ${sel_pkt.data_span.end})", st_text)
+                        }
                     }
                 }
             }

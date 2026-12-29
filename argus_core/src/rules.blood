@@ -18,6 +18,9 @@ pub fn run_rules(
     dhcp_txns: [DhcpTransaction],
     quic_packets: [QuicPacketRecord],
     arp_conflicts: [ArpConflict],
+    extra_events: [ExtraProtoEvent],
+    tcp_anomalies: [TcpAnomalyEvent],
+    icmp_events: [IcmpEvent],
     tcp_streams: [TcpStreamSummary],
 ) -> Vec<Finding> {
     let findings: Vec<Finding> = []
@@ -319,6 +322,25 @@ pub fn run_rules(
                 limitation: "Low TTLs are standard for cloud load balancers and CDNs; not inherently malicious.",
                 flow_id: tx.flow_id,
                 evidence: [EvidenceRef { packet_id: tx.response_packet_id, field_path: "dns.answer.ttl", span: tx.response_span, note: "min_ttl=${tx.min_ttl_sec}s" }],
+            })
+        }
+        // DNS tunneling / exfiltration heuristic: unusually long QNAME or single label (>= 48 chars)
+        let max_label: u64 = 0
+        for lbl in tx.qname.split(".") {
+            if lbl.len() > max_label { max_label = lbl.len() }
+        }
+        if tx.qname.len() >= 100 || max_label >= 48 {
+            let pid = if tx.query_packet_id > 0 { tx.query_packet_id } else { tx.response_packet_id }
+            let sp = if tx.query_packet_id > 0 { tx.query_span } else { tx.response_span }
+            findings.push(Finding {
+                rule_id: "RULE-DNS-TUNNEL-HINT",
+                rule_version: rv.clone(),
+                severity: "Medium",
+                title: "Suspiciously Long DNS Name (Tunnel Heuristic)",
+                summary: "DNS query '${tx.qname}' has length ${tx.qname.len()} (longest label=$max_label chars), exceeding typical hostnames.",
+                limitation: "DKIM selectors, SRV records, and cloud telemetry subdomains can also be long; verify entropy and query rate.",
+                flow_id: tx.flow_id,
+                evidence: [EvidenceRef { packet_id: pid, field_path: "dns.qname", span: sp, note: "len=${tx.qname.len()} max_label=$max_label" }],
             })
         }
     }
@@ -679,6 +701,79 @@ pub fn run_rules(
             limitation: "NIC hardware checksum offload (TX/LSO) frequently leaves stale checksums on captured outbound packets.",
             flow_id: 0,
             evidence: bad_csum_ev,
+        })
+    }
+
+    // 15. Deep TCP behavioral events (Zero-Window, RST burst, Keep-Alive, PAWS regression)
+    for ev in tcp_anomalies {
+        let rid = if ev.kind == "ZERO_WINDOW" {
+            "RULE-TCP-ZERO-WINDOW"
+        } else if ev.kind == "RST_BURST" {
+            "RULE-TCP-RST-BURST"
+        } else if ev.kind == "PAWS_TS_REGRESS" {
+            "RULE-TCP-PAWS-REGRESS"
+        } else {
+            "RULE-TCP-KEEPALIVE"
+        }
+        let title = if ev.kind == "ZERO_WINDOW" {
+            "TCP Zero-Window Backpressure"
+        } else if ev.kind == "RST_BURST" {
+            "TCP RST Burst Detected"
+        } else if ev.kind == "PAWS_TS_REGRESS" {
+            "TCP Timestamp (PAWS) Regression"
+        } else {
+            "TCP Keep-Alive Probe"
+        }
+        findings.push(Finding {
+            rule_id: rid,
+            rule_version: rv.clone(),
+            severity: ev.severity.clone(),
+            title: title,
+            summary: ev.note.clone(),
+            limitation: "Observed strictly from packet headers; confirm endpoint socket buffer / firewall logs.",
+            flow_id: ev.flow_id,
+            evidence: [EvidenceRef { packet_id: ev.packet_id, field_path: "tcp.header", span: ev.span, note: ev.kind.clone() }],
+        })
+    }
+
+    // 16. Deep ICMP / ICMPv6 error events (PMTUD blackhole, Unreachable, Time Exceeded, Redirect)
+    for ie in icmp_events {
+        findings.push(Finding {
+            rule_id: "RULE-ICMP-ERROR",
+            rule_version: rv.clone(),
+            severity: ie.severity.clone(),
+            title: "${ie.net_proto} ${ie.kind} (type=${ie.icmp_type}, code=${ie.icmp_code})",
+            summary: ie.note.clone(),
+            limitation: "ICMP errors may reflect normal traceroute probes or intentional firewall rejection policies.",
+            flow_id: 0,
+            evidence: [EvidenceRef { packet_id: ie.packet_id, field_path: "icmp.type_code", span: ie.span, note: ie.kind.clone() }],
+        })
+    }
+
+    // 17. Secondary protocol security & error signals (cleartext auth exposure, SMB2 errors, legacy SSHv1)
+    for xe in extra_events {
+        if !xe.is_error && !xe.is_security_signal { continue }
+        let rid = if xe.kind.contains("Cleartext") {
+            "RULE-CLEARTEXT-AUTH"
+        } else if xe.protocol == "SMB2" {
+            "RULE-SMB-ERROR"
+        } else if xe.protocol == "SSH" {
+            "RULE-SSH-LEGACY"
+        } else if xe.protocol == "SNMP" {
+            "RULE-SNMP-CLEARTEXT"
+        } else {
+            "RULE-PROTO-ANOMALY"
+        }
+        let sev = if rid == "RULE-CLEARTEXT-AUTH" || rid == "RULE-SSH-LEGACY" { "High" } else if rid == "RULE-SMB-ERROR" { "Medium" } else { "Low" }
+        findings.push(Finding {
+            rule_id: rid,
+            rule_version: rv.clone(),
+            severity: sev,
+            title: "${xe.protocol}: ${xe.kind}",
+            summary: xe.summary.clone(),
+            limitation: "Detection uses header/magic inspection only; secret values are never extracted or logged.",
+            flow_id: xe.flow_id,
+            evidence: [EvidenceRef { packet_id: xe.packet_id, field_path: "${xe.protocol}.header", span: xe.span, note: xe.kind.clone() }],
         })
     }
 

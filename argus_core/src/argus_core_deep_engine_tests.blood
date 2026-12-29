@@ -1,0 +1,156 @@
+namespace argus_core
+
+test "shannon entropy and payload content signatures classify magic bytes and text" {
+    // Low entropy uniform zeros
+    let zeros: Vec<u8> = Vec.filled(64, 0u8)
+    assert shannon_entropy_x100(zeros) == 0
+
+    // High entropy 0..255 sequence (~8.00 bpb)
+    let ramp: Vec<u8> = []
+    for i in 0..256u64 { ramp.push(i.to_u8()) }
+    let e_ramp = shannon_entropy_x100(ramp)
+    assert e_ramp >= 790 && e_ramp <= 800
+
+    // Magic byte detection
+    let png = identify_payload_content([0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8], "")
+    assert png.kind == "PNG image"
+    let pdf = identify_payload_content(std.bytes.of_str("%PDF-1.7\n"), "")
+    assert pdf.kind == "PDF document"
+    let gz = identify_payload_content([0x1fu8, 0x8bu8, 0x08u8, 0u8, 0u8, 0u8, 0u8, 0u8], "")
+    assert gz.kind == "GZIP stream"
+    let js = identify_payload_content(std.bytes.of_str("{\"ok\":true,\"count\":3}"), "")
+    assert js.kind == "JSON payload"
+    let smb = identify_payload_content([0xfeu8, 83u8, 77u8, 66u8, 64u8, 0u8, 0u8, 0u8], "")
+    assert smb.kind == "SMB2/3 message"
+    let hi = identify_payload_content(ramp, "")
+    assert hi.kind.contains("High-entropy")
+}
+
+test "extra protocol dissectors detect STUN, SMB2, NTP, SSHv1, MQTT, SNMP, and redacted Basic Auth" {
+    let raw = std.bytes.Bytes.new()
+
+    // 1. STUN Binding Request
+    let stun_s = raw.len()
+    raw.push_bytes([0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x21u8, 0x12u8, 0xa4u8, 0x42u8])
+    for i in 0..12u8 { raw.push_byte(i) }
+    let stun_e = raw.len()
+    let p_stun = b1_pkt_tcp(1, 50000u16, 3478u16, stun_s, stun_e, "")
+    p_stun.transport_proto = "UDP"
+
+    // 2. SMB2 Negotiate error response (NT_STATUS = 0xc000006d)
+    let smb_s = raw.len()
+    raw.push_bytes([0xfeu8, 83u8, 77u8, 66u8, 64u8, 0u8, 0u8, 0u8])
+    raw.push_bytes([0x6du8, 0x00u8, 0x00u8, 0xc0u8]) // NTSTATUS LE
+    raw.push_bytes([0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]) // cmd=0, flags=response
+    for _ in 0..44 { raw.push_byte(0u8) }
+    let smb_e = raw.len()
+    let p_smb = b1_pkt_tcp(2, 445u16, 50001u16, smb_s, smb_e, "")
+
+    // 3. NTP v4 Client packet
+    let ntp_s = raw.len()
+    raw.push_byte(0x23u8); raw.push_byte(0u8) // LI=0, VN=4, Mode=3
+    for _ in 0..46 { raw.push_byte(0u8) }
+    let ntp_e = raw.len()
+    let p_ntp = b1_pkt_tcp(3, 50002u16, 123u16, ntp_s, ntp_e, "NTP")
+    p_ntp.transport_proto = "UDP"
+
+    // 4. Legacy SSH-1.99 banner
+    let ssh_s = raw.len()
+    raw.push_str("SSH-1.99-OpenSSH_3.9\r\n")
+    let ssh_e = raw.len()
+    let p_ssh = b1_pkt_tcp(4, 22u16, 50003u16, ssh_s, ssh_e, "SSH")
+
+    // 5. MQTT CONNECT
+    let mq_s = raw.len()
+    raw.push_bytes([0x10u8, 0x0cu8, 0x00u8, 0x04u8, 77u8, 81u8, 84u8, 84u8])
+    let mq_e = raw.len()
+    let p_mq = b1_pkt_tcp(5, 50004u16, 1883u16, mq_s, mq_e, "")
+
+    // 6. SNMPv2c
+    let snmp_s = raw.len()
+    raw.push_bytes([0x30u8, 0x09u8, 0x02u8, 0x01u8, 0x01u8, 0x04u8, 0x00u8])
+    let snmp_e = raw.len()
+    let p_snmp = b1_pkt_tcp(6, 50005u16, 161u16, snmp_s, snmp_e, "")
+    p_snmp.transport_proto = "UDP"
+
+    // 7. HTTP Basic Auth (must NOT leak secret token in summary!)
+    let auth_s = raw.len()
+    raw.push_str("GET /secret HTTP/1.1\r\nAuthorization: Basic dXNlcjpzdXBlcnNlY3JldA==\r\n\r\n")
+    let auth_e = raw.len()
+    let p_auth = b1_pkt_tcp(7, 50006u16, 80u16, auth_s, auth_e, "HTTP")
+
+    let evs = analyze_extra_protocols(raw.view_of(), [p_stun, p_smb, p_ntp, p_ssh, p_mq, p_snmp, p_auth], [1, 2, 3, 4, 5, 6, 7])
+    assert evs.len() == 7
+    assert evs[0].protocol == "STUN" && evs[0].kind == "Binding Request"
+    assert evs[1].protocol == "SMB2" && evs[1].is_error
+    assert evs[2].protocol == "NTP" && evs[2].kind.contains("Client")
+    assert evs[3].protocol == "SSH" && evs[3].is_security_signal
+    assert evs[4].protocol == "MQTT" && evs[4].kind == "CONNECT"
+    assert evs[5].protocol == "SNMP" && evs[5].kind == "SNMPv2c"
+    assert evs[6].kind == "Cleartext Basic Auth"
+    assert !evs[6].summary.contains("dXNlcjpzdXBlcnNlY3JldA")
+}
+
+test "deep tcp zero-window, rst burst, and icmp pmtud detection" {
+    let raw = std.bytes.Bytes.new()
+    // TCP header bytes for zero window
+    let h_s = raw.len()
+    for _ in 0..20 { raw.push_byte(0u8) }
+    let h_e = raw.len()
+    let p1 = b1_pkt_tcp(1, 50000u16, 443u16, h_s, h_e, "")
+    p1.l4_span = ByteSpan { start: h_s, end: h_e }
+    p1.has_l4_span = true
+    p1.tcp_window = 0u16
+    p1.tcp_flags = 0x10u8 // ACK only, window=0
+
+    let p2 = p1.clone(); p2.id = 2; p2.tcp_window = 100u16; p2.tcp_flags = 0x04u8 // RST #1
+    let p3 = p1.clone(); p3.id = 3; p3.tcp_window = 100u16; p3.tcp_flags = 0x04u8 // RST #2
+
+    // ICMP Fragmentation Needed (type=3, code=4)
+    let ic_s = raw.len()
+    raw.push_bytes([3u8, 4u8, 0u8, 0u8, 0u8, 0u8, 5u8, 0xdcu8])
+    let ic_e = raw.len()
+    let p_icmp = b1_pkt_tcp(4, 0u16, 0u16, ic_s, ic_e, "")
+    p_icmp.transport_proto = "ICMP"
+    p_icmp.l4_span = ByteSpan { start: ic_s, end: ic_e }
+    p_icmp.has_l4_span = true
+    p_icmp.has_payload_span = false
+
+    let (tcp_ev, icmp_ev) = detect_tcp_and_icmp_events(raw.view_of(), [p1, p2, p3, p_icmp], [1, 1, 1, 0])
+    assert tcp_ev.len() == 2
+    assert tcp_ev[0].kind == "ZERO_WINDOW"
+    assert tcp_ev[1].kind == "RST_BURST"
+    assert icmp_ev.len() == 1
+    assert icmp_ev[0].kind == "PMTUD_FRAG_NEEDED"
+    assert icmp_ev[0].severity == "High"
+}
+
+test "explain_packet returns anatomy, stream parts, content signature, and flow diagnosis" {
+    let raw = std.bytes.Bytes.new()
+    let eth = b1_ipv4_udp_bytes(10u8, 53u8, 50000u16, 53u16, [0x12u8, 0x34u8, 0x01u8, 0x00u8, 0, 1, 0, 0, 0, 0, 0, 0, 1u8, 97u8, 0u8, 0, 1, 0, 1])
+    let frame: Vec<u8> = [0x00u8, 0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8, 0xaau8, 0xbbu8, 0x08u8, 0x00u8]
+    for b in eth { frame.push(b) }
+    raw.push_bytes(frame)
+    let empty = ByteSpan { start: 0, end: frame.len() }
+    let pkts: Vec<PacketRecord> = [
+        PacketRecord {
+            id: 1, ts_sec: 10, ts_subsec: 0, ts_ns: 10000000000, caplen: frame.len().to_u32(), origlen: frame.len().to_u32(), data_span: empty,
+            link_proto: "ETH", net_proto: "IPv4", transport_proto: "UDP", app_proto: "DNS",
+            src_ip: "10.0.0.10", dst_ip: "10.0.0.53", src_port: 50000u16, dst_port: 53u16,
+            ip_id: 1u16, ip_frag_offset: 0u16, ip_more_fragments: false, is_fragment: false,
+            tcp_seq: 0u32, tcp_ack: 0u32, tcp_flags: 0u8, tcp_window: 0u16, payload_len: 19,
+            has_l2_span: true, l2_span: empty, has_l3_span: true, l3_span: empty,
+            has_l4_span: true, l4_span: empty, has_payload_span: true, payload_span: empty,
+            is_truncated: false, is_malformed: false, info: "", error_note: "",
+        },
+    ]
+    let pcap = export_filtered_pcap(raw.view_of(), pkts, [0], 1u32)
+    let rep = analyze_capture(pcap)?
+    assert rep.stream_parts.len() == 1
+    assert rep.flow_diagnoses.len() == 1
+    let .Some(ex) = explain_packet(pcap, rep, 1) else { assert false; return }
+    assert ex.anatomy.len() >= 10
+    assert ex.stream_parts.len() == 1
+    assert ex.flow_diagnosis is .Some(_)
+    assert ex.stack.contains("DNS")
+}
