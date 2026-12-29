@@ -16,6 +16,7 @@ pub struct UiPrefs {
     pub accent_amber: bool = false
     pub last_tab: u8 = 0u8
     pub pane_max: u8 = 0u8
+    pub auto_check_updates: bool = false
 }
 
 pub fn default_ui_prefs() -> UiPrefs {

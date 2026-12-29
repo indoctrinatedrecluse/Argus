@@ -133,6 +133,12 @@ pub enum Msg {
     SetPktmonSnaplen(i32)
     ToggleCompactDensity
     ToggleAccentAmber
+    ToggleAutoCheckUpdates
+    CheckForUpdates
+    UpdatePollTick
+    CancelUpdateCheck
+    DownloadUpdate
+    InstallVerifiedUpdate
     FilterByProtoName(str)
     SelectDocSection(DocSection)
     ToggleRevealKey(argus_ai.ProviderId)
@@ -227,6 +233,13 @@ pub struct AppState {
     pub reveal_gemini: bool = false
     pub reveal_ollama: bool = false
     pub dpi_scale: f32 = 1.0
+    pub update_check_job: u64 = 0
+    pub update_checking: bool = false
+    pub update_status: str = ""
+    pub update_error: str = ""
+    pub update_available: bool = false
+    pub update_manifest: Option<argus_ai.UpdateManifest> = .None
+    pub update_verified_path: str = ""
     pub report: argus_core.AnalysisReport
     pub caches: UiCaches
 }
@@ -1150,7 +1163,7 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
 
         v.row("status", ui.Box { w: .Fill, h: .Fixed { pt: status_h }, gap: if compact { 8.0 } else { 16.0 }, style: st_bar }) { mut v =>
             if vw >= 980.0 {
-                v.text("sb_ok", "Engine ${s.report.engine_version}  •  Rule Set ${s.report.rule_set_version}  •  UI ${(s.dpi_scale * 100.0).to_i64()}%", st_muted)
+                v.text("sb_ok", "v${argus_core.engine_version()}  •  Rules ${s.report.rule_set_version}  •  UI ${(s.dpi_scale * 100.0).to_i64()}%", st_muted)
                 let fmt_txt = if s.has_capture {
                     "Format: ${s.report.capture.format}  •  Packet #${s.selected_packet}/${s.report.packets.len()}  •  Findings: ${s.report.findings.len()}"
                 } else if s.pktmon_recording {
@@ -1204,6 +1217,14 @@ pub fn main() -> u8 {
                             s.active_tab = t
                             s.ui_prefs.last_tab = tab_to_code(t)
                             let _ok = save_ui_prefs(s.ui_prefs)
+                            if t == .Settings && s.ui_prefs.auto_check_updates && s.update_check_job == 0 && !s.update_checking && s.update_status.len() == 0 {
+                                if argus_ai.start_update_check_async() is .Ok(jid) {
+                                    s.update_check_job = jid
+                                    s.update_checking = true
+                                    s.update_status = "Checking GitHub Releases for updates..."
+                                    cmds.after(std.time.millis(120), .UpdatePollTick)
+                                }
+                            }
                         }
                         .SelectCenterView(cv) => s.center_view = cv,
                         .SelectRightTab(rt) => s.right_tab = rt,
@@ -1691,6 +1712,97 @@ pub fn main() -> u8 {
                         .ToggleAccentAmber => {
                             s.ui_prefs.accent_amber = !s.ui_prefs.accent_amber
                             let _ok = save_ui_prefs(s.ui_prefs)
+                        }
+                        .ToggleAutoCheckUpdates => {
+                            s.ui_prefs.auto_check_updates = !s.ui_prefs.auto_check_updates
+                            let _ok = save_ui_prefs(s.ui_prefs)
+                        }
+                        .CheckForUpdates => {
+                            if s.update_check_job > 0 {
+                                argus_ai.cancel_chat_async(s.update_check_job)
+                                s.update_check_job = 0
+                            }
+                            s.update_error = ""
+                            s.update_available = false
+                            s.update_manifest = .None
+                            s.update_verified_path = ""
+                            match argus_ai.start_update_check_async() {
+                                .Ok(jid) => {
+                                    s.update_check_job = jid
+                                    s.update_checking = true
+                                    s.update_status = "Checking GitHub Releases for updates..."
+                                    cmds.after(std.time.millis(120), .UpdatePollTick)
+                                }
+                                .Err(e) => {
+                                    s.update_checking = false
+                                    s.update_error = e
+                                }
+                            }
+                        }
+                        .CancelUpdateCheck => {
+                            if s.update_check_job > 0 {
+                                argus_ai.cancel_chat_async(s.update_check_job)
+                                s.update_check_job = 0
+                            }
+                            s.update_checking = false
+                            s.update_status = "Update check cancelled."
+                        }
+                        .UpdatePollTick => {
+                            if s.update_check_job > 0 {
+                                match argus_ai.poll_update_check_async(s.update_check_job) {
+                                    .Pending => cmds.after(std.time.millis(120), .UpdatePollTick),
+                                    .Missing => {
+                                        s.update_check_job = 0
+                                        s.update_checking = false
+                                        s.update_error = "Update check job handle was lost."
+                                    }
+                                    .Done(.Err(e)) => {
+                                        s.update_check_job = 0
+                                        s.update_checking = false
+                                        s.update_error = e
+                                    }
+                                    .Done(.Ok(m)) => {
+                                        s.update_check_job = 0
+                                        s.update_checking = false
+                                        s.update_error = ""
+                                        let cur = argus_core.engine_version()
+                                        if argus_ai.is_newer_version(cur, m.version) {
+                                            s.update_available = true
+                                            s.update_status = "Update v${m.version} is available (installed: v$cur)."
+                                            s.update_manifest = .Some(m)
+                                        } else {
+                                            s.update_available = false
+                                            s.update_manifest = .None
+                                            s.update_status = "Up to date (v$cur)."
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .DownloadUpdate => {
+                            if s.update_manifest is .Some(m) {
+                                let tmp_dir = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? ".")
+                                match argus_ai.download_and_verify_update(m.clone(), tmp_dir) {
+                                    .Ok(p) => {
+                                        s.update_error = ""
+                                        s.update_verified_path = p.clone()
+                                        s.update_status = "✓ SHA-256 verified! Ready to install from $p"
+                                        s.status_msg = "Update v${m.version} downloaded and SHA-256 verified."
+                                    }
+                                    .Err(e) => {
+                                        s.update_verified_path = ""
+                                        s.update_error = e
+                                    }
+                                }
+                            }
+                        }
+                        .InstallVerifiedUpdate => {
+                            if s.update_verified_path.len() > 0 {
+                                match argus_ai.launch_verified_installer(s.update_verified_path) {
+                                    .Ok(()) => s.status_msg = "Launched verified installer; follow the setup wizard to complete the update.",
+                                    .Err(e) => s.update_error = e,
+                                }
+                            }
                         }
                         .FilterByProtoName(nm) => {
                             let low = nm.replace("TCP", "tcp").replace("UDP", "udp").replace("DNS", "dns").replace("TLS", "tls").replace("HTTP", "http").replace("WS", "ws").replace("DHCP", "dhcp").replace("QUIC", "quic").replace("ARP", "arp")

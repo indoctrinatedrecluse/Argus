@@ -220,7 +220,7 @@ if [ -z "$VERSION" ]; then
     fi
 fi
 if [ -z "$VERSION" ]; then
-    VERSION="0.3.0-poc"
+    VERSION="1.0.0"
 fi
 VERSION="${VERSION#v}"
 

@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <wincrypt.h>
+#include <shellapi.h>
 
 static int utf8_to_wide_alloc(const uint8_t *src, uint64_t len, wchar_t **out) {
     *out = NULL;
@@ -68,7 +69,8 @@ static int32_t http_post_json_impl(
     uint8_t *out_buf, uint64_t out_cap,
     uint64_t *out_len,
     ArgusAsyncJob *stream_job,
-    int32_t stream_sse
+    int32_t stream_sse,
+    int32_t is_get
 ) {
     if (out_len) {
         *out_len = 0;
@@ -102,10 +104,13 @@ static int32_t http_post_json_impl(
     if (uc.dwHostNameLength == 0 || (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS)) {
         return -4;
     }
+    if (is_get && uc.nScheme != INTERNET_SCHEME_HTTPS) {
+        return -4;
+    }
 
     int32_t tmo = timeout_ms > 1000 ? timeout_ms : 30000;
     HINTERNET h_session = WinHttpOpen(
-        L"ARGUS-Network-Forensics/0.3",
+        L"ARGUS-Network-Forensics/1.0",
         WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
@@ -126,7 +131,7 @@ static int32_t http_post_json_impl(
     const wchar_t *req_path = (path[0] != L'\0') ? path : L"/";
     HINTERNET h_request = WinHttpOpenRequest(
         h_connect,
-        L"POST",
+        is_get ? L"GET" : L"POST",
         req_path,
         NULL,
         WINHTTP_NO_REFERER,
@@ -152,9 +157,11 @@ static int32_t http_post_json_impl(
             auth_w = NULL;
         }
     }
-    const wchar_t *ct_hdr = stream_sse
-        ? L"Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n"
-        : L"Content-Type: application/json\r\nAccept: application/json\r\n";
+    const wchar_t *ct_hdr = is_get
+        ? L"Accept: application/json, text/plain\r\n"
+        : (stream_sse
+            ? L"Content-Type: application/json\r\nAccept: text/event-stream, application/json\r\n"
+            : L"Content-Type: application/json\r\nAccept: application/json\r\n");
     WinHttpAddRequestHeaders(
         h_request,
         ct_hdr,
@@ -162,8 +169,8 @@ static int32_t http_post_json_impl(
         WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE
     );
 
-    LPVOID bptr = (body_ptr && body_len > 0) ? (LPVOID)body_ptr : WINHTTP_NO_REQUEST_DATA;
-    DWORD blen = (DWORD)body_len;
+    LPVOID bptr = (!is_get && body_ptr && body_len > 0) ? (LPVOID)body_ptr : WINHTTP_NO_REQUEST_DATA;
+    DWORD blen = is_get ? 0 : (DWORD)body_len;
     if (!WinHttpSendRequest(h_request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, bptr, blen, blen, 0)) {
         WinHttpCloseHandle(h_request);
         WinHttpCloseHandle(h_connect);
@@ -235,7 +242,7 @@ int32_t argus_http_post_json(
 ) {
     return http_post_json_impl(
         url_ptr, url_len, auth_header_ptr, auth_header_len,
-        body_ptr, body_len, timeout_ms, out_buf, out_cap, out_len, NULL, 0
+        body_ptr, body_len, timeout_ms, out_buf, out_cap, out_len, NULL, 0, 0
     );
 }
 
@@ -318,6 +325,7 @@ typedef struct ArgusAsyncJob {
     uint64_t body_len;
     int32_t timeout_ms;
     int32_t stream_sse;
+    int32_t is_get;
     uint8_t *resp_buf;
     uint64_t resp_cap;
     uint64_t resp_len;
@@ -392,7 +400,8 @@ static DWORD WINAPI async_post_thread(LPVOID param) {
         job->resp_buf, job->resp_cap,
         &out_len,
         job->stream_sse ? job : NULL,
-        job->stream_sse
+        job->stream_sse,
+        job->is_get
     );
     /* Wipe auth header as soon as the request completes. */
     if (job->auth && job->auth_len > 0) {
@@ -421,12 +430,13 @@ static DWORD WINAPI async_post_thread(LPVOID param) {
     return 0;
 }
 
-uint64_t argus_http_post_async_start_ex(
+static uint64_t start_async_job_internal(
     const uint8_t *url_ptr, uint64_t url_len,
     const uint8_t *auth_header_ptr, uint64_t auth_header_len,
     const uint8_t *body_ptr, uint64_t body_len,
     int32_t timeout_ms,
-    int32_t stream_sse
+    int32_t stream_sse,
+    int32_t is_get
 ) {
     if (!url_ptr || url_len == 0) {
         return 0;
@@ -447,7 +457,7 @@ uint64_t argus_http_post_async_start_ex(
             return 0;
         }
     }
-    if (body_ptr && body_len > 0) {
+    if (!is_get && body_ptr && body_len > 0) {
         job->body = dup_bytes(body_ptr, body_len);
         job->body_len = body_len;
         if (!job->body) {
@@ -457,6 +467,7 @@ uint64_t argus_http_post_async_start_ex(
     }
     job->timeout_ms = timeout_ms;
     job->stream_sse = stream_sse ? 1 : 0;
+    job->is_get = is_get ? 1 : 0;
     job->resp_cap = 262144;
     job->resp_buf = (uint8_t *)HeapAlloc(GetProcessHeap(), 0, (size_t)job->resp_cap);
     if (!job->url || !job->resp_buf) {
@@ -494,6 +505,169 @@ uint64_t argus_http_post_async_start_ex(
     job->thread = th;
     LeaveCriticalSection(&g_job_lock);
     return id;
+}
+
+uint64_t argus_http_post_async_start_ex(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms,
+    int32_t stream_sse
+) {
+    return start_async_job_internal(
+        url_ptr, url_len, auth_header_ptr, auth_header_len,
+        body_ptr, body_len, timeout_ms, stream_sse, 0
+    );
+}
+
+uint64_t argus_http_get_async_start(
+    const uint8_t *url_ptr, uint64_t url_len,
+    int32_t timeout_ms
+) {
+    return start_async_job_internal(url_ptr, url_len, NULL, 0, NULL, 0, timeout_ms, 0, 1);
+}
+
+/* Stream an HTTPS GET directly to disk (max 256 MiB). Returns HTTP status or negative error. */
+int32_t argus_http_download_file(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *dest_ptr, uint64_t dest_len,
+    int32_t timeout_ms
+) {
+    if (!url_ptr || url_len == 0 || !dest_ptr || dest_len == 0) {
+        return -1;
+    }
+    wchar_t *url_w = NULL;
+    wchar_t *dest_w = NULL;
+    if (!utf8_to_wide_alloc(url_ptr, url_len, &url_w)) {
+        return -2;
+    }
+    if (!utf8_to_wide_alloc(dest_ptr, dest_len, &dest_w)) {
+        HeapFree(GetProcessHeap(), 0, url_w);
+        return -2;
+    }
+
+    URL_COMPONENTS uc;
+    ZeroMemory(&uc, sizeof(uc));
+    uc.dwStructSize = sizeof(uc);
+    wchar_t host[512];
+    wchar_t path[2048];
+    ZeroMemory(host, sizeof(host));
+    ZeroMemory(path, sizeof(path));
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = (DWORD)(sizeof(host) / sizeof(host[0]));
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = (DWORD)(sizeof(path) / sizeof(path[0]));
+
+    if (!WinHttpCrackUrl(url_w, (DWORD)wcslen(url_w), 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS || uc.dwHostNameLength == 0) {
+        HeapFree(GetProcessHeap(), 0, url_w);
+        HeapFree(GetProcessHeap(), 0, dest_w);
+        return -4;
+    }
+    HeapFree(GetProcessHeap(), 0, url_w);
+
+    int32_t tmo = timeout_ms > 1000 ? timeout_ms : 60000;
+    HINTERNET h_session = WinHttpOpen(L"ARGUS-Network-Forensics/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!h_session) {
+        HeapFree(GetProcessHeap(), 0, dest_w);
+        return -10;
+    }
+    WinHttpSetTimeouts(h_session, 15000, 15000, tmo, tmo);
+
+    HINTERNET h_connect = WinHttpConnect(h_session, host, uc.nPort, 0);
+    if (!h_connect) {
+        WinHttpCloseHandle(h_session);
+        HeapFree(GetProcessHeap(), 0, dest_w);
+        return -11;
+    }
+    const wchar_t *req_path = (path[0] != L'\0') ? path : L"/";
+    HINTERNET h_request = WinHttpOpenRequest(h_connect, L"GET", req_path, NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    if (!h_request) {
+        WinHttpCloseHandle(h_connect);
+        WinHttpCloseHandle(h_session);
+        HeapFree(GetProcessHeap(), 0, dest_w);
+        return -12;
+    }
+
+    if (!WinHttpSendRequest(h_request, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(h_request, NULL)) {
+        WinHttpCloseHandle(h_request);
+        WinHttpCloseHandle(h_connect);
+        WinHttpCloseHandle(h_session);
+        HeapFree(GetProcessHeap(), 0, dest_w);
+        return -13;
+    }
+
+    DWORD status_code = 0;
+    DWORD status_size = sizeof(status_code);
+    WinHttpQueryHeaders(h_request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &status_size, WINHTTP_NO_HEADER_INDEX);
+    if (status_code != 200) {
+        WinHttpCloseHandle(h_request);
+        WinHttpCloseHandle(h_connect);
+        WinHttpCloseHandle(h_session);
+        HeapFree(GetProcessHeap(), 0, dest_w);
+        return (int32_t)status_code;
+    }
+
+    HANDLE hf = CreateFileW(dest_w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) {
+        WinHttpCloseHandle(h_request);
+        WinHttpCloseHandle(h_connect);
+        WinHttpCloseHandle(h_session);
+        HeapFree(GetProcessHeap(), 0, dest_w);
+        return -20;
+    }
+
+    const uint64_t max_bytes = 256ULL * 1024ULL * 1024ULL;
+    uint64_t written_total = 0;
+    int write_ok = 1;
+    for (;;) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(h_request, &avail) || avail == 0) break;
+        uint8_t chunk[8192];
+        DWORD to_read = avail < (DWORD)sizeof(chunk) ? avail : (DWORD)sizeof(chunk);
+        DWORD read_bytes = 0;
+        if (!WinHttpReadData(h_request, chunk, to_read, &read_bytes) || read_bytes == 0) break;
+        if (written_total + (uint64_t)read_bytes > max_bytes) { write_ok = 0; break; }
+        DWORD wbytes = 0;
+        if (!WriteFile(hf, chunk, read_bytes, &wbytes, NULL) || wbytes != read_bytes) { write_ok = 0; break; }
+        written_total += (uint64_t)read_bytes;
+    }
+
+    CloseHandle(hf);
+    WinHttpCloseHandle(h_request);
+    WinHttpCloseHandle(h_connect);
+    WinHttpCloseHandle(h_session);
+    if (!write_ok || written_total == 0) {
+        DeleteFileW(dest_w);
+        HeapFree(GetProcessHeap(), 0, dest_w);
+        return -21;
+    }
+    HeapFree(GetProcessHeap(), 0, dest_w);
+    return 200;
+}
+
+int32_t argus_launch_installer(const uint8_t *path_ptr, uint64_t path_len) {
+    if (!path_ptr || path_len < 5 || path_len >= 2048) {
+        return -1;
+    }
+    for (uint64_t i = 0; i < path_len; i++) {
+        uint8_t c = path_ptr[i];
+        if (c == 0 || c == '"' || c == '\r' || c == '\n') {
+            return -1;
+        }
+    }
+    wchar_t *path_w = NULL;
+    if (!utf8_to_wide_alloc(path_ptr, path_len, &path_w)) {
+        return -2;
+    }
+    size_t wl = wcslen(path_w);
+    if (wl < 4 || _wcsicmp(path_w + wl - 4, L".exe") != 0) {
+        HeapFree(GetProcessHeap(), 0, path_w);
+        return -3;
+    }
+    HINSTANCE res = ShellExecuteW(NULL, L"open", path_w, L"/CLOSEAPPLICATIONS", NULL, SW_SHOWNORMAL);
+    HeapFree(GetProcessHeap(), 0, path_w);
+    return ((INT_PTR)res > 32) ? 0 : -4;
 }
 
 uint64_t argus_http_post_async_start(
@@ -705,6 +879,9 @@ typedef void (*pfn_curl_slist_free_all)(argus_curl_slist_t *list);
 #define ARGUS_CURLOPT_SSL_VERIFYPEER   64
 #define ARGUS_CURLOPT_SSL_VERIFYHOST   81
 #define ARGUS_CURLOPT_USERAGENT        10018
+#define ARGUS_CURLOPT_HTTPGET          80
+#define ARGUS_CURLOPT_FOLLOWLOCATION   52
+#define ARGUS_CURLOPT_MAXREDIRS        68
 #define ARGUS_CURLINFO_RESPONSE_CODE   0x200002
 
 typedef struct ArgusPosixJob ArgusPosixJob;
@@ -755,7 +932,8 @@ static int32_t posix_http_post_impl(
     uint8_t *out_buf, uint64_t out_cap,
     uint64_t *out_len,
     ArgusPosixJob *stream_job,
-    int32_t stream_sse
+    int32_t stream_sse,
+    int32_t is_get
 ) {
     if (out_len) *out_len = 0;
     if (!url_ptr || url_len == 0 || !out_buf || out_cap == 0) return -1;
@@ -778,13 +956,22 @@ static int32_t posix_http_post_impl(
     if (!url_c) { dlclose(lib); return -2; }
     memcpy(url_c, url_ptr, (size_t)url_len);
     url_c[url_len] = '\0';
+    if (is_get && strncmp(url_c, "https://", 8) != 0) {
+        free(url_c);
+        dlclose(lib);
+        return -4;
+    }
 
     ArgusCurl *curl = fn_init();
     if (!curl) { free(url_c); dlclose(lib); return -11; }
 
     argus_curl_slist_t *hdrs = NULL;
-    hdrs = fn_slist_add(hdrs, "Content-Type: application/json");
-    hdrs = fn_slist_add(hdrs, stream_sse ? "Accept: text/event-stream, application/json" : "Accept: application/json");
+    if (is_get) {
+        hdrs = fn_slist_add(hdrs, "Accept: application/json, text/plain");
+    } else {
+        hdrs = fn_slist_add(hdrs, "Content-Type: application/json");
+        hdrs = fn_slist_add(hdrs, stream_sse ? "Accept: text/event-stream, application/json" : "Accept: application/json");
+    }
 
     char *auth_c = NULL;
     if (auth_header_ptr && auth_header_len > 0) {
@@ -806,11 +993,17 @@ static int32_t posix_http_post_impl(
 
     long tmo = (long)(timeout_ms > 1000 ? timeout_ms : 30000);
     fn_setopt(curl, ARGUS_CURLOPT_URL, url_c);
-    fn_setopt(curl, ARGUS_CURLOPT_USERAGENT, "ARGUS-Network-Forensics/0.3");
-    fn_setopt(curl, ARGUS_CURLOPT_POST, 1L);
+    fn_setopt(curl, ARGUS_CURLOPT_USERAGENT, "ARGUS-Network-Forensics/1.0");
     fn_setopt(curl, ARGUS_CURLOPT_HTTPHEADER, hdrs);
-    fn_setopt(curl, ARGUS_CURLOPT_POSTFIELDS, (body_ptr && body_len > 0) ? (const char *)body_ptr : "");
-    fn_setopt(curl, ARGUS_CURLOPT_POSTFIELDSIZE, (long)body_len);
+    if (is_get) {
+        fn_setopt(curl, ARGUS_CURLOPT_HTTPGET, 1L);
+        fn_setopt(curl, ARGUS_CURLOPT_FOLLOWLOCATION, 1L);
+        fn_setopt(curl, ARGUS_CURLOPT_MAXREDIRS, 5L);
+    } else {
+        fn_setopt(curl, ARGUS_CURLOPT_POST, 1L);
+        fn_setopt(curl, ARGUS_CURLOPT_POSTFIELDS, (body_ptr && body_len > 0) ? (const char *)body_ptr : "");
+        fn_setopt(curl, ARGUS_CURLOPT_POSTFIELDSIZE, (long)body_len);
+    }
     fn_setopt(curl, ARGUS_CURLOPT_TIMEOUT_MS, tmo);
     fn_setopt(curl, ARGUS_CURLOPT_CONNECTTIMEOUT_MS, 10000L);
     fn_setopt(curl, ARGUS_CURLOPT_SSL_VERIFYPEER, 1L);
@@ -843,7 +1036,7 @@ int32_t argus_http_post_json(
 ) {
     return posix_http_post_impl(
         url_ptr, url_len, auth_header_ptr, auth_header_len,
-        body_ptr, body_len, timeout_ms, out_buf, out_cap, out_len, NULL, 0
+        body_ptr, body_len, timeout_ms, out_buf, out_cap, out_len, NULL, 0, 0
     );
 }
 
@@ -869,6 +1062,7 @@ struct ArgusPosixJob {
     uint64_t body_len;
     int32_t timeout_ms;
     int32_t stream_sse;
+    int32_t is_get;
     uint8_t *resp_buf;
     uint64_t resp_cap;
     uint64_t resp_len;
@@ -919,7 +1113,7 @@ static void *posix_async_thread(void *param) {
     int32_t status = posix_http_post_impl(
         job->url, job->url_len, job->auth, job->auth_len, job->body, job->body_len,
         job->timeout_ms, job->resp_buf, job->resp_cap, &out_len,
-        job->stream_sse ? job : NULL, job->stream_sse
+        job->stream_sse ? job : NULL, job->stream_sse, job->is_get
     );
     if (job->auth && job->auth_len > 0) {
         secure_zero(job->auth, (size_t)job->auth_len);
@@ -940,12 +1134,13 @@ static void *posix_async_thread(void *param) {
     return NULL;
 }
 
-uint64_t argus_http_post_async_start_ex(
+static uint64_t posix_start_job_internal(
     const uint8_t *url_ptr, uint64_t url_len,
     const uint8_t *auth_header_ptr, uint64_t auth_header_len,
     const uint8_t *body_ptr, uint64_t body_len,
     int32_t timeout_ms,
-    int32_t stream_sse
+    int32_t stream_sse,
+    int32_t is_get
 ) {
     if (!url_ptr || url_len == 0) return 0;
     ArgusPosixJob *job = (ArgusPosixJob *)calloc(1, sizeof(ArgusPosixJob));
@@ -954,10 +1149,11 @@ uint64_t argus_http_post_async_start_ex(
     job->url_len = url_len;
     job->auth = pdup_bytes(auth_header_ptr, auth_header_len);
     job->auth_len = auth_header_len;
-    job->body = pdup_bytes(body_ptr, body_len);
-    job->body_len = body_len;
+    job->body = is_get ? NULL : pdup_bytes(body_ptr, body_len);
+    job->body_len = is_get ? 0 : body_len;
     job->timeout_ms = timeout_ms;
     job->stream_sse = stream_sse ? 1 : 0;
+    job->is_get = is_get ? 1 : 0;
     job->resp_cap = 131072;
     job->resp_buf = (uint8_t *)malloc((size_t)job->resp_cap);
     if (!job->url || !job->resp_buf) {
@@ -990,6 +1186,82 @@ uint64_t argus_http_post_async_start_ex(
     }
     pthread_detach(job->thread);
     return job->id;
+}
+
+uint64_t argus_http_post_async_start_ex(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *auth_header_ptr, uint64_t auth_header_len,
+    const uint8_t *body_ptr, uint64_t body_len,
+    int32_t timeout_ms,
+    int32_t stream_sse
+) {
+    return posix_start_job_internal(
+        url_ptr, url_len, auth_header_ptr, auth_header_len,
+        body_ptr, body_len, timeout_ms, stream_sse, 0
+    );
+}
+
+uint64_t argus_http_get_async_start(
+    const uint8_t *url_ptr, uint64_t url_len,
+    int32_t timeout_ms
+) {
+    return posix_start_job_internal(url_ptr, url_len, NULL, 0, NULL, 0, timeout_ms, 0, 1);
+}
+
+static size_t argus_curl_write_file(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    FILE *fp = (FILE *)userdata;
+    return fp ? fwrite(ptr, size, nmemb, fp) : 0;
+}
+
+int32_t argus_http_download_file(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *dest_ptr, uint64_t dest_len,
+    int32_t timeout_ms
+) {
+    if (!url_ptr || url_len == 0 || !dest_ptr || dest_len == 0) return -1;
+    void *lib = load_libcurl();
+    if (!lib) return -10;
+    pfn_curl_easy_init fn_init = (pfn_curl_easy_init)dlsym(lib, "curl_easy_init");
+    pfn_curl_easy_setopt fn_setopt = (pfn_curl_easy_setopt)dlsym(lib, "curl_easy_setopt");
+    pfn_curl_easy_perform fn_perform = (pfn_curl_easy_perform)dlsym(lib, "curl_easy_perform");
+    pfn_curl_easy_getinfo fn_getinfo = (pfn_curl_easy_getinfo)dlsym(lib, "curl_easy_getinfo");
+    pfn_curl_easy_cleanup fn_cleanup = (pfn_curl_easy_cleanup)dlsym(lib, "curl_easy_cleanup");
+    if (!fn_init || !fn_setopt || !fn_perform || !fn_getinfo || !fn_cleanup) { dlclose(lib); return -10; }
+    char *url_c = (char *)malloc((size_t)url_len + 1);
+    char *dest_c = (char *)malloc((size_t)dest_len + 1);
+    if (!url_c || !dest_c) { free(url_c); free(dest_c); dlclose(lib); return -2; }
+    memcpy(url_c, url_ptr, (size_t)url_len); url_c[url_len] = '\0';
+    memcpy(dest_c, dest_ptr, (size_t)dest_len); dest_c[dest_len] = '\0';
+    if (strncmp(url_c, "https://", 8) != 0) { free(url_c); free(dest_c); dlclose(lib); return -4; }
+    FILE *fp = fopen(dest_c, "wb");
+    if (!fp) { free(url_c); free(dest_c); dlclose(lib); return -20; }
+    ArgusCurl *curl = fn_init();
+    if (!curl) { fclose(fp); remove(dest_c); free(url_c); free(dest_c); dlclose(lib); return -11; }
+    long tmo = (long)(timeout_ms > 1000 ? timeout_ms : 60000);
+    fn_setopt(curl, ARGUS_CURLOPT_URL, url_c);
+    fn_setopt(curl, ARGUS_CURLOPT_USERAGENT, "ARGUS-Network-Forensics/1.0");
+    fn_setopt(curl, ARGUS_CURLOPT_HTTPGET, 1L);
+    fn_setopt(curl, ARGUS_CURLOPT_FOLLOWLOCATION, 1L);
+    fn_setopt(curl, ARGUS_CURLOPT_MAXREDIRS, 5L);
+    fn_setopt(curl, ARGUS_CURLOPT_TIMEOUT_MS, tmo);
+    fn_setopt(curl, ARGUS_CURLOPT_CONNECTTIMEOUT_MS, 15000L);
+    fn_setopt(curl, ARGUS_CURLOPT_SSL_VERIFYPEER, 1L);
+    fn_setopt(curl, ARGUS_CURLOPT_SSL_VERIFYHOST, 2L);
+    fn_setopt(curl, ARGUS_CURLOPT_WRITEFUNCTION, argus_curl_write_file);
+    fn_setopt(curl, ARGUS_CURLOPT_WRITEDATA, fp);
+    int rc = fn_perform(curl);
+    long status_code = 0;
+    if (rc == 0) fn_getinfo(curl, ARGUS_CURLINFO_RESPONSE_CODE, &status_code);
+    fclose(fp);
+    fn_cleanup(curl);
+    if (rc != 0 || status_code != 200) remove(dest_c);
+    free(url_c); free(dest_c); dlclose(lib);
+    return (rc == 0) ? (int32_t)status_code : -13;
+}
+
+int32_t argus_launch_installer(const uint8_t *path_ptr, uint64_t path_len) {
+    (void)path_ptr; (void)path_len;
+    return -10;
 }
 
 uint64_t argus_http_post_async_start(

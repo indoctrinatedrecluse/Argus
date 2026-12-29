@@ -1,6 +1,6 @@
 Package {
     name: "argus_ai"
-    version: "0.1.0"
+    version: "1.0.0"
     ffi: Ffi {
         symbols: [
             "argus_http_post_json",
@@ -9,12 +9,15 @@ Package {
             "argus_http_post_async_poll",
             "argus_http_post_async_wait",
             "argus_http_post_async_cancel",
+            "argus_http_get_async_start",
+            "argus_http_download_file",
+            "argus_launch_installer",
             "argus_dpapi_protect",
             "argus_dpapi_unprotect",
         ]
         windows: Link {
             c_sources: ["native/argus_ai_shim.c"]
-            libs: ["winhttp", "crypt32"]
+            libs: ["winhttp", "crypt32", "shell32"]
         }
         linux: Link {
             c_sources: ["native/argus_ai_shim.c"]

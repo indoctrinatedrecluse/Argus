@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Check, lint, test, build (with embedded ARGUS icon), and optionally package/install/run ARGUS.
 
@@ -13,8 +13,8 @@
 .EXAMPLE
     .\scripts\build.ps1
     .\scripts\build.ps1 -run
-    .\scripts\build.ps1 -Release -Installer -Version 0.3.0-poc
-    .\scripts\build.ps1 --release --installer --version 0.3.0-poc
+    .\scripts\build.ps1 -Release -Installer -Version 1.0.0
+    .\scripts\build.ps1 --release --installer --version 1.0.0
 #>
 [CmdletBinding()]
 param(
@@ -80,7 +80,7 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Version) {
     $modelFile = Join-Path $RepoRoot "argus_core\src\model.blood"
     $m = Select-String -Path $modelFile -Pattern 'engine_version\(\)\s*->\s*str\s*\{\s*"([^"]+)"' | Select-Object -First 1
-    if ($m) { $Version = $m.Matches[0].Groups[1].Value } else { $Version = "0.3.0-poc" }
+    if ($m) { $Version = $m.Matches[0].Groups[1].Value } else { $Version = "1.0.0" }
 }
 $Version = $Version.TrimStart("v")
 

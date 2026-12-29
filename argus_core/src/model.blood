@@ -1,7 +1,7 @@
 namespace argus_core
 
-pub fn engine_version() -> str { "0.3.0-poc" }
-pub fn rule_set_version() -> str { "0.3.0-poc" }
+pub fn engine_version() -> str { "1.0.0" }
+pub fn rule_set_version() -> str { "1.0.0" }
 
 /// Byte range within the original capture file (`[start, end)`).
 @derive(Copy, Eq, std.Json)

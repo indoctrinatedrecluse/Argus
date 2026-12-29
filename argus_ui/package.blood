@@ -1,6 +1,6 @@
 Package {
     name: "argus_ui"
-    version: "0.3.0"
+    version: "1.0.0"
     entry: "argus_ui.main"
     deps: [
         Dep { name: "argus_core", source: .Path { path: "../argus_core" }, caps: [] }

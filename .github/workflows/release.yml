@@ -76,25 +76,54 @@ jobs:
         shell: pwsh
         run: .\scripts\build.ps1 -Release -Installer -Version "${{ steps.ver.outputs.version }}"
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt and update-manifest.json
         shell: pwsh
         run: |
           $v = "${{ steps.ver.outputs.version }}"
-          $files = @(
-            "dist\argus-v$v-windows-x64-portable.zip",
-            "dist\argus-v$v-windows-x64-setup.exe"
-          )
-          $lines = foreach ($f in $files) {
-            $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLower()
-            $name = Split-Path -Leaf $f
-            "$h  $name"
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $repo = "${{ github.repository }}"
+          $portName = "argus-v$v-windows-x64-portable.zip"
+          $instName = "argus-v$v-windows-x64-setup.exe"
+          $portHash = (Get-FileHash -Path "dist\$portName" -Algorithm SHA256).Hash.ToLower()
+          $instHash = (Get-FileHash -Path "dist\$instName" -Algorithm SHA256).Hash.ToLower()
+          @("$portHash  $portName", "$instHash  $instName") | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          $manifest = [ordered]@{
+            version          = $v
+            tag              = $tag
+            published_at     = (Get-Date).ToUniversalTime().ToString("o")
+            installer_name   = $instName
+            installer_url    = "https://github.com/$repo/releases/download/$tag/$instName"
+            installer_sha256 = $instHash
+            portable_name    = $portName
+            portable_url     = "https://github.com/$repo/releases/download/$tag/$portName"
+            portable_sha256  = $portHash
+            release_url      = "https://github.com/$repo/releases/tag/$tag"
           }
-          $lines | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath "dist\update-manifest.json" -Encoding utf8
           Get-Content "dist\SHA256SUMS.txt"
+          Get-Content "dist\update-manifest.json"
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        run: |
+          $v = "${{ steps.ver.outputs.version }}"
+          $raw = Get-Content -Path "CHANGELOG.md" -Raw
+          $escaped = [regex]::Escape($v)
+          $m = [regex]::Match($raw, "(?s)## \[$escaped\][^\n]*\r?\n(.*?)(?=\r?\n## \[|\r?\n\[Unreleased\]:|\z)")
+          if ($m.Success) {
+            $m.Groups[1].Value.Trim() | Out-File -FilePath "dist\RELEASE_NOTES.md" -Encoding utf8
+          } else {
+            "ARGUS v$v release (see CHANGELOG.md for full details)." | Out-File -FilePath "dist\RELEASE_NOTES.md" -Encoding utf8
+          }
+          Get-Content "dist\RELEASE_NOTES.md"
 
       - name: Smoke-test release CLI & MCP server
         shell: pwsh
         run: |
+          $ver = (.\target\argus.exe --version) -join ""
+          if ($LASTEXITCODE -ne 0 -or -not ($ver -match "${{ steps.ver.outputs.version }}")) {
+            throw "unexpected CLI version output: $ver"
+          }
           $json = .\target\argus.exe .\fixtures\mixed_protocols.pcap
           if ($LASTEXITCODE -ne 0) { throw "fixture analysis failed" }
           $rep = ($json -join "`n") | ConvertFrom-Json
@@ -107,8 +136,10 @@ jobs:
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           name: ARGUS ${{ steps.ver.outputs.tag }} (Windows x64)
-          generate_release_notes: true
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: false
           files: |
             dist/argus-v${{ steps.ver.outputs.version }}-windows-x64-portable.zip
             dist/argus-v${{ steps.ver.outputs.version }}-windows-x64-setup.exe
             dist/SHA256SUMS.txt
+            dist/update-manifest.json

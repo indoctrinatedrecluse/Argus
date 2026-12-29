@@ -1,8 +1,8 @@
 ; ARGUS Windows Setup Installer (Inno Setup 6)
-; Build via: ISCC.exe /DMyAppVersion=0.3.0-poc installer\argus.iss
+; Build via: ISCC.exe /DMyAppVersion=1.0.0 installer\argus.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0-poc"
+  #define MyAppVersion "1.0.0"
 #endif
 
 #define MyAppName "ARGUS"
@@ -55,6 +55,7 @@ Source: "..\assets\argus.ico"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\fixtures\*.pcap"; DestDir: "{app}\fixtures"; Flags: ignoreversion
 Source: "..\fixtures\*.pcapng"; DestDir: "{app}\fixtures"; Flags: ignoreversion
 Source: "..\fixtures\README.md"; DestDir: "{app}\fixtures"; Flags: ignoreversion
