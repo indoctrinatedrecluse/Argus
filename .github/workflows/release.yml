@@ -151,8 +151,8 @@ jobs:
           ver="$(./target/argus --version)"
           echo "CLI: $ver"
           echo "$ver" | grep -q "${{ steps.ver.outputs.version }}"
-          ./target/argus ./fixtures/mixed_protocols.pcap | grep -q '"packet_count":13'
-          printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' | ./target/argus --mcp | grep -q '"result":{}'
+          ./target/argus ./fixtures/mixed_protocols.pcap | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["capture"]["packet_count"]==13, d["capture"]'
+          printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' | ./target/argus --mcp | grep -qE '"result"[[:space:]]*:[[:space:]]*\{\}'
 
       - name: Upload Linux release assets
         uses: actions/upload-artifact@v4
@@ -208,8 +208,8 @@ jobs:
           ver="$(./target/argus --version)"
           echo "CLI: $ver"
           echo "$ver" | grep -q "${{ steps.ver.outputs.version }}"
-          ./target/argus ./fixtures/mixed_protocols.pcap | grep -q '"packet_count":13'
-          printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' | ./target/argus --mcp | grep -q '"result":{}'
+          ./target/argus ./fixtures/mixed_protocols.pcap | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["capture"]["packet_count"]==13, d["capture"]'
+          printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' | ./target/argus --mcp | grep -qE '"result"[[:space:]]*:[[:space:]]*\{\}'
 
       - name: Upload macOS release assets
         uses: actions/upload-artifact@v4
