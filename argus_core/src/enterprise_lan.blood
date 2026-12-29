@@ -1,0 +1,152 @@
+namespace argus_core
+
+priv fn smb_dialect_name(d: u16) -> str {
+    match d {
+        0x0202u16 => "SMB 2.0.2",
+        0x0210u16 => "SMB 2.1",
+        0x0300u16 => "SMB 3.0",
+        0x0302u16 => "SMB 3.0.2",
+        0x0311u16 => "SMB 3.1.1",
+        _ => "0x${fmt_hex_byte((d >> 8).to_u8())}${fmt_hex_byte((d & 0xffu16).to_u8())}",
+    }
+}
+
+priv fn kerb_msg_name(tag: u8) -> str {
+    match tag {
+        0x6au8 => "AS-REQ",
+        0x6bu8 => "AS-REP",
+        0x6cu8 => "TGS-REQ",
+        0x6du8 => "TGS-REP",
+        0x6eu8 => "AP-REQ",
+        0x6fu8 => "AP-REP",
+        0x7eu8 => "KRB-ERROR",
+        _ => "",
+    }
+}
+
+/// Deep Windows / Enterprise LAN analyzer:
+/// - SMB2/3 negotiate dialect & signing-required flag (`RULE-SMB-NO-SIGNING`)
+/// - NTLM Type 1/2/3 detection (presence only — never logs hashes or challenge/response bytes)
+/// - Kerberos (port 88) ASN.1 message type detection & KRB-ERROR
+/// - LDAP (port 389) simple cleartext BindRequest detection (`RULE-LDAP-SIMPLE-BIND`)
+pub fn analyze_enterprise_lan(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<DeepEvent> {
+    let out: Vec<DeepEvent> = []
+
+    for idx in 0..packets.len() {
+        if out.len() >= 256 { break }
+        let pkt = packets[idx]
+        if !pkt.has_payload_span || pkt.payload_span.end > data.len() { continue }
+        let s = pkt.payload_span.start
+        let e = pkt.payload_span.end
+        let plen = e - s
+        let fid = packet_flow_ids[idx]
+
+        // 1. SMB2/3 NEGOTIATE dialect & signing security mode
+        let smb_off: u64 = if plen >= 68 && data[s] == 0xfeu8 && data[s + 1] == 83u8 && data[s + 2] == 77u8 && data[s + 3] == 66u8 {
+            0
+        } else if plen >= 72 && data[s] == 0u8 && data[s + 4] == 0xfeu8 && data[s + 5] == 83u8 && data[s + 6] == 77u8 && data[s + 7] == 66u8 {
+            4
+        } else { 999999 }
+        if smb_off < 10 && s + smb_off + 68 <= e {
+            let base = s + smb_off
+            let cmd = read_u16_le_x(data, base + 12)
+            let flags = read_u32_le_x(data, base + 16)
+            let is_resp = (flags & 1u32) != 0u32
+            if cmd == 0u16 && is_resp && base + 70 <= e {
+                // NEGOTIATE response: struct_size(2), security_mode(2), dialect_revision(2) at base+64
+                let sec_mode = read_u16_le_x(data, base + 66)
+                let dialect = read_u16_le_x(data, base + 68)
+                let sign_req = (sec_mode & 0x0002u16) != 0u16
+                out.push(DeepEvent {
+                    family: "Enterprise LAN", protocol: "SMB2", packet_id: pkt.id, flow_id: fid,
+                    kind: "SMB Negotiate",
+                    summary: "Selected ${smb_dialect_name(dialect)}, signing_required=$sign_req (sec_mode=0x${fmt_hex_byte((sec_mode & 0xffu16).to_u8())}).",
+                    rule_id: if !sign_req { "RULE-SMB-NO-SIGNING" } else { "" },
+                    severity: if !sign_req { "Medium" } else { "Info" },
+                    span: ByteSpan { start: base, end: base + 70 },
+                })
+            }
+        }
+
+        // 2. NTLM message detection ("NTLMSSP\0" + u32 message type LE; no hashes extracted!)
+        let scan_cap = if plen < 256 { plen } else { 256 }
+        if scan_cap >= 12 {
+            let i: u64 = 0
+            while i + 12 <= scan_cap {
+                if data[s + i] == 78u8 && data[s + i + 1] == 84u8 && data[s + i + 2] == 76u8 && data[s + i + 3] == 77u8
+                    && data[s + i + 4] == 83u8 && data[s + i + 5] == 83u8 && data[s + i + 6] == 80u8 && data[s + i + 7] == 0u8 {
+                    let mtype = read_u32_le_x(data, s + i + 8)
+                    let mname = match mtype {
+                        1 => "Type 1 (Negotiate)",
+                        2 => "Type 2 (Challenge)",
+                        3 => "Type 3 (Authenticate)",
+                        _ => "Type $mtype",
+                    }
+                    out.push(DeepEvent {
+                        family: "Enterprise LAN", protocol: "NTLM", packet_id: pkt.id, flow_id: fid,
+                        kind: "NTLMSSP $mname",
+                        summary: "NTLM authentication handshake $mname detected (token/hash bytes redacted).",
+                        rule_id: "", severity: "Info",
+                        span: ByteSpan { start: s + i, end: s + i + 12 },
+                    })
+                    break
+                }
+                i = i + 1
+            }
+        }
+
+        // 3. Kerberos (UDP/TCP port 88) ASN.1 application tag detection
+        if pkt.src_port == 88u16 || pkt.dst_port == 88u16 {
+            let ko = if pkt.transport_proto == "TCP" && plen >= 5 { s + 4 } else { s }
+            if ko < e {
+                let kname = kerb_msg_name(data[ko])
+                if kname.len() > 0 {
+                    let is_err = kname == "KRB-ERROR"
+                    out.push(DeepEvent {
+                        family: "Enterprise LAN", protocol: "Kerberos", packet_id: pkt.id, flow_id: fid,
+                        kind: kname.clone(),
+                        summary: "Kerberos $kname observed on port 88.",
+                        rule_id: if is_err { "RULE-KERBEROS-ERROR" } else { "" },
+                        severity: if is_err { "Medium" } else { "Info" },
+                        span: ByteSpan { start: ko, end: e },
+                    })
+                }
+            }
+        }
+
+        // 4. LDAP (TCP port 389) BER BindRequest simple cleartext detection
+        if pkt.transport_proto == "TCP" && (pkt.src_port == 389u16 || pkt.dst_port == 389u16) && plen >= 8 {
+            if data[s] == 0x30u8 {
+                // Scan first 20 bytes for BindRequest tag 0x60 and simple auth context tag 0x80
+                let lim = if plen < 64 { plen } else { 64 }
+                let saw_bind = false
+                let saw_simple = for bi in 1..lim {
+                    if data[s + bi] == 0x60u8 { saw_bind = true }
+                    if saw_bind && data[s + bi] == 0x80u8 { break true }
+                } else {
+                    false
+                }
+                if saw_bind {
+                    out.push(DeepEvent {
+                        family: "Enterprise LAN", protocol: "LDAP", packet_id: pkt.id, flow_id: fid,
+                        kind: if saw_simple { "Simple Bind (Cleartext)" } else { "Bind Request" },
+                        summary: if saw_simple {
+                            "LDAP Simple BindRequest over cleartext port 389 (credentials redacted)."
+                        } else {
+                            "LDAP BindRequest observed on port 389."
+                        },
+                        rule_id: if saw_simple { "RULE-LDAP-SIMPLE-BIND" } else { "" },
+                        severity: if saw_simple { "High" } else { "Info" },
+                        span: pkt.payload_span,
+                    })
+                }
+            }
+        }
+    }
+
+    out
+}

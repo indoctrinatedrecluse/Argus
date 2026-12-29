@@ -1,0 +1,171 @@
+namespace argus_core
+
+test "web deep detects insecure cookie, cors wildcard, h2 settings/goaway/hpack" {
+    let raw = std.bytes.Bytes.new()
+    let s1 = raw.len()
+    raw.push_str("HTTP/1.1 200 OK\r\nSet-Cookie: sid=secret123; Path=/\r\nAccess-Control-Allow-Origin: *\r\nContent-Encoding: gzip\r\n\r\n")
+    let e1 = raw.len()
+    let p1 = b1_pkt_tcp(1, 80u16, 50000u16, s1, e1, "HTTP")
+
+    // H2 SETTINGS (MAX_CONCURRENT_STREAMS=100), GOAWAY (INTERNAL_ERROR=2), HEADERS (:method GET, :path /)
+    let s_set = raw.len()
+    raw.push_bytes([0u8, 0u8, 6u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 100u8])
+    let e_set = raw.len()
+    let s_go = raw.len()
+    raw.push_bytes([0u8, 0u8, 8u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8])
+    let e_go = raw.len()
+    let s_hd = raw.len()
+    raw.push_bytes([0u8, 0u8, 2u8, 1u8, 4u8, 0u8, 0u8, 0u8, 1u8, 0x82u8, 0x84u8])
+    let e_hd = raw.len()
+    let h2f: Vec<Http2Frame> = [
+        Http2Frame { packet_id: 2, flow_id: 2, frame_type: "SETTINGS", type_code: 4u8, flags: 0u8, stream_id: 0u32, length: 6u32, span: ByteSpan { start: s_set, end: e_set } },
+        Http2Frame { packet_id: 3, flow_id: 2, frame_type: "GOAWAY", type_code: 7u8, flags: 0u8, stream_id: 0u32, length: 8u32, span: ByteSpan { start: s_go, end: e_go } },
+        Http2Frame { packet_id: 4, flow_id: 2, frame_type: "HEADERS", type_code: 1u8, flags: 4u8, stream_id: 1u32, length: 2u32, span: ByteSpan { start: s_hd, end: e_hd } },
+    ]
+    let evs = analyze_web_deep(raw.view_of(), [p1], [1], h2f, [])
+    let has_cookie = false
+    let has_cors = false
+    let has_goaway = false
+    let has_hpack = false
+    for e in evs {
+        if e.rule_id == "RULE-HTTP-INSECURE-COOKIE" {
+            has_cookie = true
+            assert !e.summary.contains("secret123")
+        }
+        if e.rule_id == "RULE-HTTP-CORS-WILDCARD" { has_cors = true }
+        if e.rule_id == "RULE-HTTP2-GOAWAY-ERR" { has_goaway = true }
+        if e.kind == "H2 HPACK" && e.summary.contains(":method: GET") { has_hpack = true }
+    }
+    assert has_cookie && has_cors && has_goaway && has_hpack
+}
+
+test "tls quic deep flags sni/san mismatch and parses quic initial framing" {
+    let raw = std.bytes.Bytes.new()
+    let cs = raw.len(); raw.push_bytes([22u8, 3u8, 3u8, 0u8, 1u8, 0u8]); let ce = raw.len()
+    let p1 = b1_pkt_tcp(1, 443u16, 50000u16, cs, ce, "TLS")
+    let ts = TlsSession {
+        id: 1, flow_id: 1, client: "a", server: "b", client_random_hex: "", server_random_hex: "",
+        sni: "bank.example", has_cert: true, cert_chain_len: 1, cert_subject_cn: "other.example",
+        cert_issuer_cn: "ca", cert_not_before: "", cert_not_after: "", cert_san_dns: "foo.example,*.cdn.example",
+        cert_self_signed: false, cert_packet_id: 1, client_alpn: "", server_alpn: "", client_max_version: "TLS 1.3",
+        negotiated_version: "TLS 1.3", cipher_suite: "", legacy_cipher_offered: false, downgrade_observed: false,
+        hello_retry_request: true, has_client_hello: true, has_server_hello: true, client_hello_packet_id: 1,
+        server_hello_packet_id: 1, handshake_latency_us: 0, latency_known: false, alert_count: 0, last_alert_level: "",
+        last_alert_desc: "", last_alert_packet_id: 0, last_alert_span: ByteSpan { start: 0, end: 0 },
+        app_data_packets: 0, parse_warning: "", ja3: "abc", ja3s: "def",
+    }
+    let qs = raw.len()
+    // QUIC Initial: 0xc0, ver=1, dcid_len=2, dcid=aabb, scid_len=0, tok_len=0, plen=10
+    raw.push_bytes([0xc0u8, 0u8, 0u8, 0u8, 1u8, 2u8, 0xaau8, 0xbbu8, 0u8, 0u8, 10u8])
+    let qe = raw.len()
+    let qp = QuicPacketRecord {
+        packet_id: 2, flow_id: 2, version_hex: "0x00000001", packet_type: "Initial",
+        dcid_hex: "aabb", scid_hex: "", token_len: 0, is_version_neg: false, is_malformed: false,
+        span: ByteSpan { start: qs, end: qe },
+    }
+    let evs = analyze_tls_quic_deep(raw.view_of(), [p1], [ts], [qp])
+    let saw_mismatch = false
+    let saw_sha = false
+    let saw_quic = false
+    for e in evs {
+        if e.rule_id == "RULE-TLS-SAN-MISMATCH" { saw_mismatch = true }
+        if e.kind == "Cert Record SHA-256" { saw_sha = true }
+        if e.kind == "QUIC Initial Framing" && e.summary.contains("protected_len=10 B") { saw_quic = true }
+    }
+    assert saw_mismatch && saw_sha && saw_quic
+}
+
+test "name lan deep detects high-entropy dns label, edns0 do bit, and multi-server dhcp" {
+    let raw = std.bytes.Bytes.new()
+    // DNS query with 24-char high-entropy label + EDNS0 OPT with DO=1
+    let ds = raw.len()
+    let d: Vec<u8> = []
+    pc_u16_be(mut d, 0x1111u16); pc_u16_be(mut d, 0x0120u16) // AD=1
+    pc_u16_be(mut d, 1u16); pc_u16_be(mut d, 0u16); pc_u16_be(mut d, 0u16); pc_u16_be(mut d, 1u16)
+    let lbl = "a1b2c3d4e5f6g7h8i9j0k1l2"
+    d.push(lbl.len().to_u8()); for b in std.bytes.of_str(lbl) { d.push(b) }
+    d.push(3u8); d.push(99u8); d.push(111u8); d.push(109u8); d.push(0u8)
+    pc_u16_be(mut d, 1u16); pc_u16_be(mut d, 1u16)
+    // EDNS0 OPT: root(0), type=41, payload=1232, ttl=0x00008000 (DO=1), rdlen=0
+    d.push(0u8); pc_u16_be(mut d, 41u16); pc_u16_be(mut d, 1232u16); pc_u32_be(mut d, 0x00008000u32); pc_u16_be(mut d, 0u16)
+    raw.push_bytes(d)
+    let de = raw.len()
+    let p_dns = b1_pkt_tcp(1, 50000u16, 53u16, ds, de, "DNS")
+    p_dns.transport_proto = "UDP"
+
+    // Two DHCP OFFERs from different servers
+    let d1s = raw.len()
+    for _ in 0..236 { raw.push_byte(0u8) }
+    raw.push_bytes([0x63u8, 0x82u8, 0x53u8, 0x63u8, 53u8, 1u8, 2u8, 54u8, 4u8, 10u8, 0u8, 0u8, 1u8, 255u8])
+    let d1e = raw.len()
+    let p_dh1 = b1_pkt_tcp(2, 67u16, 68u16, d1s, d1e, "DHCP"); p_dh1.transport_proto = "UDP"
+
+    let d2s = raw.len()
+    for _ in 0..236 { raw.push_byte(0u8) }
+    raw.push_bytes([0x63u8, 0x82u8, 0x53u8, 0x63u8, 53u8, 1u8, 2u8, 54u8, 4u8, 10u8, 0u8, 0u8, 99u8, 255u8])
+    let d2e = raw.len()
+    let p_dh2 = b1_pkt_tcp(3, 67u16, 68u16, d2s, d2e, "DHCP"); p_dh2.transport_proto = "UDP"
+
+    let evs = analyze_name_lan_deep(raw.view_of(), [p_dns, p_dh1, p_dh2], [1, 2, 3])
+    let saw_ent = false; let saw_edns = false; let saw_rogue = false
+    for e in evs {
+        if e.rule_id == "RULE-DNS-ENTROPY" { saw_ent = true }
+        if e.kind == "EDNS0 OPT" && e.summary.contains("DNSSEC_DO=true") { saw_edns = true }
+        if e.rule_id == "RULE-DHCP-MULTI-SERVER" { saw_rogue = true }
+    }
+    assert saw_ent && saw_edns && saw_rogue
+}
+
+test "enterprise lan, voip, ops/db/ssh, and email/legacy deep analyzers fire real findings" {
+    let raw = std.bytes.Bytes.new()
+
+    // SMB2 NEGOTIATE response with signing_required=false
+    let smbs = raw.len()
+    raw.push_bytes([0xfeu8, 83u8, 77u8, 66u8, 64u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8])
+    for _ in 0..44 { raw.push_byte(0u8) }
+    raw.push_bytes([65u8, 0u8, 1u8, 0u8, 0x11u8, 0x03u8]) // struct_size=65, sec_mode=1 (enabled, NOT required), dialect=3.1.1
+    let smbe = raw.len()
+    let p_smb = b1_pkt_tcp(1, 445u16, 50000u16, smbs, smbe, "")
+
+    // LDAP simple bind (0x30 ... 0x60 ... 0x80)
+    let lds = raw.len()
+    raw.push_bytes([0x30u8, 0x0eu8, 0x02u8, 0x01u8, 0x01u8, 0x60u8, 0x09u8, 0x02u8, 0x01u8, 0x03u8, 0x04u8, 0x00u8, 0x80u8, 0x02u8, 0x70u8, 0x77u8])
+    let lde = raw.len()
+    let p_ldap = b1_pkt_tcp(2, 50001u16, 389u16, lds, lde, "")
+
+    let e_ev = analyze_enterprise_lan(raw.view_of(), [p_smb, p_ldap], [1, 2])
+    let saw_smb_sign = false; let saw_ldap = false
+    for e in e_ev {
+        if e.rule_id == "RULE-SMB-NO-SIGNING" { saw_smb_sign = true }
+        if e.rule_id == "RULE-LDAP-SIMPLE-BIND" { saw_ldap = true }
+    }
+    assert saw_smb_sign && saw_ldap
+
+    // SIP 404 error
+    let sips = raw.len()
+    raw.push_str("SIP/2.0 404 Not Found\r\nCall-ID: call-1\r\n\r\n")
+    let sipe = raw.len()
+    let p_sip = b1_pkt_tcp(3, 5060u16, 5060u16, sips, sipe, ""); p_sip.transport_proto = "UDP"
+    let v_ev = analyze_voip_deep(raw.view_of(), [p_sip], [3])
+    assert v_ev.len() == 1 && v_ev[0].rule_id == "RULE-SIP-ERROR"
+
+    // SSH KEXINIT with weak diffie-hellman-group1-sha1
+    let sshs = raw.len()
+    let alg = "diffie-hellman-group1-sha1"
+    raw.push_bytes([0u8, 0u8, 0u8, 60u8, 4u8, 20u8])
+    for _ in 0..16 { raw.push_byte(0u8) }
+    raw.push_bytes([0u8, 0u8, 0u8, alg.len().to_u8()])
+    raw.push_str(alg)
+    let sshe = raw.len()
+    let p_ssh = b1_pkt_tcp(4, 22u16, 50002u16, sshs, sshe, "SSH")
+    let o_ev = analyze_ops_deep(raw.view_of(), [p_ssh], [4])
+    assert o_ev.len() == 1 && o_ev[0].rule_id == "RULE-SSH-WEAK-KEX"
+
+    // SMTP MAIL FROM without STARTTLS
+    let smtps = raw.len()
+    raw.push_str("MAIL FROM:<a@b.test>\r\n")
+    let smtpe = raw.len()
+    let p_smtp = b1_pkt_tcp(5, 50003u16, 25u16, smtps, smtpe, "")
+    let m_ev = analyze_email_legacy(raw.view_of(), [p_smtp], [5])
+    assert m_ev.len() == 1 && m_ev[0].rule_id == "RULE-SMTP-NO-STARTTLS"
+}

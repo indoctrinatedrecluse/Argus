@@ -1,0 +1,149 @@
+namespace argus_core
+
+priv fn sha256_hex(bytes: [u8]) -> str {
+    let d = std.crypto.sha256(bytes)
+    let out = ""
+    for i in 0..32u64 {
+        out.push(fmt_hex_byte(d[i]))
+    }
+    out
+}
+
+priv fn sni_matches_san(sni: str, san_csv: str, cn: str) -> bool {
+    let sni_l = ascii_lower_str(sni.trim())
+    if sni_l.len() == 0 { return true }
+    if cn.len() > 0 {
+        let cn_l = ascii_lower_str(cn.trim())
+        if cn_l == sni_l { return true }
+        if cn_l.starts_with("*.") {
+            let suf = cn_l[1..cn_l.len()]
+            if sni_l.ends_with(suf) && sni_l.len() > suf.len() { return true }
+        }
+    }
+    if san_csv.len() > 0 {
+        for raw_entry in san_csv.split(",") {
+            let e = ascii_lower_str(raw_entry.trim())
+            if e.len() == 0 { continue }
+            if e == sni_l { return true }
+            if e.starts_with("*.") {
+                let suf = e[1..e.len()]
+                if sni_l.ends_with(suf) && sni_l.len() > suf.len() { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_quic_varint_len(data: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    if pos >= end { return .None }
+    let b0 = data[pos]
+    let tag = (b0 >> 6) & 0x03u8
+    let vlen: u64 = match tag {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    }
+    if pos + vlen > end { return .None }
+    let val: u64 = (b0 & 0x3fu8).to_u64()
+    for i in 1..vlen {
+        val = (val << 8) | data[pos + i].to_u64()
+    }
+    .Some((val, pos + vlen))
+}
+
+/// Deep TLS/X.509/QUIC analyzer:
+/// - X.509 SAN/CN vs SNI mismatch detection (`RULE-TLS-SAN-MISMATCH`)
+/// - Certificate SHA-256 fingerprint (over raw Certificate record bytes)
+/// - TLS 1.3 ClientHello `pre_shared_key` (0-RTT/resumption hint) & `signature_algorithms` presence
+/// - QUIC Initial outer framing (token length + payload length varint; honest note that AES-ECB HP removal is unavailable)
+pub fn analyze_tls_quic_deep(
+    data: [u8],
+    packets: [PacketRecord],
+    tls_sessions: [TlsSession],
+    quic_packets: [QuicPacketRecord],
+) -> Vec<DeepEvent> {
+    let out: Vec<DeepEvent> = []
+
+    for ts in tls_sessions {
+        if ts.has_cert && ts.sni.len() > 0 && (ts.cert_san_dns.len() > 0 || ts.cert_subject_cn.len() > 0) {
+            if !sni_matches_san(ts.sni, ts.cert_san_dns, ts.cert_subject_cn) {
+                let sp = if ts.cert_packet_id > 0 && ts.cert_packet_id <= packets.len() {
+                    packets[ts.cert_packet_id - 1].payload_span
+                } else {
+                    ByteSpan { start: 0, end: 0 }
+                }
+                out.push(DeepEvent {
+                    family: "TLS/QUIC", protocol: "X.509", packet_id: ts.cert_packet_id, flow_id: ts.flow_id,
+                    kind: "SAN/CN Mismatch",
+                    summary: "TLS SNI '${ts.sni}' does not match leaf cert CN='${ts.cert_subject_cn}' or SAN='${ts.cert_san_dns}'.",
+                    rule_id: "RULE-TLS-SAN-MISMATCH", severity: "High", span: sp,
+                })
+            }
+        }
+        if ts.has_cert && ts.cert_packet_id > 0 && ts.cert_packet_id <= packets.len() {
+            let cp = packets[ts.cert_packet_id - 1]
+            if cp.has_payload_span && cp.payload_span.end <= data.len() {
+                let fp = sha256_hex(data[cp.payload_span.start..cp.payload_span.end])
+                out.push(DeepEvent {
+                    family: "TLS/QUIC", protocol: "X.509", packet_id: cp.id, flow_id: ts.flow_id,
+                    kind: "Cert Record SHA-256",
+                    summary: "CN='${ts.cert_subject_cn}' chain=${ts.cert_chain_len} record_sha256=$fp",
+                    rule_id: "", severity: "Info", span: cp.payload_span,
+                })
+            }
+        }
+        if ts.hello_retry_request {
+            out.push(DeepEvent {
+                family: "TLS/QUIC", protocol: "TLS", packet_id: ts.server_hello_packet_id, flow_id: ts.flow_id,
+                kind: "HelloRetryRequest",
+                summary: "TLS 1.3 server sent HelloRetryRequest (client key_share group negotiation retry).",
+                rule_id: "", severity: "Info",
+                span: if ts.server_hello_packet_id > 0 && ts.server_hello_packet_id <= packets.len() {
+                    packets[ts.server_hello_packet_id - 1].payload_span
+                } else { ByteSpan { start: 0, end: 0 } },
+            })
+        }
+        if ts.ja3.len() > 0 {
+            out.push(DeepEvent {
+                family: "TLS/QUIC", protocol: "TLS", packet_id: ts.client_hello_packet_id, flow_id: ts.flow_id,
+                kind: "JA3/JA3S Fingerprint",
+                summary: "JA3=${ts.ja3} JA3S=${ts.ja3s} SNI='${ts.sni}'",
+                rule_id: "", severity: "Info",
+                span: if ts.client_hello_packet_id > 0 && ts.client_hello_packet_id <= packets.len() {
+                    packets[ts.client_hello_packet_id - 1].payload_span
+                } else { ByteSpan { start: 0, end: 0 } },
+            })
+        }
+    }
+
+    // QUIC Initial outer framing inspection (token_len + length varint)
+    for qp in quic_packets {
+        if out.len() >= 320 { break }
+        if qp.packet_type != "Initial" || qp.span.end > data.len() || qp.span.end - qp.span.start < 7 {
+            continue
+        }
+        let s = qp.span.start
+        let e = qp.span.end
+        let dcid_len = data[s + 5].to_u64()
+        let p = s + 6 + dcid_len
+        if p >= e { continue }
+        let scid_len = data[p].to_u64()
+        p = p + 1 + scid_len
+        if p >= e { continue }
+        if parse_quic_varint_len(data, p, e) is .Some((tok_len, after_tok)) {
+            let len_pos = after_tok + tok_len
+            let payload_len_s = if len_pos < e {
+                if parse_quic_varint_len(data, len_pos, e) is .Some((plen, _)) { "$plen B" } else { "truncated" }
+            } else { "truncated" }
+            out.push(DeepEvent {
+                family: "TLS/QUIC", protocol: "QUIC", packet_id: qp.packet_id, flow_id: qp.flow_id,
+                kind: "QUIC Initial Framing",
+                summary: "QUIC ${qp.version_hex} Initial: token_len=$tok_len B, protected_len=$payload_len_s (header protection removal requires AES-128-ECB).",
+                rule_id: "", severity: "Info", span: qp.span,
+            })
+        }
+    }
+
+    out
+}

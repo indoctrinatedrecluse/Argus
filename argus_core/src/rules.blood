@@ -19,6 +19,7 @@ pub fn run_rules(
     quic_packets: [QuicPacketRecord],
     arp_conflicts: [ArpConflict],
     extra_events: [ExtraProtoEvent],
+    deep_events: [DeepEvent],
     tcp_anomalies: [TcpAnomalyEvent],
     icmp_events: [IcmpEvent],
     tcp_streams: [TcpStreamSummary],
@@ -774,6 +775,21 @@ pub fn run_rules(
             limitation: "Detection uses header/magic inspection only; secret values are never extracted or logged.",
             flow_id: xe.flow_id,
             evidence: [EvidenceRef { packet_id: xe.packet_id, field_path: "${xe.protocol}.header", span: xe.span, note: xe.kind.clone() }],
+        })
+    }
+
+    // 18. Deep protocol-family analyzers (Web, TLS/QUIC, DNS/DHCP, Enterprise LAN, VoIP, Ops/DB/SSH, Email/Legacy)
+    for de in deep_events {
+        if de.rule_id.len() == 0 { continue }
+        findings.push(Finding {
+            rule_id: de.rule_id.clone(),
+            rule_version: rv.clone(),
+            severity: de.severity.clone(),
+            title: "${de.protocol}: ${de.kind}",
+            summary: de.summary.clone(),
+            limitation: "Derived purely from observed unencrypted headers/fields; secrets and cookie values are never extracted.",
+            flow_id: de.flow_id,
+            evidence: [EvidenceRef { packet_id: de.packet_id, field_path: "${de.family}.${de.protocol}", span: de.span, note: de.kind.clone() }],
         })
     }
 

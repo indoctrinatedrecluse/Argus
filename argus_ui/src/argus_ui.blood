@@ -549,6 +549,11 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                             let hf = s.report.http2_frames[hi2]
                             v.text("h2f_$hi2", "[H2] pkt #${hf.packet_id} ${hf.frame_type} sid=${hf.stream_id} len=${hf.length} flags=${hf.flags}", st_muted)
                         }
+                        for dei in 0..s.report.deep_events.len() {
+                            if dei >= 24 { break }
+                            let de = s.report.deep_events[dei]
+                            v.text("dev_$dei", "[${de.protocol}] pkt #${de.packet_id} ${de.kind}: ${de.summary}", st_muted)
+                        }
                         for ts in s.report.tls_sessions {
                             let sni = if ts.sni.len() > 0 { ts.sni.clone() } else { ts.server.clone() }
                             let al = if ts.alert_count > 0 { " alert=${ts.last_alert_level}:${ts.last_alert_desc}" } else { "" }

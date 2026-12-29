@@ -349,6 +349,7 @@ pub struct AnalysisReport {
     pub http2_frames: Vec<Http2Frame> = []
     pub arp_conflicts: Vec<ArpConflict> = []
     pub extra_events: Vec<ExtraProtoEvent> = []
+    pub deep_events: Vec<DeepEvent> = []
     pub tcp_anomalies: Vec<TcpAnomalyEvent> = []
     pub icmp_events: Vec<IcmpEvent> = []
     pub stream_parts: Vec<StreamPart> = []

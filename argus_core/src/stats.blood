@@ -85,6 +85,7 @@ pub fn empty_report() -> AnalysisReport {
         http2_frames: [],
         arp_conflicts: [],
         extra_events: [],
+        deep_events: [],
         tcp_anomalies: [],
         icmp_events: [],
         stream_parts: [],

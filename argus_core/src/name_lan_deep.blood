@@ -1,0 +1,186 @@
+namespace argus_core
+
+priv fn decode_dns_ext_rdata(data: [u8], msg_start: u64, msg_end: u64, rtype: u16, rdata_start: u64, rdlen: u64) -> str {
+    if rtype == 16u16 && rdlen >= 1 {
+        // TXT record: length-prefixed character strings
+        let tlen = data[rdata_start].to_u64()
+        if tlen > 0 && rdata_start + 1 + tlen <= msg_end {
+            let cap = if tlen < 120 { tlen } else { 120 }
+            return std.text.from_utf8_lossy(data[rdata_start + 1..rdata_start + 1 + cap])
+        }
+    } else if rtype == 15u16 && rdlen >= 3 {
+        // MX record: 2-byte preference + exchange domain
+        let pref = read_u16_be(data, rdata_start)
+        let (exch, _, bad, _) = decode_qname(data, msg_start, msg_end, (rdata_start + 2) - msg_start)
+        if !bad { return "pref=$pref $exch" }
+    } else if (rtype == 2u16 || rtype == 12u16) && rdlen >= 1 {
+        // NS or PTR
+        let (nm, _, bad, _) = decode_qname(data, msg_start, msg_end, rdata_start - msg_start)
+        if !bad { return nm }
+    } else if rtype == 6u16 && rdlen >= 20 {
+        let (mname, _, bad, _) = decode_qname(data, msg_start, msg_end, rdata_start - msg_start)
+        if !bad { return "SOA $mname" }
+    }
+    ""
+}
+
+/// Deep DNS / mDNS / DHCP analyzer:
+/// - DNSSEC AD/CD flags, EDNS0 UDP payload size & DO bit, TXT/MX/NS/PTR/SOA answer decoding
+/// - Label Shannon entropy tunneling check (`>= 3.80 bpb` on labels `>= 20` chars)
+/// - mDNS service announcements (UDP 5353)
+/// - Full DHCP option table (Subnet, Router, DNS, Domain, Server ID) + rogue multi-server detection!
+pub fn analyze_name_lan_deep(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<DeepEvent> {
+    let out: Vec<DeepEvent> = []
+    let dhcp_servers: Set<str> = Set.new()
+
+    for idx in 0..packets.len() {
+        if out.len() >= 320 { break }
+        let pkt = packets[idx]
+        if !pkt.has_payload_span || pkt.payload_span.end > data.len() { continue }
+        let s = pkt.payload_span.start
+        let e = pkt.payload_span.end
+        let fid = packet_flow_ids[idx]
+
+        // 1. DNS / mDNS deep inspection
+        if pkt.app_proto == "DNS" || pkt.app_proto == "mDNS" {
+            let ms = if pkt.transport_proto == "TCP" && e - s >= 14 { s + 2 } else { s }
+            if e - ms < 12 { continue }
+            let flags = read_u16_be(data, ms + 2)
+            let is_ad = (flags & 0x0020u16) != 0u16
+            let is_cd = (flags & 0x0010u16) != 0u16
+            let qd = read_u16_be(data, ms + 4)
+            let an = read_u16_be(data, ms + 6)
+            let ns = read_u16_be(data, ms + 8)
+            let ar = read_u16_be(data, ms + 10)
+            let (qname, after_q, bad, _) = if qd > 0u16 {
+                decode_qname(data, ms, e, 12)
+            } else { ("", ms + 12, false, "") }
+            if bad { continue }
+
+            // Check DNS label Shannon entropy for tunneling (sharper than length alone!)
+            for lbl in qname.split(".") {
+                if lbl.len() >= 20 {
+                    let ent = shannon_entropy_x100(std.bytes.of_str(lbl))
+                    if ent >= 380 {
+                        out.push(DeepEvent {
+                            family: "Name/LAN", protocol: pkt.app_proto.clone(), packet_id: pkt.id, flow_id: fid,
+                            kind: "High-Entropy DNS Label",
+                            summary: "Label '${lbl}' in '$qname' has entropy ${ent / 100}.${ent % 100} bpb (len=${lbl.len()}): possible DGA or DNS tunneling.",
+                            rule_id: "RULE-DNS-ENTROPY", severity: "Medium", span: pkt.payload_span,
+                        })
+                        break
+                    }
+                }
+            }
+
+            if is_ad || is_cd {
+                out.push(DeepEvent {
+                    family: "Name/LAN", protocol: pkt.app_proto.clone(), packet_id: pkt.id, flow_id: fid,
+                    kind: "DNSSEC Flags",
+                    summary: "qname='$qname' AD=$is_ad CD=$is_cd",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            }
+
+            // Walk answers + authority + additional (for TXT/MX/NS/PTR/SOA and EDNS0 OPT)
+            let pos = if qd > 0u16 && after_q + 4 <= e { after_q + 4 } else { after_q }
+            let rr_total = an.to_u64() + ns.to_u64() + ar.to_u64()
+            let rr_cap = if rr_total < 16 { rr_total } else { 16 }
+            for rri in 0..rr_cap {
+                if pos >= e { break }
+                let (_, ne, nbad, _) = decode_qname(data, ms, e, pos - ms)
+                if nbad || ne + 10 > e { break }
+                let rtype = read_u16_be(data, ne)
+                let rclass = read_u16_be(data, ne + 2)
+                let ttl = read_u32_be(data, ne + 4)
+                let rdlen = read_u16_be(data, ne + 8).to_u64()
+                let rdata = ne + 10
+                if rdata + rdlen > e { break }
+                if rtype == 41u16 {
+                    // EDNS0 OPT pseudo-RR: class=UDP payload size, ttl bits encode DO flag (0x8000)
+                    let do_bit = (ttl & 0x00008000u32) != 0u32
+                    out.push(DeepEvent {
+                        family: "Name/LAN", protocol: pkt.app_proto.clone(), packet_id: pkt.id, flow_id: fid,
+                        kind: "EDNS0 OPT",
+                        summary: "udp_payload_size=$rclass DNSSEC_DO=$do_bit",
+                        rule_id: "", severity: "Info", span: ByteSpan { start: ne, end: rdata + rdlen },
+                    })
+                } else if rri < an.to_u64() {
+                    let extra = decode_dns_ext_rdata(data, ms, e, rtype, rdata, rdlen)
+                    if extra.len() > 0 {
+                        out.push(DeepEvent {
+                            family: "Name/LAN", protocol: pkt.app_proto.clone(), packet_id: pkt.id, flow_id: fid,
+                            kind: "DNS ${qtype_name(rtype)}",
+                            summary: "$qname -> $extra (TTL=${ttl}s)",
+                            rule_id: "", severity: "Info", span: ByteSpan { start: ne, end: rdata + rdlen },
+                        })
+                    }
+                }
+                pos = rdata + rdlen
+            }
+        }
+
+        // 2. DHCP deep option table & multi-server / rogue DHCP detection
+        if pkt.app_proto == "DHCP" && e - s >= 244 {
+            // Verify RFC 2131 magic cookie 0x63825363 at offset 236
+            if data[s + 236] == 0x63u8 && data[s + 237] == 0x82u8 && data[s + 238] == 0x53u8 && data[s + 239] == 0x63u8 {
+                let op = s + 240
+                let opt_summary = ""
+                let msg_type: u8 = 0u8
+                let server_id = ""
+                let guard: u64 = 0
+                while op < e && guard < 40 {
+                    guard = guard + 1
+                    let code = data[op]
+                    if code == 255u8 { break }
+                    if code == 0u8 { op = op + 1; continue }
+                    if op + 1 >= e { break }
+                    let olen = data[op + 1].to_u64()
+                    let vs = op + 2
+                    if vs + olen > e { break }
+                    if code == 53u8 && olen == 1 {
+                        msg_type = data[vs]
+                    } else if code == 54u8 && olen == 4 {
+                        server_id = fmt_ipv4(data, vs)
+                        opt_summary.push("server=$server_id ")
+                    } else if code == 1u8 && olen == 4 {
+                        opt_summary.push("mask=${fmt_ipv4(data, vs)} ")
+                    } else if code == 3u8 && olen >= 4 {
+                        opt_summary.push("router=${fmt_ipv4(data, vs)} ")
+                    } else if code == 6u8 && olen >= 4 {
+                        opt_summary.push("dns=${fmt_ipv4(data, vs)} ")
+                    } else if code == 15u8 && olen > 0 {
+                        opt_summary.push("domain=${std.text.from_utf8_lossy(data[vs..vs + olen])} ")
+                    }
+                    op = vs + olen
+                }
+                if opt_summary.len() > 0 {
+                    out.push(DeepEvent {
+                        family: "Name/LAN", protocol: "DHCP", packet_id: pkt.id, flow_id: fid,
+                        kind: "DHCP Options",
+                        summary: opt_summary.trim(),
+                        rule_id: "", severity: "Info", span: ByteSpan { start: s + 240, end: op },
+                    })
+                }
+                // OFFER (2) or ACK (5) from multiple distinct server IDs -> possible rogue DHCP!
+                if (msg_type == 2u8 || msg_type == 5u8) && server_id.len() > 0 {
+                    dhcp_servers.insert(server_id.clone())
+                    if dhcp_servers.len() >= 2 {
+                        out.push(DeepEvent {
+                            family: "Name/LAN", protocol: "DHCP", packet_id: pkt.id, flow_id: fid,
+                            kind: "Multiple DHCP Servers",
+                            summary: "Multiple DHCP server IDs observed (${dhcp_servers.len()} total, latest=$server_id): check for rogue DHCP server or intended failover.",
+                            rule_id: "RULE-DHCP-MULTI-SERVER", severity: "Medium", span: pkt.payload_span,
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    out
+}

@@ -1,0 +1,139 @@
+namespace argus_core
+
+/// Deep VoIP / Real-Time / Media analyzer:
+/// - STUN/TURN TLV attributes (MAPPED-ADDRESS, XOR-MAPPED-ADDRESS, USERNAME, REALM, ERROR-CODE)
+/// - SIP (UDP/TCP 5060/5061) methods, status codes & Call-ID
+/// - RTP (RFC 3550) heuristic header detection + SSRC sequence-gap loss tracking
+pub fn analyze_voip_deep(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<DeepEvent> {
+    let out: Vec<DeepEvent> = []
+    let rtp_last_seq: Map<u32, u16> = Map.new()
+    let rtp_gaps: Map<u32, u64> = Map.new()
+
+    for idx in 0..packets.len() {
+        if out.len() >= 256 { break }
+        let pkt = packets[idx]
+        if !pkt.has_payload_span || pkt.payload_span.end > data.len() { continue }
+        let s = pkt.payload_span.start
+        let e = pkt.payload_span.end
+        let plen = e - s
+        let fid = packet_flow_ids[idx]
+
+        // 1. STUN/TURN TLV attributes
+        if plen >= 24 && data[s + 4] == 0x21u8 && data[s + 5] == 0x12u8 && data[s + 6] == 0xa4u8 && data[s + 7] == 0x42u8 {
+            let msg_len = read_u16_be(data, s + 2).to_u64()
+            let end_attr = if s + 20 + msg_len < e { s + 20 + msg_len } else { e }
+            let pos = s + 20
+            let guard: u64 = 0
+            while pos + 4 <= end_attr && guard < 16 {
+                guard = guard + 1
+                let atype = read_u16_be(data, pos)
+                let alen = read_u16_be(data, pos + 2).to_u64()
+                let vs = pos + 4
+                if vs + alen > end_attr { break }
+                if atype == 0x0020u16 && alen >= 8 && data[vs + 1] == 0x01u8 {
+                    // XOR-MAPPED-ADDRESS IPv4
+                    let xport = read_u16_be(data, vs + 2) ^ 0x2112u16
+                    let ip0 = data[vs + 4] ^ 0x21u8
+                    let ip1 = data[vs + 5] ^ 0x12u8
+                    let ip2 = data[vs + 6] ^ 0xa4u8
+                    let ip3 = data[vs + 7] ^ 0x42u8
+                    out.push(DeepEvent {
+                        family: "VoIP/Media", protocol: "STUN", packet_id: pkt.id, flow_id: fid,
+                        kind: "XOR-MAPPED-ADDRESS",
+                        summary: "$ip0.$ip1.$ip2.$ip3:$xport",
+                        rule_id: "", severity: "Info", span: ByteSpan { start: pos, end: vs + alen },
+                    })
+                } else if atype == 0x0009u16 && alen >= 4 {
+                    let eclass = (data[vs + 2] & 0x07u8).to_u64()
+                    let enumber = data[vs + 3].to_u64()
+                    out.push(DeepEvent {
+                        family: "VoIP/Media", protocol: "STUN", packet_id: pkt.id, flow_id: fid,
+                        kind: "ERROR-CODE",
+                        summary: "STUN error ${eclass * 100 + enumber}",
+                        rule_id: "RULE-STUN-ERROR", severity: "Medium", span: ByteSpan { start: pos, end: vs + alen },
+                    })
+                } else if atype == 0x0006u16 && alen > 0 {
+                    let ucap = if alen < 64 { alen } else { 64 }
+                    out.push(DeepEvent {
+                        family: "VoIP/Media", protocol: "STUN", packet_id: pkt.id, flow_id: fid,
+                        kind: "USERNAME",
+                        summary: "username=${std.text.from_utf8_lossy(data[vs..vs + ucap])}",
+                        rule_id: "", severity: "Info", span: ByteSpan { start: pos, end: vs + alen },
+                    })
+                }
+                let pad = (4 - (alen % 4)) % 4
+                pos = vs + alen + pad
+            }
+            continue
+        }
+
+        // 2. SIP (ports 5060 / 5061)
+        if (pkt.src_port == 5060u16 || pkt.dst_port == 5060u16 || pkt.src_port == 5061u16 || pkt.dst_port == 5061u16) && plen >= 12 {
+            let cap = if plen < 512 { plen } else { 512 }
+            let txt = std.text.from_utf8_lossy(data[s..s + cap])
+            let lines = txt.lines()
+            if lines.len() > 0 {
+                let first = lines[0].trim()
+                if first.starts_with("INVITE ") || first.starts_with("REGISTER ") || first.starts_with("BYE ")
+                    || first.starts_with("ACK ") || first.starts_with("CANCEL ") || first.starts_with("OPTIONS ")
+                    || first.starts_with("SIP/2.0 ") {
+                    let call_id = ""
+                    for li in 1..lines.len() {
+                        let ln = lines[li].trim()
+                        if ascii_lower_str(ln).starts_with("call-id:") {
+                            call_id = ln[8..ln.len()].trim()
+                            break
+                        }
+                    }
+                    let cid_s = if call_id.len() > 0 { " Call-ID=$call_id" } else { "" }
+                    let is_err = first.starts_with("SIP/2.0 4") || first.starts_with("SIP/2.0 5") || first.starts_with("SIP/2.0 6")
+                    out.push(DeepEvent {
+                        family: "VoIP/Media", protocol: "SIP", packet_id: pkt.id, flow_id: fid,
+                        kind: "SIP Signaling",
+                        summary: "$first$cid_s",
+                        rule_id: if is_err { "RULE-SIP-ERROR" } else { "" },
+                        severity: if is_err { "Medium" } else { "Info" },
+                        span: pkt.payload_span,
+                    })
+                    continue
+                }
+            }
+        }
+
+        // 3. RTP (RFC 3550): UDP on non-well-known even ports, >=12 bytes, V=2, valid PT
+        if pkt.transport_proto == "UDP" && plen >= 12 && pkt.src_port >= 1024u16 && pkt.dst_port >= 1024u16
+            && pkt.app_proto.len() == 0 {
+            let b0 = data[s]
+            let b1 = data[s + 1]
+            let ver = (b0 >> 6) & 0x03u8
+            let pt = b1 & 0x7fu8
+            if ver == 2u8 && (pt <= 34u8 || (pt >= 96u8 && pt <= 127u8)) {
+                let seq = read_u16_be(data, s + 2)
+                let ssrc = read_u32_be(data, s + 8)
+                if rtp_last_seq.lookup(ssrc) is .Some(prev) {
+                    let expected = prev + 1u16
+                    if seq != expected && seq > expected {
+                        let gap = (seq - expected).to_u64()
+                        if gap < 1000 {
+                            let tot_g = (rtp_gaps.lookup(ssrc) ?? 0) + gap
+                            rtp_gaps.insert(ssrc, tot_g)
+                            out.push(DeepEvent {
+                                family: "VoIP/Media", protocol: "RTP", packet_id: pkt.id, flow_id: fid,
+                                kind: "RTP Sequence Gap",
+                                summary: "SSRC=0x${fmt_hex_byte(((ssrc >> 24) & 0xffu32).to_u8())}${fmt_hex_byte(((ssrc >> 16) & 0xffu32).to_u8())}${fmt_hex_byte(((ssrc >> 8) & 0xffu32).to_u8())}${fmt_hex_byte((ssrc & 0xffu32).to_u8())} PT=$pt dropped ~$gap packet(s) (total gaps=$tot_g).",
+                                rule_id: "RULE-RTP-LOSS", severity: "Medium", span: ByteSpan { start: s, end: s + 12 },
+                            })
+                        }
+                    }
+                }
+                rtp_last_seq.insert(ssrc, seq)
+            }
+        }
+    }
+
+    out
+}

@@ -1,0 +1,192 @@
+namespace argus_core
+
+priv fn decode_mqtt_varlen(data: [u8], pos: u64, end: u64) -> Option<(u64, u64)> {
+    let mult: u64 = 1
+    let val: u64 = 0
+    let p = pos
+    for _ in 0..4u64 {
+        if p >= end { return .None }
+        let b = data[p]
+        val = val + (b & 0x7fu8).to_u64() * mult
+        p = p + 1
+        if (b & 0x80u8) == 0u8 { return .Some((val, p)) }
+        mult = mult * 128
+    }
+    .None
+}
+
+priv fn mqtt_connack_desc(rc: u8) -> str {
+    match rc {
+        0 => "Accepted",
+        1 => "Unacceptable protocol version",
+        2 => "Identifier rejected",
+        3 => "Server unavailable",
+        4 => "Bad username or password",
+        5 => "Not authorized",
+        _ => "rc=$rc",
+    }
+}
+
+/// Deep Database / Messaging / Ops analyzer:
+/// - MQTT variable-length decode, CONNECT flags (never logs password), CONNACK return codes, PUBLISH topics
+/// - PostgreSQL (5432) SSLRequest, StartupMessage v3, ErrorResponse
+/// - MySQL (3306) greeting server version & ERR packet detection
+/// - SSH (RFC 4253 §7.1) KEXINIT weak algorithm detection (`RULE-SSH-WEAK-KEX`)
+pub fn analyze_ops_deep(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<DeepEvent> {
+    let out: Vec<DeepEvent> = []
+
+    for idx in 0..packets.len() {
+        if out.len() >= 256 { break }
+        let pkt = packets[idx]
+        if pkt.transport_proto != "TCP" || !pkt.has_payload_span || pkt.payload_span.end > data.len() {
+            continue
+        }
+        let s = pkt.payload_span.start
+        let e = pkt.payload_span.end
+        let plen = e - s
+        let fid = packet_flow_ids[idx]
+
+        // 1. MQTT (1883 / 8883)
+        if (pkt.src_port == 1883u16 || pkt.dst_port == 1883u16) && plen >= 4 {
+            let mtype = (data[s] >> 4) & 0x0fu8
+            if decode_mqtt_varlen(data, s + 1, e) is .Some((_rlen, vs)) {
+                if mtype == 1u8 && vs + 10 <= e {
+                    // CONNECT: proto_name(2+N), proto_lvl(1), flags(1), keepalive(2)
+                    let pnl = read_u16_be(data, vs).to_u64()
+                    let fp = vs + 2 + pnl + 1
+                    if fp < e {
+                        let cf = data[fp]
+                        let has_user = (cf & 0x80u8) != 0u8
+                        let has_pass = (cf & 0x40u8) != 0u8
+                        let clean = (cf & 0x02u8) != 0u8
+                        out.push(DeepEvent {
+                            family: "Ops/DB/SSH", protocol: "MQTT", packet_id: pkt.id, flow_id: fid,
+                            kind: "MQTT CONNECT",
+                            summary: "clean_session=$clean username_flag=$has_user password_flag=$has_pass (credentials redacted)",
+                            rule_id: if has_pass { "RULE-CLEARTEXT-AUTH" } else { "" },
+                            severity: if has_pass { "High" } else { "Info" },
+                            span: pkt.payload_span,
+                        })
+                    }
+                } else if mtype == 2u8 && vs + 2 <= e {
+                    let rc = data[vs + 1]
+                    out.push(DeepEvent {
+                        family: "Ops/DB/SSH", protocol: "MQTT", packet_id: pkt.id, flow_id: fid,
+                        kind: "MQTT CONNACK",
+                        summary: "${mqtt_connack_desc(rc)}",
+                        rule_id: if rc != 0u8 { "RULE-MQTT-REFUSED" } else { "" },
+                        severity: if rc != 0u8 { "Medium" } else { "Info" },
+                        span: pkt.payload_span,
+                    })
+                } else if mtype == 3u8 && vs + 2 <= e {
+                    let tlen = read_u16_be(data, vs).to_u64()
+                    if tlen > 0 && vs + 2 + tlen <= e {
+                        let cap = if tlen < 64 { tlen } else { 64 }
+                        let topic = std.text.from_utf8_lossy(data[vs + 2..vs + 2 + cap])
+                        out.push(DeepEvent {
+                            family: "Ops/DB/SSH", protocol: "MQTT", packet_id: pkt.id, flow_id: fid,
+                            kind: "MQTT PUBLISH",
+                            summary: "topic='$topic' (qos=${(data[s] >> 1) & 0x03u8})",
+                            rule_id: "", severity: "Info", span: pkt.payload_span,
+                        })
+                    }
+                }
+            }
+            continue
+        }
+
+        // 2. PostgreSQL (port 5432)
+        if (pkt.src_port == 5432u16 || pkt.dst_port == 5432u16) && plen >= 5 {
+            if plen == 8 && read_u32_be(data, s) == 8u32 && read_u32_be(data, s + 4) == 80877103u32 {
+                out.push(DeepEvent {
+                    family: "Ops/DB/SSH", protocol: "Postgres", packet_id: pkt.id, flow_id: fid,
+                    kind: "SSLRequest",
+                    summary: "PostgreSQL TLS upgrade request (SSLRequest).",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            } else if plen >= 8 && read_u32_be(data, s + 4) == 0x00030000u32 {
+                out.push(DeepEvent {
+                    family: "Ops/DB/SSH", protocol: "Postgres", packet_id: pkt.id, flow_id: fid,
+                    kind: "StartupMessage v3",
+                    summary: "PostgreSQL protocol v3 startup message (${plen}B).",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            } else if data[s] == 69u8 { // 'E' ErrorResponse
+                out.push(DeepEvent {
+                    family: "Ops/DB/SSH", protocol: "Postgres", packet_id: pkt.id, flow_id: fid,
+                    kind: "ErrorResponse",
+                    summary: "PostgreSQL backend ErrorResponse ('E', ${plen}B).",
+                    rule_id: "RULE-DB-ERROR", severity: "Medium", span: pkt.payload_span,
+                })
+            }
+            continue
+        }
+
+        // 3. MySQL (port 3306)
+        if (pkt.src_port == 3306u16 || pkt.dst_port == 3306u16) && plen >= 7 {
+            if data[s + 4] == 10u8 && pkt.src_port == 3306u16 {
+                // Server handshake v10: null-terminated version string at s+5
+                let ve = s + 5
+                while ve < e && ve < s + 64 && data[ve] != 0u8 { ve = ve + 1 }
+                let ver = std.text.from_utf8_lossy(data[s + 5..ve])
+                out.push(DeepEvent {
+                    family: "Ops/DB/SSH", protocol: "MySQL", packet_id: pkt.id, flow_id: fid,
+                    kind: "Server Greeting",
+                    summary: "MySQL handshake v10 server='$ver'",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            } else if data[s + 4] == 0xffu8 && plen >= 7 {
+                let ecode = read_u16_le_x(data, s + 5)
+                out.push(DeepEvent {
+                    family: "Ops/DB/SSH", protocol: "MySQL", packet_id: pkt.id, flow_id: fid,
+                    kind: "ERR Packet",
+                    summary: "MySQL error code=$ecode",
+                    rule_id: "RULE-DB-ERROR", severity: "Medium", span: pkt.payload_span,
+                })
+            }
+            continue
+        }
+
+        // 4. SSH KEXINIT (RFC 4253 §7.1): binary packet [len:4][pad:1][msg_type=20:1][cookie:16][name-lists...]
+        if (pkt.src_port == 22u16 || pkt.dst_port == 22u16) && plen >= 26 && data[s + 5] == 20u8 {
+            let p = s + 22
+            let alg_names: Vec<str> = []
+            for _ in 0..4u64 {
+                if p + 4 > e { break }
+                let nl = read_u32_be(data, p).to_u64()
+                p = p + 4
+                if p + nl > e || nl > 1024 { break }
+                alg_names.push(std.text.from_utf8_lossy(data[p..p + nl]))
+                p = p + nl
+            }
+            let all_s = ""
+            for a in alg_names { all_s.push("$a,") }
+            let weak_found = ""
+            if all_s.contains("diffie-hellman-group1-sha1") { weak_found.push("dh-group1-sha1 ") }
+            if all_s.contains("ssh-dss") { weak_found.push("ssh-dss ") }
+            if all_s.contains("arcfour") { weak_found.push("arcfour ") }
+            if all_s.contains("-cbc") { weak_found.push("cbc-cipher ") }
+            if weak_found.len() > 0 {
+                out.push(DeepEvent {
+                    family: "Ops/DB/SSH", protocol: "SSH", packet_id: pkt.id, flow_id: fid,
+                    kind: "Weak SSH KEX/Cipher",
+                    summary: "SSH KEXINIT offered weak algorithm(s): ${weak_found.trim()}",
+                    rule_id: "RULE-SSH-WEAK-KEX", severity: "Medium", span: pkt.payload_span,
+                })
+            } else if alg_names.len() > 0 {
+                out.push(DeepEvent {
+                    family: "Ops/DB/SSH", protocol: "SSH", packet_id: pkt.id, flow_id: fid,
+                    kind: "SSH KEXINIT",
+                    summary: "SSH KEXINIT negotiated ${alg_names.len()} algorithm list(s) (no flagged weak suites).",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            }
+        }
+    }
+
+    out
+}

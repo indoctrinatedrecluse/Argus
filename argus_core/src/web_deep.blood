@@ -1,0 +1,226 @@
+namespace argus_core
+
+/// Structured deep dissection record shared across all 7 protocol-family deep analyzers.
+/// Strictly derived from observed wire bytes; never stores secrets, passwords, or cookie values.
+@derive(Eq, std.Json)
+pub struct DeepEvent {
+    pub family: str
+    pub protocol: str
+    pub packet_id: u64
+    pub flow_id: u64
+    pub kind: str
+    pub summary: str
+    pub rule_id: str
+    pub severity: str
+    pub span: ByteSpan
+}
+
+priv fn h2_err_name(code: u32) -> str {
+    match code {
+        0 => "NO_ERROR",
+        1 => "PROTOCOL_ERROR",
+        2 => "INTERNAL_ERROR",
+        3 => "FLOW_CONTROL_ERROR",
+        4 => "SETTINGS_TIMEOUT",
+        5 => "STREAM_CLOSED",
+        6 => "FRAME_SIZE_ERROR",
+        7 => "REFUSED_STREAM",
+        8 => "CANCEL",
+        9 => "COMPRESSION_ERROR",
+        10 => "CONNECT_ERROR",
+        11 => "ENHANCE_YOUR_CALM",
+        12 => "INADEQUATE_SECURITY",
+        13 => "HTTP_1_1_REQUIRED",
+        _ => "ERR_$code",
+    }
+}
+
+priv fn h2_setting_name(id: u16) -> str {
+    match id {
+        1 => "HEADER_TABLE_SIZE",
+        2 => "ENABLE_PUSH",
+        3 => "MAX_CONCURRENT_STREAMS",
+        4 => "INITIAL_WINDOW_SIZE",
+        5 => "MAX_FRAME_SIZE",
+        6 => "MAX_HEADER_LIST_SIZE",
+        _ => "SETTING_$id",
+    }
+}
+
+/// Subset of RFC 7541 Appendix A HPACK static table (common indexed headers).
+priv fn hpack_static_lookup(idx: u8) -> str {
+    match idx {
+        2 => ":method: GET",
+        3 => ":method: POST",
+        4 => ":path: /",
+        5 => ":path: /index.html",
+        6 => ":scheme: http",
+        7 => ":scheme: https",
+        8 => ":status: 200",
+        9 => ":status: 204",
+        10 => ":status: 206",
+        11 => ":status: 304",
+        12 => ":status: 400",
+        13 => ":status: 404",
+        14 => ":status: 500",
+        _ => "",
+    }
+}
+
+/// Deep Web/API analyzer: HTTP/1.x cookie/CORS/redirect/encoding headers, HTTP/2 SETTINGS/GOAWAY/HPACK
+/// static indices, and fragmented WebSocket continuation tracking.
+pub fn analyze_web_deep(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+    http2_frames: [Http2Frame],
+    ws_sessions: [WsSession],
+) -> Vec<DeepEvent> {
+    let out: Vec<DeepEvent> = []
+
+    // 1. HTTP/1.x deep header checks (cookie security flags, CORS wildcard, redirects, encoding)
+    for idx in 0..packets.len() {
+        if out.len() >= 256 { break }
+        let pkt = packets[idx]
+        if pkt.app_proto != "HTTP" || !pkt.has_payload_span || pkt.payload_span.end > data.len() {
+            continue
+        }
+        let s = pkt.payload_span.start
+        let e = pkt.payload_span.end
+        let cap = if e - s < 2048 { e - s } else { 2048 }
+        let text = std.text.from_utf8_lossy(data[s..s + cap])
+        let fid = packet_flow_ids[idx]
+
+        for raw_ln in text.lines() {
+            let ln = raw_ln.trim()
+            if ln.len() == 0 { break }
+            let low = ascii_lower_str(ln)
+            if low.starts_with("set-cookie:") {
+                // Never log cookie value — only security flag presence!
+                let has_sec = low.contains("; secure") || low.contains(";secure")
+                let has_ho = low.contains("httponly")
+                let has_ss = low.contains("samesite")
+                if !has_sec || !has_ho {
+                    out.push(DeepEvent {
+                        family: "Web", protocol: "HTTP", packet_id: pkt.id, flow_id: fid,
+                        kind: "Cookie Flags",
+                        summary: "Set-Cookie missing security flag(s): Secure=$has_sec, HttpOnly=$has_ho, SameSite=$has_ss (value redacted).",
+                        rule_id: "RULE-HTTP-INSECURE-COOKIE", severity: "Low",
+                        span: pkt.payload_span,
+                    })
+                }
+            } else if low.starts_with("access-control-allow-origin:") && low.contains("*") {
+                out.push(DeepEvent {
+                    family: "Web", protocol: "HTTP", packet_id: pkt.id, flow_id: fid,
+                    kind: "CORS Wildcard",
+                    summary: "Access-Control-Allow-Origin: * observed on HTTP response.",
+                    rule_id: "RULE-HTTP-CORS-WILDCARD", severity: "Low",
+                    span: pkt.payload_span,
+                })
+            } else if low.starts_with("content-encoding:") {
+                let enc = ln[17..ln.len()].trim()
+                out.push(DeepEvent {
+                    family: "Web", protocol: "HTTP", packet_id: pkt.id, flow_id: fid,
+                    kind: "Content-Encoding",
+                    summary: "HTTP body encoding: $enc",
+                    rule_id: "", severity: "Info",
+                    span: pkt.payload_span,
+                })
+            } else if low.starts_with("location:") {
+                let loc = ln[9..ln.len()].trim()
+                out.push(DeepEvent {
+                    family: "Web", protocol: "HTTP", packet_id: pkt.id, flow_id: fid,
+                    kind: "HTTP Redirect",
+                    summary: "Redirect Location: $loc",
+                    rule_id: "", severity: "Info",
+                    span: pkt.payload_span,
+                })
+            }
+            if out.len() >= 256 { break }
+        }
+    }
+
+    // 2. HTTP/2 SETTINGS parameters, GOAWAY error codes, and HPACK static-table headers
+    for hf in http2_frames {
+        if out.len() >= 320 { break }
+        let bs = hf.span.start + 9
+        let be = hf.span.end
+        if bs > be || be > data.len() { continue }
+        if hf.type_code == 4u8 && (be - bs) >= 6 {
+            let off = bs
+            let cnt: u64 = 0
+            while off + 6 <= be && cnt < 6 {
+                let sid = read_u16_be(data, off)
+                let sval = read_u32_be(data, off + 2)
+                out.push(DeepEvent {
+                    family: "Web", protocol: "HTTP/2", packet_id: hf.packet_id, flow_id: hf.flow_id,
+                    kind: "H2 SETTINGS",
+                    summary: "${h2_setting_name(sid)} = $sval",
+                    rule_id: "", severity: "Info", span: ByteSpan { start: off, end: off + 6 },
+                })
+                off = off + 6
+                cnt = cnt + 1
+            }
+        } else if hf.type_code == 7u8 && (be - bs) >= 8 {
+            let last_sid = read_u32_be(data, bs) & 0x7fffffffu32
+            let err_code = read_u32_be(data, bs + 4)
+            let is_bad = err_code != 0u32
+            out.push(DeepEvent {
+                family: "Web", protocol: "HTTP/2", packet_id: hf.packet_id, flow_id: hf.flow_id,
+                kind: "H2 GOAWAY",
+                summary: "GOAWAY last_stream=$last_sid error=${h2_err_name(err_code)}",
+                rule_id: if is_bad { "RULE-HTTP2-GOAWAY-ERR" } else { "" },
+                severity: if is_bad { "Medium" } else { "Info" },
+                span: hf.span,
+            })
+        } else if hf.type_code == 1u8 && be > bs {
+            // Decode leading RFC 7541 indexed static-table entries (high bit 0x80)
+            let hp_cap = if be - bs < 12 { be - bs } else { 12 }
+            let decoded = ""
+            for i in 0..hp_cap {
+                let b = data[bs + i]
+                if (b & 0x80u8) != 0u8 {
+                    let h = hpack_static_lookup(b & 0x7fu8)
+                    if h.len() > 0 {
+                        if decoded.len() > 0 { decoded.push(", ") }
+                        decoded.push(h)
+                    }
+                } else {
+                    break
+                }
+            }
+            if decoded.len() > 0 {
+                out.push(DeepEvent {
+                    family: "Web", protocol: "HTTP/2", packet_id: hf.packet_id, flow_id: hf.flow_id,
+                    kind: "H2 HPACK",
+                    summary: "stream #${hf.stream_id}: $decoded",
+                    rule_id: "", severity: "Info", span: hf.span,
+                })
+            }
+        }
+    }
+
+    // 3. WebSocket fragmented continuation message reassembly summary
+    for ws in ws_sessions {
+        let frag_msgs: u64 = 0
+        let in_frag = false
+        for fr in ws.frames {
+            if !fr.fin && (fr.opcode == 1u8 || fr.opcode == 2u8) {
+                in_frag = true
+            } else if fr.opcode == 0u8 && fr.fin && in_frag {
+                frag_msgs = frag_msgs + 1
+                in_frag = false
+            }
+        }
+        if frag_msgs > 0 {
+            out.push(DeepEvent {
+                family: "Web", protocol: "WS", packet_id: ws.upgrade_req_packet_id, flow_id: ws.flow_id,
+                kind: "WS Fragmented Msg",
+                summary: "Reassembled $frag_msgs fragmented WebSocket message(s) across continuation frames.",
+                rule_id: "", severity: "Info", span: ByteSpan { start: 0, end: 0 },
+            })
+        }
+    }
+
+    out
+}

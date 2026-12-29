@@ -1,0 +1,111 @@
+namespace argus_core
+
+/// Deep Email & Cleartext Legacy analyzer (SMTP, IMAP, POP3, FTP):
+/// - Tracks STARTTLS/STLS upgrades per flow and flags mail sessions continuing without TLS
+/// - Parses SMTP commands/status codes, IMAP/POP3 responses, and FTP PASV/error codes
+/// - Strictly never logs or stores passwords or auth tokens
+pub fn analyze_email_legacy(
+    data: [u8],
+    packets: [PacketRecord],
+    packet_flow_ids: [u64],
+) -> Vec<DeepEvent> {
+    let out: Vec<DeepEvent> = []
+    let saw_starttls: Set<u64> = Set.new()
+    let flagged_no_tls: Set<u64> = Set.new()
+
+    for idx in 0..packets.len() {
+        if out.len() >= 256 { break }
+        let pkt = packets[idx]
+        if pkt.transport_proto != "TCP" || !pkt.has_payload_span || pkt.payload_span.end > data.len() {
+            continue
+        }
+        let s = pkt.payload_span.start
+        let e = pkt.payload_span.end
+        let plen = e - s
+        if plen < 4 { continue }
+        let cap = if plen < 256 { plen } else { 256 }
+        let txt = std.text.from_utf8_lossy(data[s..s + cap])
+        let first = txt.lines()[0].trim()
+        let up = first.replace("starttls", "STARTTLS").replace("stls", "STLS")
+        let fid = packet_flow_ids[idx]
+
+        // SMTP (25 / 587)
+        if pkt.src_port == 25u16 || pkt.dst_port == 25u16 || pkt.src_port == 587u16 || pkt.dst_port == 587u16 {
+            if up.starts_with("STARTTLS") {
+                saw_starttls.insert(fid)
+                out.push(DeepEvent {
+                    family: "Email/Legacy", protocol: "SMTP", packet_id: pkt.id, flow_id: fid,
+                    kind: "SMTP STARTTLS",
+                    summary: "Client requested STARTTLS upgrade on flow #$fid.",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            } else if first.starts_with("MAIL FROM:") || first.starts_with("AUTH ") {
+                if !saw_starttls.contains(fid) && !flagged_no_tls.contains(fid) {
+                    flagged_no_tls.insert(fid)
+                    out.push(DeepEvent {
+                        family: "Email/Legacy", protocol: "SMTP", packet_id: pkt.id, flow_id: fid,
+                        kind: "SMTP Without STARTTLS",
+                        summary: "SMTP transaction proceeded (${if first.starts_with("AUTH ") { "AUTH" } else { "MAIL FROM" }}) without prior STARTTLS.",
+                        rule_id: "RULE-SMTP-NO-STARTTLS", severity: "Medium", span: pkt.payload_span,
+                    })
+                }
+            } else if first.starts_with("5") || first.starts_with("4") {
+                out.push(DeepEvent {
+                    family: "Email/Legacy", protocol: "SMTP", packet_id: pkt.id, flow_id: fid,
+                    kind: "SMTP Error Reply",
+                    summary: "SMTP reply: $first",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            }
+        } else if pkt.src_port == 143u16 || pkt.dst_port == 143u16 {
+            // IMAP
+            if up.contains("STARTTLS") {
+                saw_starttls.insert(fid)
+                out.push(DeepEvent {
+                    family: "Email/Legacy", protocol: "IMAP", packet_id: pkt.id, flow_id: fid,
+                    kind: "IMAP STARTTLS",
+                    summary: "IMAP STARTTLS negotiation observed.",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            } else if up.contains(" LOGIN ") && !saw_starttls.contains(fid) {
+                out.push(DeepEvent {
+                    family: "Email/Legacy", protocol: "IMAP", packet_id: pkt.id, flow_id: fid,
+                    kind: "IMAP Cleartext LOGIN",
+                    summary: "IMAP LOGIN command observed without prior STARTTLS (credentials redacted).",
+                    rule_id: "RULE-CLEARTEXT-AUTH", severity: "High", span: pkt.payload_span,
+                })
+            }
+        } else if pkt.src_port == 110u16 || pkt.dst_port == 110u16 {
+            // POP3
+            if up.starts_with("STLS") {
+                saw_starttls.insert(fid)
+            } else if first.starts_with("-ERR") {
+                out.push(DeepEvent {
+                    family: "Email/Legacy", protocol: "POP3", packet_id: pkt.id, flow_id: fid,
+                    kind: "POP3 Error",
+                    summary: "POP3 error reply: $first",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            }
+        } else if pkt.src_port == 21u16 || pkt.dst_port == 21u16 {
+            // FTP
+            if first.starts_with("227 ") || first.starts_with("229 ") {
+                out.push(DeepEvent {
+                    family: "Email/Legacy", protocol: "FTP", packet_id: pkt.id, flow_id: fid,
+                    kind: "FTP Passive Mode",
+                    summary: "FTP passive data-channel reply: $first",
+                    rule_id: "", severity: "Info", span: pkt.payload_span,
+                })
+            } else if first.starts_with("530 ") || first.starts_with("550 ") {
+                out.push(DeepEvent {
+                    family: "Email/Legacy", protocol: "FTP", packet_id: pkt.id, flow_id: fid,
+                    kind: "FTP Error",
+                    summary: "FTP error reply: $first",
+                    rule_id: "RULE-FTP-ERROR", severity: "Medium", span: pkt.payload_span,
+                })
+            }
+        }
+    }
+
+    out
+}
