@@ -140,6 +140,8 @@ priv fn parse_dns_message(data: [u8], span: ByteSpan, is_tcp: bool) -> DnsHeader
     let rcode = rcode_name((flags & 0x000fu16).to_u8())
     let qdcount = read_u16_be(data, msg_start + 4)
     let ancount = read_u16_be(data, msg_start + 6)
+    let arcount = read_u16_be(data, msg_start + 10)
+    let edns_note = if arcount > 0u16 { "EDNS/OPT ar=$arcount" } else { "" }
 
     if qdcount == 0u16 {
         return DnsHeaderInfo {
@@ -168,7 +170,7 @@ priv fn parse_dns_message(data: [u8], span: ByteSpan, is_tcp: bool) -> DnsHeader
     DnsHeaderInfo {
         tx_id: tx_id, is_response: is_response, rcode: rcode,
         qdcount: qdcount, ancount: ancount, qname: qname, qtype: qt,
-        is_malformed: false, note: "",
+        is_malformed: false, note: edns_note,
     }
 }
 

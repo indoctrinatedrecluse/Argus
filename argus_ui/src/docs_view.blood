@@ -41,7 +41,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
     let st_code = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_cyan()), radius: 3.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font { size_pt: 10.5, tabular_digits: true } })
     let st_warn = v.style(ui.Style { bg: .Some(c_amber().with_alpha(0.14)), border: .Some(c_amber().with_alpha(0.6)), border_w: 1.0, color: .Some(c_amber()), radius: 4.0, pad: ui.Insets.xy(10.0, 5.0), font: ui.Font { size_pt: 11.0 } })
 
-    let vw = v.width()
+    let vw = logical_dim(s.dpi_scale, v.width())
     let nav_w = if vw >= 1120.0 { 220.0 } else if vw >= 900.0 { 180.0 } else { 150.0 }
     let narrow_nav = vw < 900.0
 
@@ -74,26 +74,26 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     }
                     .QuickStart => {
                         doc_heading("dq_h1", "Quick Start & Keyboard Shortcuts", st_h1, mut v)
-                        doc_para("dq_p1", "1. Open a capture via the top-bar 'Open...' button (Ctrl+O), the empty-state path input, or launch argus_ui.exe <path-to-capture.pcapng>.", st_body, mut v)
-                        doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, ARP, DNS, TLS, HTTP, WS, DHCP, QUIC), plain text, or structured display filters (e.g. tcp.port == 443 && syn, ip == 10.0.0.5 && len > 200, proto == quic, has_finding). Invalid display-filter syntax is reported inline in red and leaves the packet view unfiltered.", st_body, mut v)
-                        doc_para("dq_p3", "3. Click any packet row to inspect L2/L3/L4/Payload byte spans, TCP stream reassembly, and reconstructed DNS/TLS/HTTP/WebSocket/DHCP transactions. WebSocket frames are tagged with app_proto WS so the WS pill and filter isolate them.", st_body, mut v)
+                        doc_para("dq_p1", "1. Open a capture via the top-bar 'Open...' button (Ctrl+O), the empty-state path input, Recent Captures (last 8 stored locally in %APPDATA%\\Argus\\ui_prefs.json), or launch argus_ui.exe <path-to-capture.pcapng>.", st_body, mut v)
+                        doc_para("dq_p2", "2. Filter packets from the left sidebar using protocol pills (All, TCP, UDP, ARP, DNS, TLS, HTTP, WS, DHCP, QUIC), plain text, or structured display filters (e.g. tcp.port == 443 && syn, ip == 10.0.0.5 && len > 200, proto == quic, has_finding). Save custom filters with a label via '+' and remove them with '×' (persisted in ui_prefs.json). Invalid display-filter syntax is reported inline in red and leaves the packet view unfiltered.", st_body, mut v)
+                        doc_para("dq_p3", "3. Click any packet row to inspect L2/L3/L4/Payload byte spans, TCP stream reassembly, and reconstructed DNS/TLS/HTTP/WebSocket/DHCP transactions (with clickable DNS Q#/R# jump buttons). Use Copy (Hex / Stream / Finding MD) or Export to save the currently filtered packets as a classic .pcap file.", st_body, mut v)
                         doc_para("dq_p4", "4. Click any finding card on the right (or inside Diagnostics) to jump straight to its packet and highlight its exact Evidence byte span in red. Clicking a host label or service-map node applies a structured display filter (e.g. ip == ...), letting you return to the full list by clearing filters.", st_body, mut v)
                         doc_para("dq_p5", "5. Use 'Replay' in the top bar to step through the currently filtered packets at 250 ms intervals (stops at the end of the capture or filtered list), or export the full deterministic report from the Reports tab.", st_body, mut v)
                         doc_heading("dq_h2", "Keyboard Shortcuts", st_h2, mut v)
-                        doc_code("dq_k1", "Up / Down     Step previous / next visible packet\nPageUp / Dn   Scroll packet list by 10 rows\nEscape        Clear all active protocol/flow/text filters\nCtrl + O      Open Windows file picker for .pcap / .pcapng", st_code, mut v)
+                        doc_code("dq_k1", "Up / Down     Step previous / next visible packet\nPageUp / Dn   Scroll packet list by 10 rows\nEscape        Clear all active protocol/flow/text filters\nCtrl + F      Switch to Analysis & focus display filter\nCtrl + O      Open Windows file picker for .pcap / .pcapng", st_code, mut v)
                     }
                     .CaptureKeylog => {
                         doc_heading("dc_h1", "Live Capture & TLS Keylog Decryption", st_h1, mut v)
                         doc_heading("dc_h2a", "Built-in Windows pktmon (No Npcap Required)", st_h2, mut v)
                         doc_para("dc_p1", "• Open the Capture tab to check pktmon availability, Administrator elevation status, and current driver state.", st_body, mut v)
-                        doc_para("dc_p2", "• Live capture requires an elevated (Administrator) ARGUS process. Click 'Start pktmon' to record to %TEMP%\\argus_live.etl, then 'Stop & Load' to convert ETL -> PCAPNG and open it immediately.", st_body, mut v)
+                        doc_para("dc_p2", "• Live capture requires an elevated (Administrator) ARGUS process. When unelevated, click 'Relaunch as Admin' to trigger Windows UAC elevation directly. Click 'Start pktmon' to record to %TEMP%\\argus_live.etl, then 'Stop & Analyze' to convert ETL -> PCAPNG and open it immediately.", st_body, mut v)
                         doc_para("dc_p3", "• You can also convert an existing ETL file from the CLI with: argus.exe --etl2pcap in.etl out.pcapng.", st_body, mut v)
                         doc_heading("dc_h2b", "Optional Npcap Adapter Listing", st_h2, mut v)
                         doc_para("dc_p4", "If you install Npcap yourself, ARGUS dynamically loads wpcap.dll at runtime to list available network adapters. ARGUS does not bundle Npcap.", st_body, mut v)
                         doc_heading("dc_h2c", "SSLKEYLOGFILE Lab Decryption (Experimental)", st_h2, mut v)
                         v.text("dc_w1", "WARNING: TLS decryption uses Blood's experimental, unaudited std.crypto primitives. Use strictly for lab/forensic inspection with keylogs you control.", st_warn)
                         doc_para("dc_p5", "• Provide a path to an NSS SSLKEYLOGFILE in the Capture tab and click 'Apply Keylog'.", st_body, mut v)
-                        doc_para("dc_p6", "• Supports TLS 1.3 handshake and application traffic secrets (AES-128-GCM-SHA256, AES-256-GCM-SHA384, ChaCha20-Poly1305-SHA256) with independent key epochs, plus TLS 1.2 CLIENT_RANDOM (RFC 5246 HMAC-SHA256/384 PRF + AES-128/256-GCM). Reassembles sequence-ordered, retransmission-deduplicated TCP streams (bounded 256 KiB/dir, 32 OOO segments), decrypts coalesced records per segment, and exposes encrypted handshake, certificate, alert, and application payloads.", st_body, mut v)
+                        doc_para("dc_p6", "• Supports TLS 1.3 handshake and application traffic secrets (AES-128-GCM-SHA256, AES-256-GCM-SHA384, ChaCha20-Poly1305-SHA256) with KeyUpdate epochs CLIENT/SERVER_TRAFFIC_SECRET_0..3, plus TLS 1.2 CLIENT_RANDOM (RFC 5246 HMAC-SHA256/384 PRF + AES-128/256-GCM). Reassembles sequence-ordered, retransmission-deduplicated TCP streams (bounded 256 KiB/dir, 32 OOO segments), decrypts coalesced records per segment, and exposes encrypted handshake, certificate, alert, and application payloads.", st_body, mut v)
                         doc_para("dc_p7", "• Decrypted plaintext previews appear under Inspector -> Reconstructed as [TLS-DEC ...]. CoverageGaps count unique decrypted packet IDs so coalesced records cannot mask undecryptable packets.", st_body, mut v)
                     }
                     .AnalysisViews => {
@@ -106,7 +106,8 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_para("da_p5", "• Diagnostics: ReplayManifest (FNV-1a64 fingerprint, keylog status, CoverageGaps, crypto disclaimer), a severity-overview card with High/Medium/Low chips and stacked bar, CausalChains (steps, support level, alternative explanations), and full EvidenceRef jump rows; all jump targets and cards wrap cleanly at narrow widths.", st_body, mut v)
                         doc_para("da_p6", "• Diff: Load a comparison capture (B) against the active baseline (A) to inspect host changes, rule deltas, TLS changes, and DNS latency shifts.", st_body, mut v)
                         doc_para("da_p7", "• Reports: Preview and export the complete deterministic JSON report (never contains API keys) inside a bordered code panel, with a responsive header and status line that wrap cleanly on narrow windows.", st_body, mut v)
-                        doc_para("da_p8", "• Capture: Scrollable responsive layout keeps the offline loader, loaded-capture metadata, pktmon live-capture controls, and Npcap adapter list reachable at any window height or width.", st_body, mut v)
+                        doc_para("da_p8", "• Capture: Scrollable responsive layout keeps the offline loader, Recent Captures, loaded-capture metadata, pktmon live-capture controls (with UAC 'Relaunch as Admin'), and Npcap adapter list reachable at any window height or width.", st_body, mut v)
+                        doc_para("da_p9", "• Linktypes & Protocol Depth: Supports Ethernet (incl. QinQ 802.1Q/802.1ad up to 2 VLAN tags), BSD Loopback (0), Raw IP (101), Linux SLL (113), and Linux SLL2 (276); ICMPv6 Neighbor Discovery labels (RS/RA/NS/NA/Redirect); bounded IPv4/IPv6 fragment reassembly (64 groups × 64 frags); DNS-over-TCP + EDNS0 OPT detection; HTTP/2 connection preface (PRI * HTTP/2.0) & HTTP/1.x Transfer-Encoding: chunked flag; and coalesced multi-frame WebSocket decoding (up to 16 frames/packet). All tabs apply consistent DPI scaling.", st_body, mut v)
                     }
                     .RulesRef => {
                         doc_heading("dr_h1", "Deterministic Diagnostic Rules (12 Families)", st_h1, mut v)
@@ -126,7 +127,7 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                     }
                     .AiByok => {
                         doc_heading("dai_h1", "AI Analyze (Option A — In-App BYOK)", st_h1, mut v)
-                        doc_para("dai_p1", "ARGUS builds a compact, citation-ready Markdown Evidence Bundle from the deterministic report and sends it to your chosen OpenAI-compatible provider on a background worker thread so the UI stays responsive.", st_body, mut v)
+                        doc_para("dai_p1", "ARGUS builds a compact, severity/latency-ranked Markdown Evidence Bundle (~12 KiB budget: High findings, top anomalous flows, worst DNS spikes first) from the deterministic report and sends it to your chosen OpenAI-compatible provider on a background worker thread so the UI stays responsive. Toggle 'Preview Payload' to inspect the exact outbound redacted bundle before dispatch.", st_body, mut v)
                         doc_heading("dai_h2a", "Supported Providers & Defaults", st_h2, mut v)
                         doc_code("dai_c1", "OpenAI        https://api.openai.com/v1/chat/completions            (gpt-4o-mini, OPENAI_API_KEY)\nOpenRouter    https://openrouter.ai/api/v1/chat/completions       (openai/gpt-4o-mini, OPENROUTER_API_KEY)\nDeepSeek      https://api.deepseek.com/chat/completions           (deepseek-chat, DEEPSEEK_API_KEY)\nGemini        https://generativelanguage.googleapis.com/v1beta/openai/chat/completions (gemini-2.5-flash, GEMINI_API_KEY)\nOllama Local  http://localhost:11434/v1/chat/completions          (llama3.2, key optional)", st_code, mut v)
                         doc_heading("dai_h2b", "Security & Privacy", st_h2, mut v)
@@ -137,16 +138,20 @@ pub fn draw_docs_tab(s: AppState, mut v: ui.View<Msg>) {
                         doc_heading("dai_h2c", "Streaming, Citations & Per-Capture History", st_h2, mut v)
                         doc_para("dai_b1", "• Explain Capture, Explain Finding, and Ask AI run on a background Win32 worker thread with live SSE token streaming (toggle 'Stream: ON/OFF'). Use 'Cancel' to discard an in-flight call immediately.", st_body, mut v)
                         doc_para("dai_b2", "• All prompts request standard Markdown. Cited 'pkt #N', 'flow #N', and 'RULE-...' tokens render as clickable jump buttons that open Analysis and highlight exact packet/evidence spans.", st_body, mut v)
-                        doc_para("dai_b3", "• Completed responses are saved per capture FNV-1a64 fingerprint in %APPDATA%\\Argus\\ai_history\\<fp>.json (max 20 entries, zero API keys stored) and reload automatically when reopening the capture.", st_body, mut v)
+                        doc_para("dai_b3", "• Completed responses are saved per capture FNV-1a64 fingerprint in %APPDATA%\\Argus\\ai_history\\<fp>.json (max 20 entries, zero API keys stored), reload automatically as a scrollable multi-turn chat thread with clickable citations, and preserve the latest live streaming turn below.", st_body, mut v)
                         doc_para("dai_b4", "• AI Analyze and Setup are responsive: provider/toggle/action controls wrap into additional rows on narrow windows, recent history entries stack vertically, and provider cards switch Endpoint/Model fields to stacked rows when space is tight.", st_body, mut v)
                     }
                     .CliMcp => {
                         doc_heading("dm_h1", "Headless CLI & MCP Server (Option C)", st_h1, mut v)
                         doc_code("dm_c1", "argus [--keylog <sslkeylog.txt>] <capture.pcap|pcapng>  Analyze & emit JSON\nargus --diff <baseline.pcap|ng> <compare.pcap|ng>       Diff two captures\nargus --mcp                                             Stdio JSON-RPC 2.0 MCP server\nargus --devices                                         List optional Npcap devices\nargus --pktmon-status                                   Show Windows pktmon status\nargus --etl2pcap <in.etl> <out.pcapng>                  Convert ETL trace to PCAPNG\nargus --version                                         Print version", st_code, mut v)
-                        doc_heading("dm_h2a", "MCP Tools (stdio JSON-RPC 2.0)", st_h2, mut v)
+                        doc_heading("dm_h2a", "MCP Tools (stdio JSON-RPC 2.0 — 9 tools)", st_h2, mut v)
                         doc_para("dm_t1", "• argus_analyze_capture(path, keylog_path?) — full deterministic JSON report", st_body, mut v)
-                        doc_para("dm_t2", "• argus_summarize_evidence(path, redact?) — compact Markdown Evidence Bundle", st_body, mut v)
+                        doc_para("dm_t2", "• argus_summarize_evidence(path, redact?) — budgeted (~12 KiB) Markdown Evidence Bundle", st_body, mut v)
                         doc_para("dm_t3", "• argus_diff_captures(baseline_path, compare_path) — host/rule/TLS/DNS diff JSON", st_body, mut v)
+                        doc_para("dm_t6", "• argus_filter_packets(path, filter, limit?, offset?) — display-filter query with pagination", st_body, mut v)
+                        doc_para("dm_t7", "• argus_get_packet(path, packet_id) — single decoded packet record and byte spans", st_body, mut v)
+                        doc_para("dm_t8", "• argus_follow_stream(path, flow_id) — reassembled TCP stream summary and previews", st_body, mut v)
+                        doc_para("dm_t9", "• argus_explain_finding(path, rule_id) — findings matching a rule ID with EvidenceRefs", st_body, mut v)
                         doc_para("dm_t4", "• argus_list_devices() — optional Npcap adapter inventory", st_body, mut v)
                         doc_para("dm_t5", "• argus_pktmon_status() — pktmon availability, elevation, and driver state", st_body, mut v)
                         doc_heading("dm_h2b", "Sample MCP Client Configuration", st_h2, mut v)

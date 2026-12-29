@@ -1,0 +1,56 @@
+namespace argus_core
+
+priv fn exp_push_u16_le(mut buf: Vec<u8>, v: u16) {
+    buf.push((v & 0xffu16).to_u8())
+    buf.push(((v >> 8) & 0xffu16).to_u8())
+}
+
+priv fn exp_push_u32_le(mut buf: Vec<u8>, v: u32) {
+    buf.push((v & 0xffu32).to_u8())
+    buf.push(((v >> 8) & 0xffu32).to_u8())
+    buf.push(((v >> 16) & 0xffu32).to_u8())
+    buf.push(((v >> 24) & 0xffu32).to_u8())
+}
+
+/// Export a filtered subset of packets from an already-loaded capture as a valid classic PCAP LE file.
+/// Preserves exact original timestamps, linktype, origlen, and wire bytes.
+pub fn export_filtered_pcap(
+    capture_bytes: [u8],
+    packets: [PacketRecord],
+    selected_indices: [u64],
+    linktype: u32,
+) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let lt = if linktype > 0u32 { linktype } else { 1u32 }
+    // Classic PCAP LE global header (24 bytes, microsecond resolution)
+    exp_push_u32_le(mut out, 0xa1b2c3d4u32)
+    exp_push_u16_le(mut out, 2u16)
+    exp_push_u16_le(mut out, 4u16)
+    exp_push_u32_le(mut out, 0u32)
+    exp_push_u32_le(mut out, 0u32)
+    exp_push_u32_le(mut out, 65535u32)
+    exp_push_u32_le(mut out, lt)
+
+    for idx in selected_indices {
+        if idx >= packets.len() {
+            continue
+        }
+        let p = packets[idx]
+        let s = p.data_span.start
+        let e = p.data_span.end
+        if e <= s || e > capture_bytes.len() {
+            continue
+        }
+        let caplen = (e - s).to_u32()
+        let ts_sec = (p.ts_ns / 1000000000).to_u32()
+        let ts_usec = ((p.ts_ns % 1000000000) / 1000).to_u32()
+        exp_push_u32_le(mut out, ts_sec)
+        exp_push_u32_le(mut out, ts_usec)
+        exp_push_u32_le(mut out, caplen)
+        exp_push_u32_le(mut out, p.origlen)
+        for bi in s..e {
+            out.push(capture_bytes[bi])
+        }
+    }
+    out
+}

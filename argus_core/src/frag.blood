@@ -1,0 +1,132 @@
+namespace argus_core
+
+/// Summary of an IPv4/IPv6 fragmented datagram reassembly attempt (bounded, pure `caps: []`).
+@derive(Eq, std.Json)
+pub struct ReassembledDatagram {
+    pub net_proto: str
+    pub src_ip: str
+    pub dst_ip: str
+    pub ip_id: u16
+    pub fragment_count: u64
+    pub total_bytes: u64
+    pub complete: bool
+    pub has_overlap: bool
+    pub first_packet_id: u64
+    pub last_packet_id: u64
+}
+
+priv struct FragGroup {
+    net_proto: str
+    src_ip: str
+    dst_ip: str
+    ip_id: u16
+    ranges: Vec<(u64, u64)>
+    saw_end: bool
+    expected_total: u64
+    fragment_count: u64
+    has_overlap: bool
+    first_packet_id: u64
+    last_packet_id: u64
+}
+
+priv fn ranges_covered_bytes(ranges: [(u64, u64)], target_end: u64) -> (bool, u64) {
+    if ranges.len() == 0 {
+        return (false, 0)
+    }
+    let sorted: Vec<(u64, u64)> = []
+    for r in ranges {
+        sorted.push(r)
+    }
+    for i in 1..sorted.len() {
+        let j = i
+        while j > 0 && sorted[j].0 < sorted[j - 1].0 {
+            let tmp = sorted[j - 1]
+            sorted[j - 1] = sorted[j]
+            sorted[j] = tmp
+            j = j - 1
+        }
+    }
+    if sorted[0].0 != 0 {
+        return (false, sorted[sorted.len() - 1].1)
+    }
+    let cur_end = sorted[0].1
+    for i in 1..sorted.len() {
+        if sorted[i].0 > cur_end {
+            return (false, cur_end)
+        }
+        if sorted[i].1 > cur_end {
+            cur_end = sorted[i].1
+        }
+    }
+    (target_end > 0 && cur_end >= target_end, cur_end)
+}
+
+/// Group IPv4/IPv6 fragments and determine completeness & overlaps (bounded to 64 groups).
+pub fn reassemble_ip_fragments(packets: [PacketRecord]) -> Vec<ReassembledDatagram> {
+    let max_groups: u64 = 64
+    let max_frags_per_group: u64 = 64
+    let key_to_idx: Map<str, u64> = Map.new()
+    let groups: Vec<FragGroup> = []
+
+    for p in packets {
+        if (p.net_proto != "IPv4" && p.net_proto != "IPv6") || !p.is_fragment {
+            continue
+        }
+        let key = "${p.net_proto}|${p.src_ip}|${p.dst_ip}|${p.ip_id}"
+        let r_start = p.ip_frag_offset.to_u64()
+        let r_end = r_start + p.payload_len
+        if key_to_idx.lookup(key.clone()) is .Some(gidx) {
+            if groups[gidx].ranges.len() < max_frags_per_group {
+                for prev in groups[gidx].ranges {
+                    if r_start < prev.1 && r_end > prev.0 {
+                        groups[gidx].has_overlap = true
+                    }
+                }
+                groups[gidx].ranges.push((r_start, r_end))
+            }
+            groups[gidx].fragment_count = groups[gidx].fragment_count + 1
+            groups[gidx].last_packet_id = p.id
+            if !p.ip_more_fragments {
+                groups[gidx].saw_end = true
+                if r_end > groups[gidx].expected_total {
+                    groups[gidx].expected_total = r_end
+                }
+            }
+        } else if groups.len() < max_groups {
+            let gidx = groups.len()
+            key_to_idx.insert(key, gidx)
+            groups.push(FragGroup {
+                net_proto: p.net_proto.clone(),
+                src_ip: p.src_ip.clone(),
+                dst_ip: p.dst_ip.clone(),
+                ip_id: p.ip_id,
+                ranges: [(r_start, r_end)],
+                saw_end: !p.ip_more_fragments,
+                expected_total: if !p.ip_more_fragments { r_end } else { 0 },
+                fragment_count: 1,
+                has_overlap: false,
+                first_packet_id: p.id,
+                last_packet_id: p.id,
+            })
+        }
+    }
+
+    let out: Vec<ReassembledDatagram> = []
+    for g in groups {
+        let (contig, covered) = ranges_covered_bytes(g.ranges, g.expected_total)
+        let complete = g.saw_end && contig
+        out.push(ReassembledDatagram {
+            net_proto: g.net_proto.clone(),
+            src_ip: g.src_ip.clone(),
+            dst_ip: g.dst_ip.clone(),
+            ip_id: g.ip_id,
+            fragment_count: g.fragment_count,
+            total_bytes: if complete { g.expected_total } else { covered },
+            complete: complete,
+            has_overlap: g.has_overlap,
+            first_packet_id: g.first_packet_id,
+            last_packet_id: g.last_packet_id,
+        })
+    }
+    out
+}

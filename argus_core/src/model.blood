@@ -213,6 +213,7 @@ pub struct HttpTransaction {
     pub latency_us: u64
     pub latency_known: bool
     pub has_cl_te_conflict: bool
+    pub is_chunked: bool = false
 }
 
 /// Correlated DHCP transaction (UDP 67/68).
@@ -325,6 +326,7 @@ pub struct AnalysisReport {
     pub ws_sessions: Vec<WsSession>
     pub dhcp_transactions: Vec<DhcpTransaction>
     pub quic_packets: Vec<QuicPacketRecord> = []
+    pub reassembled_fragments: Vec<ReassembledDatagram> = []
     pub tcp_streams: Vec<TcpStreamSummary>
     pub findings: Vec<Finding>
     pub causal_chains: Vec<CausalChain>

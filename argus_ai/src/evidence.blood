@@ -26,10 +26,27 @@ priv fn register_ip(mut ip_map: Map<str, str>, ip: str) -> str {
     alias
 }
 
+priv fn finding_sev_rank(sev: str) -> u8 {
+    if sev == "High" { 3u8 } else if sev == "Medium" { 2u8 } else { 1u8 }
+}
+
+priv fn push_budgeted(mut out: str, chunk: str, max_bytes: u64, mut omitted: u64) -> bool {
+    if out.len() + chunk.len() <= max_bytes {
+        out.push(chunk)
+        true
+    } else {
+        omitted = omitted + 1
+        false
+    }
+}
+
 /// Build a compact, deterministic, citation-ready Evidence Bundle for LLMs or MCP clients.
+/// Uses a ~12 KiB budget ranked by anomaly severity & latency spikes rather than blind truncation.
 /// When `redact` is true, real IP addresses are replaced with stable aliases (`HOST-1`, `HOST-2`, ...)
 /// and plaintext previews (HTTP/TLS-decrypted/WebSocket/TCP) are withheld.
 pub fn build_evidence_bundle(report: argus_core.AnalysisReport, redact: bool) -> str {
+    let max_bytes: u64 = 12288
+    let omitted: u64 = 0
     let ip_map: Map<str, str> = Map.new()
     let hosts = argus_core.compute_host_stats(report)
     if redact {
@@ -51,78 +68,153 @@ pub fn build_evidence_bundle(report: argus_core.AnalysisReport, redact: bool) ->
     if report.manifest.coverage_gaps.len() > 0 {
         out.push("\n## Coverage Gaps (UNOBSERVABLE — do NOT guess)\n")
         for g in report.manifest.coverage_gaps {
-            out.push("- $g\n")
+            let _ = push_budgeted(mut out, "- $g\n", max_bytes, mut omitted)
         }
     }
 
-    out.push("\n## Findings (${report.findings.len()})\n")
-    let f_cap = if report.findings.len() < 40 { report.findings.len() } else { 40 }
-    for fi in 0..f_cap {
-        let f = report.findings[fi]
+    // Rank findings by severity descending (High -> Medium -> Low), preserving deterministic order within tier.
+    let f_order: Vec<u64> = []
+    for fi in 0..report.findings.len() { f_order.push(fi) }
+    for i in 1..f_order.len() {
+        let j = i
+        while j > 0 && finding_sev_rank(report.findings[f_order[j]].severity) > finding_sev_rank(report.findings[f_order[j - 1]].severity) {
+            let tmp = f_order[j - 1]
+            f_order[j - 1] = f_order[j]
+            f_order[j] = tmp
+            j = j - 1
+        }
+    }
+
+    out.push("\n## Findings (${report.findings.len()}, ranked by severity)\n")
+    let f_cap = if f_order.len() < 50 { f_order.len() } else { 50 }
+    for k in 0..f_cap {
+        let f = report.findings[f_order[k]]
         let sum = redact_text_if(f.summary, redact, ip_map)
-        out.push("- **${f.severity} ${f.rule_id}** (flow #${f.flow_id}): $sum | Limitation: ${f.limitation}")
+        let line = "- **${f.severity} ${f.rule_id}** (flow #${f.flow_id}): $sum | Limitation: ${f.limitation}"
         if f.evidence.len() > 0 {
-            out.push(" | Evidence:")
+            line.push(" | Evidence:")
             let e_cap = if f.evidence.len() < 6 { f.evidence.len() } else { 6 }
             for ei in 0..e_cap {
                 let ev = f.evidence[ei]
-                out.push(" pkt #${ev.packet_id}[${ev.field_path}]")
+                line.push(" pkt #${ev.packet_id}[${ev.field_path}]")
             }
         }
-        out.push("\n")
+        line.push("\n")
+        let _ = push_budgeted(mut out, line, max_bytes, mut omitted)
+    }
+
+    // Highlight top anomalous flows (retrans/dup-ACK/RST)
+    let fl_order: Vec<u64> = []
+    for fi in 0..report.flows.len() {
+        let fl = report.flows[fi]
+        if fl.retransmissions > 0 || fl.dup_acks > 0 || fl.rst_count > 0 || (fl.protocol == "TCP" && fl.syn_count > 0 && fl.syn_ack_count == 0) {
+            fl_order.push(fi)
+        }
+    }
+    if fl_order.len() > 0 {
+        for i in 1..fl_order.len() {
+            let j = i
+            while j > 0 {
+                let a = report.flows[fl_order[j]]
+                let b = report.flows[fl_order[j - 1]]
+                let sa = a.retransmissions * 3 + a.dup_acks * 2 + a.rst_count * 4
+                let sb = b.retransmissions * 3 + b.dup_acks * 2 + b.rst_count * 4
+                if sa <= sb { break }
+                let tmp = fl_order[j - 1]
+                fl_order[j - 1] = fl_order[j]
+                fl_order[j] = tmp
+                j = j - 1
+            }
+        }
+        let _ = push_budgeted(mut out, "\n## Top Anomalous Flows (${fl_order.len()})\n", max_bytes, mut omitted)
+        let fl_cap = if fl_order.len() < 12 { fl_order.len() } else { 12 }
+        for k in 0..fl_cap {
+            let fl = report.flows[fl_order[k]]
+            let ea = redact_text_if(fl.endpoint_a, redact, ip_map)
+            let eb = redact_text_if(fl.endpoint_b, redact, ip_map)
+            let line = "- flow #${fl.id} ${fl.protocol} $ea <-> $eb: pkts=${fl.packets} bytes=${fl.bytes} retrans=${fl.retransmissions} dup_ack=${fl.dup_acks} rst=${fl.rst_count}\n"
+            let _ = push_budgeted(mut out, line, max_bytes, mut omitted)
+        }
     }
 
     if report.causal_chains.len() > 0 {
-        out.push("\n## Candidate Causal Chains (${report.causal_chains.len()})\n")
+        let _ = push_budgeted(mut out, "\n## Candidate Causal Chains (${report.causal_chains.len()})\n", max_bytes, mut omitted)
         for ch in report.causal_chains {
             let sum = redact_text_if(ch.summary, redact, ip_map)
-            out.push("- **${ch.chain_id}** [${ch.support_level}]: $sum\n")
+            let block = "- **${ch.chain_id}** [${ch.support_level}]: $sum\n"
             for st in ch.steps {
                 let obs = redact_text_if(st.observation, redact, ip_map)
-                out.push("  ${st.order}. [${st.layer}] pkt #${st.packet_id}: $obs\n")
+                block.push("  ${st.order}. [${st.layer}] pkt #${st.packet_id}: $obs\n")
             }
             for alt in ch.alternative_explanations {
-                out.push("  - Alt: $alt\n")
+                block.push("  - Alt: $alt\n")
             }
+            let _ = push_budgeted(mut out, block, max_bytes, mut omitted)
         }
     }
 
+    // Rank DNS transactions by latency descending (slowest spikes & errors first)
     if report.dns_transactions.len() > 0 {
-        out.push("\n## DNS Transactions (${report.dns_transactions.len()})\n")
-        let d_cap = if report.dns_transactions.len() < 20 { report.dns_transactions.len() } else { 20 }
-        for i in 0..d_cap {
-            let tx = report.dns_transactions[i]
+        let d_order: Vec<u64> = []
+        for i in 0..report.dns_transactions.len() { d_order.push(i) }
+        for i in 1..d_order.len() {
+            let j = i
+            while j > 0 {
+                let a = report.dns_transactions[d_order[j]]
+                let b = report.dns_transactions[d_order[j - 1]]
+                let sa = if !a.has_response || a.rcode != "NOERROR" { a.latency_us + 10000000 } else { a.latency_us }
+                let sb = if !b.has_response || b.rcode != "NOERROR" { b.latency_us + 10000000 } else { b.latency_us }
+                if sa <= sb { break }
+                let tmp = d_order[j - 1]
+                d_order[j - 1] = d_order[j]
+                d_order[j] = tmp
+                j = j - 1
+            }
+        }
+        let _ = push_budgeted(mut out, "\n## DNS Transactions (${report.dns_transactions.len()}, errors & slowest first)\n", max_bytes, mut omitted)
+        let d_cap = if d_order.len() < 20 { d_order.len() } else { 20 }
+        for k in 0..d_cap {
+            let tx = report.dns_transactions[d_order[k]]
             let qn = if redact { "<redacted-domain>" } else { tx.qname.clone() }
             let lat = if tx.latency_known { "${tx.latency_us / 1000}ms" } else { "n/a" }
-            out.push("- tx ${tx.tx_id}: $qn (${tx.qtype}) -> ${tx.rcode} latency=$lat q=#${tx.query_packet_id} r=#${tx.response_packet_id}\n")
+            let line = "- tx ${tx.tx_id}: $qn (${tx.qtype}) -> ${tx.rcode} latency=$lat q=#${tx.query_packet_id} r=#${tx.response_packet_id}\n"
+            let _ = push_budgeted(mut out, line, max_bytes, mut omitted)
         }
     }
 
     if report.tls_sessions.len() > 0 {
-        out.push("\n## TLS Sessions (${report.tls_sessions.len()})\n")
+        let _ = push_budgeted(mut out, "\n## TLS Sessions (${report.tls_sessions.len()})\n", max_bytes, mut omitted)
         let t_cap = if report.tls_sessions.len() < 20 { report.tls_sessions.len() } else { 20 }
         for i in 0..t_cap {
             let ts = report.tls_sessions[i]
             let sni = if redact { "<redacted-sni>" } else { ts.sni.clone() }
-            out.push("- flow #${ts.flow_id}: SNI='$sni' offered=${ts.client_max_version} neg=${ts.negotiated_version} cipher=${ts.cipher_suite} alpn=${ts.server_alpn} alert=${ts.last_alert_level}:${ts.last_alert_desc}\n")
+            let line = "- flow #${ts.flow_id}: SNI='$sni' offered=${ts.client_max_version} neg=${ts.negotiated_version} cipher=${ts.cipher_suite} alpn=${ts.server_alpn} alert=${ts.last_alert_level}:${ts.last_alert_desc}\n"
+            let _ = push_budgeted(mut out, line, max_bytes, mut omitted)
         }
     }
 
     if report.http_transactions.len() > 0 {
-        out.push("\n## HTTP/1.x Transactions (${report.http_transactions.len()})\n")
+        let _ = push_budgeted(mut out, "\n## HTTP/1.x Transactions (${report.http_transactions.len()})\n", max_bytes, mut omitted)
         let h_cap = if report.http_transactions.len() < 20 { report.http_transactions.len() } else { 20 }
         for i in 0..h_cap {
             let ht = report.http_transactions[i]
             let tgt = if redact { "<redacted-path>" } else { ht.target.clone() }
-            out.push("- flow #${ht.flow_id}: ${ht.method} $tgt -> ${ht.status_code} ${ht.reason} cl_te_conflict=${ht.has_cl_te_conflict} req=#${ht.req_packet_id} resp=#${ht.resp_packet_id}\n")
+            let chunk_s = if ht.is_chunked { " chunked=true" } else { "" }
+            let line = "- flow #${ht.flow_id}: ${ht.method} $tgt -> ${ht.status_code} ${ht.reason} cl_te_conflict=${ht.has_cl_te_conflict}$chunk_s req=#${ht.req_packet_id} resp=#${ht.resp_packet_id}\n"
+            let _ = push_budgeted(mut out, line, max_bytes, mut omitted)
         }
     }
 
     if report.ws_sessions.len() > 0 {
-        out.push("\n## WebSocket Sessions (${report.ws_sessions.len()})\n")
+        let _ = push_budgeted(mut out, "\n## WebSocket Sessions (${report.ws_sessions.len()})\n", max_bytes, mut omitted)
         for ws in report.ws_sessions {
-            out.push("- flow #${ws.flow_id}: frames=${ws.total_frames} unmasked_cli=${ws.unmasked_client_frames} close=${ws.last_close_code}\n")
+            let line = "- flow #${ws.flow_id}: frames=${ws.total_frames} unmasked_cli=${ws.unmasked_client_frames} close=${ws.last_close_code}\n"
+            let _ = push_budgeted(mut out, line, max_bytes, mut omitted)
         }
+    }
+
+    if omitted > 0 {
+        out.push("\n> _Budget note: $omitted lower-priority item(s) omitted to stay within the ~12 KiB prompt budget. Use targeted MCP tools (`argus_filter_packets`, `argus_get_packet`, `argus_follow_stream`, `argus_explain_finding`) to inspect omitted details._\n")
     }
 
     out

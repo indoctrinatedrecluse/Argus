@@ -9,6 +9,9 @@ Package {
             "argus_pcap_open_live_smoke",
             "argus_open_file_dialog",
             "argus_save_file_dialog",
+            "argus_save_pcap_dialog",
+            "argus_copy_clipboard",
+            "argus_relaunch_elevated",
             "argus_system_dpi",
             "argus_is_elevated",
             "argus_pktmon_available",
@@ -19,7 +22,7 @@ Package {
         ]
         windows: Link {
             c_sources: ["native/argus_pcap_shim.c"]
-            libs: ["comdlg32", "user32", "advapi32"]
+            libs: ["comdlg32", "user32", "advapi32", "shell32"]
         }
         linux: Link {
             c_sources: ["native/argus_pcap_shim.c"]

@@ -7,6 +7,9 @@ extern service NativePcap {
     fn open_live_smoke(@ptr dev: [u8], dev_len: u64, snaplen: i32, timeout_ms: i32) -> i32 = "argus_pcap_open_live_smoke"
     fn open_file_dialog(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_open_file_dialog"
     fn save_file_dialog(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_save_file_dialog"
+    fn save_pcap_dialog(@ptr mut buf: [u8], cap: u64) -> i64 = "argus_save_pcap_dialog"
+    fn copy_clipboard(@ptr text: [u8], len: u64) -> i32 = "argus_copy_clipboard"
+    fn relaunch_elevated() -> i32 = "argus_relaunch_elevated"
     fn system_dpi() -> i32 = "argus_system_dpi"
     fn is_elevated() -> i32 = "argus_is_elevated"
     fn pktmon_available() -> i32 = "argus_pktmon_available"
@@ -156,4 +159,28 @@ pub fn pick_save_report_file() -> Option<str> needs { NativePcap } {
     let len = n.to_u64()
     let clamped = if len < 8192 { len } else { 8192 }
     .Some(std.text.from_utf8_lossy(buf[0..clamped]))
+}
+
+/// Open a native OS save picker for exporting a filtered `.pcap` capture. Returns `.None` if cancelled.
+pub fn pick_save_pcap_file() -> Option<str> needs { NativePcap } {
+    let buf: Vec<u8> = Vec.filled(8192, 0u8)
+    let n = NativePcap.save_pcap_dialog(mut buf.items.slice_mut(0, 8192), 8192)
+    if n <= 0 {
+        return .None
+    }
+    let len = n.to_u64()
+    let clamped = if len < 8192 { len } else { 8192 }
+    .Some(std.text.from_utf8_lossy(buf[0..clamped]))
+}
+
+/// Copy UTF-8 text to the OS clipboard via Win32 `CF_UNICODETEXT`. Returns `true` on success.
+pub fn copy_to_clipboard(text: str) -> bool needs { NativePcap } {
+    let raw = std.bytes.of_str(text)
+    NativePcap.copy_clipboard(raw, raw.len()) == 0i32
+}
+
+/// Prompt Windows UAC to relaunch the current executable elevated as Administrator.
+/// Returns `0` when the elevated instance was launched, negative on cancel/failure.
+pub fn relaunch_as_admin() -> i32 needs { NativePcap } {
+    NativePcap.relaunch_elevated()
 }

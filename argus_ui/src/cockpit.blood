@@ -59,41 +59,41 @@ priv fn compute_cockpit_layout(vw: f32, vh: f32) -> CockpitLayout {
         inner_cw
     }
 
-    let main_h = if vh - 92.0 > 240.0 { vh - 92.0 } else { 240.0 }
+    let main_h = if vh - 108.0 > 240.0 { vh - 108.0 } else { 240.0 }
     let topo_h = if main_h >= 740.0 {
         200.0
     } else if main_h >= 540.0 {
-        182.0
+        176.0
     } else if main_h >= 430.0 {
-        156.0
+        150.0
     } else {
-        126.0
+        122.0
     }
-    let graph_h = if topo_h - 48.0 > 76.0 { topo_h - 48.0 } else { 76.0 }
+    let graph_h = if topo_h - 48.0 > 74.0 { topo_h - 48.0 } else { 74.0 }
     let tl_h = if main_h >= 740.0 {
-        110.0
+        106.0
     } else if main_h >= 540.0 {
-        88.0
+        84.0
     } else if main_h >= 430.0 {
-        76.0
+        72.0
     } else {
-        64.0
+        60.0
     }
     let tl_w = if center_w - 12.0 > 200.0 { center_w - 12.0 } else { 200.0 }
-    let bot_raw = main_h - topo_h - tl_h - 10.0
+    let bot_raw = main_h - topo_h - tl_h - 14.0
     let bot_h = if bot_raw > 96.0 { bot_raw } else { 96.0 }
-    let rows_raw = if bot_h > 46.0 { ((bot_h - 46.0) / 18.5).to_u64() } else { 3 }
+    let rows_raw = if bot_h > 48.0 { ((bot_h - 48.0) / 18.5).to_u64() } else { 3 }
     let rows_per_page = if rows_raw >= 3 { rows_raw } else { 3 }
     let det_h = if bot_h >= 430.0 {
-        132.0
+        130.0
     } else if bot_h >= 330.0 {
-        112.0
+        108.0
     } else if bot_h >= 240.0 {
-        106.0
+        98.0
     } else if bot_h >= 190.0 {
-        88.0
+        84.0
     } else {
-        52.0
+        50.0
     }
     let list_w0 = if center_w >= 900.0 {
         center_w * 0.40
@@ -193,19 +193,26 @@ priv fn draw_sidebar(s: AppState, lay: CockpitLayout, mut v: ui.View<Msg>) {
             }
         }
 
-        v.text("flt_hdr", "FILTERS", st_muted)
+        v.text("flt_hdr", "FILTERS (Ctrl+F)", st_muted)
         v.field("flt_input", "tcp && tls", s.filter_text, ui.FieldSpec { h: .Fixed { pt: 24.0 }, style: st_field }, { move txt => .SetFilterText(txt) })
         if s.caches.filter_error.len() > 0 {
             let st_err = v.style(ui.Style { color: .Some(c_red()), font: ui.Font { size_pt: 8.5 } })
             v.text("flt_err", s.caches.filter_error, st_err)
         }
         v.text("sf_hdr", "SAVED FILTERS", st_muted)
+        v.row("sf_add_row", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+            v.field("sf_name_in", "Label", s.new_filter_name, ui.FieldSpec { h: .Fixed { pt: 20.0 }, style: st_field }, { move nm => .SetNewFilterName(nm) })
+            v.button_styled("sf_add_btn", "+", st_tab_on, .AddCustomFilter)
+        }
         v.scroll("sf_scr", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
             v.button_styled("sf_anom", "★ Anomalies", st_nav_row, .SetFilterText("has_finding"))
-            v.button_styled("sf_tls", "☆ TLS Handshakes", st_nav_row, .SetFilterText("proto == tls"))
-            v.button_styled("sf_dns", "☆ DNS Queries", st_nav_row, .SetFilterText("proto == dns"))
-            v.button_styled("sf_quic", "☆ QUIC / HTTP3", st_nav_row, .SetFilterText("proto == quic"))
-            v.button_styled("sf_rst", "☆ TCP SYN / RST", st_nav_row, .SetFilterText("syn || rst"))
+            for sfi in 0..s.ui_prefs.saved_filters.len() {
+                let sf = s.ui_prefs.saved_filters[sfi]
+                v.row("sf_row_$sfi", ui.Box { w: .Fill, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+                    v.button_box("sf_u_$sfi", "☆ ${sf.name}", .Fill, .Hug, st_nav_row, .SetFilterText(sf.expr.clone()))
+                    v.button_styled("sf_d_$sfi", "×", st_nav_row, .DeleteCustomFilter(sfi))
+                }
+            }
             if s.proto_filter != 0u8 || s.flow_filter > 0 || s.filter_text.len() > 0 {
                 v.button_styled("clr_flt", "Clear Filters", st_tab_on, .ClearFilters)
             }
@@ -467,9 +474,12 @@ priv fn draw_packet_list(s: AppState, lay: CockpitLayout, sel_idx: u64, mut v: u
     let base_ts: u64 = if s.report.packets.len() > 0 { s.report.packets[0].ts_ns } else { 0 }
 
     v.col("pkt_panel", ui.Box { w: .Fill, h: .Fill, gap: 3.0, style: st_panel }) { mut v =>
-        v.row("pkt_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
-            let hdr_txt = if lay.list_w >= 250.0 { "Packet List (${filtered.len()})" } else { "Packets (${filtered.len()})" }
+        v.row("pkt_hdr_row", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+            let hdr_txt = if lay.list_w >= 260.0 { "Packet List (${filtered.len()})" } else { "Packets (${filtered.len()})" }
             v.text_box("pkt_hdr", hdr_txt, .Fill, .Hug, st_text)
+            if filtered.len() > 0 {
+                v.button_styled("pkt_exp_pcap", "Export", st_tab, .ExportFilteredPcap)
+            }
             let pstep: i64 = lay.rows_per_page.to_i64()
             v.button_styled("pg_up", "Prev", st_tab, .ScrollPackets(0 - pstep))
             v.button_styled("pg_dn", "Next", st_tab, .ScrollPackets(pstep))

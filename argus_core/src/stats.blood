@@ -82,6 +82,7 @@ pub fn empty_report() -> AnalysisReport {
         ws_sessions: [],
         dhcp_transactions: [],
         quic_packets: [],
+        reassembled_fragments: [],
         tcp_streams: [],
         findings: [],
         causal_chains: [],

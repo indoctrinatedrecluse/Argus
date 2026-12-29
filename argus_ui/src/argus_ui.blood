@@ -82,6 +82,7 @@ pub enum Msg {
     SelectAiProvider(argus_ai.ProviderId)
     ToggleAiRedact
     ToggleAiStream
+    ToggleAiRedactionPreview
     SetAiQuestion(str)
     AiExplainCapture
     AiExplainFinding
@@ -92,6 +93,17 @@ pub enum Msg {
     AiClearHistory
     SelectAiHistory(u64)
     JumpToCitation(argus_ai.CitationKind)
+    FocusFilter
+    OpenRecent(str)
+    SetNewFilterName(str)
+    AddCustomFilter
+    DeleteCustomFilter(u64)
+    RelaunchAdmin
+    CopyHex
+    CopyStream
+    CopyFindingMd(u64)
+    ExportFilteredPcap
+    JumpToPacket(u64)
     SelectDocSection(DocSection)
     ToggleRevealKey(argus_ai.ProviderId)
     SetProviderKey(argus_ai.ProviderId, str)
@@ -153,7 +165,11 @@ pub struct AppState {
     pub ai_md_blocks: Vec<argus_ai.MdBlock> = []
     pub ai_pending_job: Option<argus_ai.AiJobHandle> = .None
     pub ai_streaming_live: bool = false
+    pub ai_show_redaction_preview: bool = false
+    pub ai_preview_text: str = ""
     pub ai_history: Vec<argus_ai.AiHistoryEntry> = []
+    pub ui_prefs: UiPrefs
+    pub new_filter_name: str = ""
     pub doc_section: DocSection = DocSection.Overview
     pub reveal_openai: bool = false
     pub reveal_openrouter: bool = false
@@ -297,7 +313,7 @@ priv fn load_capture_from_path(mut s: AppState, path: str) needs { std.sys.Fs, s
         }
         s.has_capture = true
         s.source_label = trimmed.clone()
-        s.open_path_input = trimmed
+        s.open_path_input = trimmed.clone()
         s.capture_bytes = raw
         s.report = report
         s.json_preview = json
@@ -316,7 +332,12 @@ priv fn load_capture_from_path(mut s: AppState, path: str) needs { std.sys.Fs, s
         s.ai_last_meta = ""
         s.ai_error = ""
         s.ai_streaming_live = false
+        push_recent_capture(mut s.ui_prefs, trimmed.clone())
+        let _saved_prefs = save_ui_prefs(s.ui_prefs)
         rebuild_capture_caches(mut s)
+        let active_p = argus_ai.provider_from_slug(s.ai_config.active_provider)
+        let red_p = s.ai_config.redact_cloud && !argus_ai.provider_is_local(active_p)
+        s.ai_preview_text = argus_ai.build_evidence_bundle(s.report, red_p)
         s.status_msg = "Loaded ${s.report.capture.packet_count} packets from ${s.source_label}"
     } catch {
         std.Malformed { at } => s.status_msg = "Invalid PCAP/PCAPNG file at byte offset $at"
@@ -373,7 +394,7 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
     let st_text = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 9.5 } })
     let st_muted = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 9.0 } })
     let narrow = inspector_w < 380.0
-    let show_ascii = inspector_w >= 430.0
+    let show_ascii = inspector_w >= 330.0
 
     v.col("inspector_split", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
         v.col("det_col", ui.Box { w: .Fill, h: .Fixed { pt: det_h }, gap: 2.0, style: st_panel }) { mut v =>
@@ -412,7 +433,10 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                         }
                         for st in s.report.tcp_streams {
                             v.col("str_${st.flow_id}", ui.Box { w: .Fill, h: .Hug, gap: 2.0, style: st_card }) { mut v =>
-                                v.text("sh_${st.flow_id}", "Flow #${st.flow_id}: ${st.endpoint_a} <-> ${st.endpoint_b}  (A→B ${st.a_to_b_bytes}B, B→A ${st.b_to_a_bytes}B, reordered=${st.reordered_segments}, open_gaps=${st.unresolved_gap_count}, overlap=${st.overlap_bytes}B)", st_text)
+                                v.row("sh_r_${st.flow_id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                    v.text_box("sh_${st.flow_id}", "Flow #${st.flow_id}: ${st.endpoint_a} <-> ${st.endpoint_b}  (A→B ${st.a_to_b_bytes}B, B→A ${st.b_to_a_bytes}B, reordered=${st.reordered_segments}, open_gaps=${st.unresolved_gap_count}, overlap=${st.overlap_bytes}B)", .Fill, .Hug, st_text)
+                                    v.button_styled("scp_${st.flow_id}", "Copy", st_tab, .CopyStream)
+                                }
                                 if st.a_to_b_preview.len() > 0 { v.text("sa_${st.flow_id}", "A→B: ${st.a_to_b_preview}", st_muted) }
                                 if st.b_to_a_preview.len() > 0 { v.text("sb_${st.flow_id}", "B→A: ${st.b_to_a_preview}", st_muted) }
                             }
@@ -461,7 +485,15 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                         for tx in s.report.dns_transactions {
                             let lat = if tx.latency_known { "${tx.latency_us / 1000} ms" } else { "n/a" }
                             let rc = if tx.has_response { tx.rcode.clone() } else { "NO RESPONSE" }
-                            v.text("dx_${tx.id}", "[DNS] tx ${tx.tx_id}  ${tx.qname} (${tx.qtype})  →  $rc  latency: $lat  (q:#${tx.query_packet_id} r:#${tx.response_packet_id})", st_text)
+                            v.row("dxr_${tx.id}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                                v.text_box("dx_${tx.id}", "[DNS] tx ${tx.tx_id}  ${tx.qname} (${tx.qtype})  →  $rc  latency: $lat", .Fill, .Hug, st_text)
+                                if tx.query_packet_id > 0 {
+                                    v.button_styled("dxq_${tx.id}", "Q#${tx.query_packet_id}", st_tab, .JumpToPacket(tx.query_packet_id))
+                                }
+                                if tx.response_packet_id > 0 {
+                                    v.button_styled("dxp_${tx.id}", "R#${tx.response_packet_id}", st_tab_on, .JumpToPacket(tx.response_packet_id))
+                                }
+                            }
                         }
                     }
                 }
@@ -473,7 +505,8 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
                 v.button_styled("bt_hex", "Hex", if s.byte_tab == .Hex { st_tab_on } else { st_tab }, .SelectByteTab(.Hex))
                 v.button_styled("bt_asc", "ASCII", if s.byte_tab == .Ascii { st_tab_on } else { st_tab }, .SelectByteTab(.Ascii))
                 v.button_styled("bt_fld", "Fields", if s.byte_tab == .Fields { st_tab_on } else { st_tab }, .SelectByteTab(.Fields))
-                if inspector_w >= 420.0 {
+                v.button_styled("bt_copy", "Copy", st_tab, .CopyHex)
+                if inspector_w >= 460.0 {
                     v.text("hl_tag", if s.caches.has_hl { "Highlight: ${s.caches.hl_label} [${s.caches.hl_start}..${s.caches.hl_end})" } else { "No highlight" }, st_muted)
                 }
             }
@@ -498,8 +531,8 @@ priv fn draw_inspector_pane(s: AppState, sel_pkt: argus_core.PacketRecord, inspe
             v.scroll("hex_scroll", ui.Box { w: .Fill, h: .Fill, gap: 2.0 }) { mut v =>
                 match s.byte_tab {
                     .Hex => {
-                        let hex_pt = if narrow { 7.0 } else { 8.0 }
-                        let hex_px = if narrow { 0.25 } else { 1.0 }
+                        let hex_pt = if inspector_w < 430.0 { 6.2 } else if narrow { 7.0 } else { 7.6 }
+                        let hex_px = if inspector_w < 430.0 { 0.15 } else if narrow { 0.25 } else { 0.8 }
                         let st_b0 = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
                         let st_b1 = v.style(ui.Style { color: .Some(c_cyan()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
                         let st_b2 = v.style(ui.Style { color: .Some(c_green()), font: ui.Font { size_pt: hex_pt, tabular_digits: true }, pad: ui.Insets.xy(hex_px, 0.5) })
@@ -568,7 +601,7 @@ priv fn draw_empty_state(s: AppState, mut v: ui.View<Msg>) {
     let st_btn = v.style(ui.Style { bg: .Some(c_cyan().with_alpha(0.22)), hover_bg: .Some(c_cyan().with_alpha(0.35)), border: .Some(c_cyan()), border_w: 1.0, color: .Some(c_cyan()), radius: 5.0, pad: ui.Insets.xy(14.0, 7.0), font: ui.Font { size_pt: 12.0 } })
     let st_field = v.style(ui.Style { bg: .Some(c_bg()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(10.0, 6.0), font: ui.Font { size_pt: 12.0 } })
 
-    let vw = v.width()
+    let vw = logical_dim(s.dpi_scale, v.width())
     let avail_w = if vw - 56.0 > 300.0 { vw - 56.0 } else { 300.0 }
     let card_w = if avail_w > 680.0 { 680.0 } else { avail_w }
     v.col("empty_wrap", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(28.0), justify: .Center, align: .Center }) { mut v =>
@@ -593,6 +626,15 @@ priv fn draw_empty_state(s: AppState, mut v: ui.View<Msg>) {
                 }
             }
             v.text("em_pm", "Built-in pktmon: ${if s.pktmon_available { "ready" } else { "missing" }}  •  Admin elevated: ${s.is_elevated}  •  Npcap: ${if s.npcap_available { "available" } else { "not installed" }}", st_muted)
+            if s.ui_prefs.recent_captures.len() > 0 {
+                let st_rc = v.style(ui.Style { bg: .Some(c_card()), hover_bg: .Some(c_card_hi()), border: .Some(c_border()), border_w: 1.0, color: .Some(c_text()), radius: 4.0, pad: ui.Insets.xy(8.0, 4.0), font: ui.Font { size_pt: 10.5 } })
+                v.text("em_rc_hdr", "Recent Captures", st_muted)
+                let rc_cap = if s.ui_prefs.recent_captures.len() < 5 { s.ui_prefs.recent_captures.len() } else { 5 }
+                for rci in 0..rc_cap {
+                    let rp = s.ui_prefs.recent_captures[rci]
+                    v.button_box("em_rc_$rci", "↗ $rp", .Fill, .Hug, st_rc, .OpenRecent(rp.clone()))
+                }
+            }
             if s.status_msg.len() > 0 {
                 v.text("em_st", s.status_msg, st_muted)
             }
@@ -609,29 +651,30 @@ priv fn draw_analysis_tab(s: AppState, mut v: ui.View<Msg>) {
     let vw = v.width() / scale
     let vh = v.height() / scale
     let lay = compute_cockpit_layout(vw, vh)
+    let main_h = if vh - 112.0 > 240.0 { vh - 112.0 } else { 240.0 }
     let sel_idx: u64 = if s.selected_packet > 0 && s.selected_packet <= s.report.packets.len() {
         s.selected_packet - 1
     } else {
         0
     }
     if lay.left_w > 0.0 && lay.right_w > 0.0 {
-        v.grid("main", ui.Box { w: .Fill, h: .Fill, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: lay.left_w }, .Fixed { pt: lay.center_w }, .Fixed { pt: lay.right_w }]) { mut v =>
+        v.grid("main", ui.Box { w: .Fill, h: .Fixed { pt: main_h }, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: lay.left_w }, .Fixed { pt: lay.center_w }, .Fixed { pt: lay.right_w }]) { mut v =>
             draw_sidebar(s, lay, mut v)
             draw_center_workspace(s, lay, sel_idx, mut v)
             draw_right_sidebar(s, lay, mut v)
         }
     } else if lay.left_w > 0.0 {
-        v.grid("main", ui.Box { w: .Fill, h: .Fill, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: lay.left_w }, .Fixed { pt: lay.center_w }]) { mut v =>
+        v.grid("main", ui.Box { w: .Fill, h: .Fixed { pt: main_h }, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: lay.left_w }, .Fixed { pt: lay.center_w }]) { mut v =>
             draw_sidebar(s, lay, mut v)
             draw_center_workspace(s, lay, sel_idx, mut v)
         }
     } else if lay.right_w > 0.0 {
-        v.grid("main", ui.Box { w: .Fill, h: .Fill, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: lay.center_w }, .Fixed { pt: lay.right_w }]) { mut v =>
+        v.grid("main", ui.Box { w: .Fill, h: .Fixed { pt: main_h }, gap: 5.0, pad: ui.Insets.xy(6.0, 0.0) }, [.Fixed { pt: lay.center_w }, .Fixed { pt: lay.right_w }]) { mut v =>
             draw_center_workspace(s, lay, sel_idx, mut v)
             draw_right_sidebar(s, lay, mut v)
         }
     } else {
-        v.col("main", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        v.col("main", ui.Box { w: .Fill, h: .Fixed { pt: main_h }, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
             draw_center_workspace(s, lay, sel_idx, mut v)
         }
     }
@@ -657,6 +700,7 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
         v.key(.PageDown, ui.Mods {}, .ScrollPackets(10))
         v.key(.Escape, ui.Mods {}, .ClearFilters)
         v.key(.Char { ch: 111u32 }, ui.Mods { ctrl: true }, .BrowseCapture)
+        v.key(.Char { ch: 102u32 }, ui.Mods { ctrl: true }, .FocusFilter)
 
         v.col("topbar", ui.Box { w: .Fill, h: .Fixed { pt: 58.0 }, gap: 3.0, style: st_bar }) { mut v =>
             v.row("tb_r1", ui.Box { w: .Fill, h: .Hug, gap: if compact { 2.0 } else { 4.0 }, align: .Center }) { mut v =>
@@ -677,14 +721,6 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
                 let st_ok_pill = v.style(ui.Style { bg: .Some(c_green().with_alpha(0.16)), border: .Some(c_green().with_alpha(0.65)), border_w: 1.0, color: .Some(c_green()), radius: 3.0, pad: ui.Insets.xy(6.0, 1.5), font: ui.Font { size_pt: 9.0 } })
                 let st_rec_pill = v.style(ui.Style { bg: .Some(c_red().with_alpha(0.20)), border: .Some(c_red().with_alpha(0.75)), border_w: 1.0, color: .Some(c_red()), radius: 3.0, pad: ui.Insets.xy(6.0, 1.5), font: ui.Font { size_pt: 9.0 } })
                 v.button_styled("tb_open", if tiny { "+ Open" } else { "+ Open Capture" }, st_tab, .BrowseCapture)
-                let meta_txt = if vw >= 1240.0 {
-                    "Duration ${fmt_duration(s.report.capture.duration_ns)}  •  Packets ${s.report.capture.packet_count}  •  Flows ${s.report.flows.len()}  •  Protocols ${s.caches.protos.len()}  •  Size ${fmt_bytes(s.report.capture.total_bytes)}"
-                } else if vw >= 900.0 {
-                    "Dur ${fmt_duration(s.report.capture.duration_ns)} • ${s.report.capture.packet_count} pkts • ${s.report.flows.len()} flows • ${fmt_bytes(s.report.capture.total_bytes)}"
-                } else {
-                    "${s.report.capture.packet_count} pkts • ${s.report.flows.len()} flows • ${fmt_bytes(s.report.capture.total_bytes)}"
-                }
-                v.text_box("src_meta", meta_txt, .Fill, .Hug, st_muted)
                 if s.has_capture {
                     v.button_styled("replay", if s.replay_active { "Pause" } else { "Replay" }, if s.replay_active { st_tab_on } else { st_tab }, .ToggleReplay)
                 }
@@ -696,6 +732,14 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
                     "● Ready"
                 }
                 v.text("tb_state", state_txt, if s.pktmon_recording { st_rec_pill } else { st_ok_pill })
+                let meta_txt = if vw >= 1240.0 {
+                    "Duration ${fmt_duration(s.report.capture.duration_ns)}  •  Packets ${s.report.capture.packet_count}  •  Flows ${s.report.flows.len()}  •  Protocols ${s.caches.protos.len()}  •  Size ${fmt_bytes(s.report.capture.total_bytes)}"
+                } else if vw >= 900.0 {
+                    "Dur ${fmt_duration(s.report.capture.duration_ns)} • ${s.report.capture.packet_count} pkts • ${s.report.flows.len()} flows • ${fmt_bytes(s.report.capture.total_bytes)}"
+                } else {
+                    "${s.report.capture.packet_count} pkts • ${s.report.flows.len()} flows • ${fmt_bytes(s.report.capture.total_bytes)}"
+                }
+                v.text_box("src_meta", meta_txt, .Fill, .Hug, st_muted)
             }
         }
 
@@ -735,7 +779,8 @@ fn draw(s: AppState, mut v: ui.View<Msg>) {
 pub fn main() -> u8 {
     provide { std.sys.Host, argus_capture.NativePcap, argus_ai.AiNative } {
         let (ai_cfg, ai_sec) = argus_ai.load_ai_settings()
-        let state = AppState { report: argus_core.empty_report(), caches: empty_caches(), ai_config: ai_cfg, ai_secrets: ai_sec, dpi_scale: argus_capture.dpi_scale() }
+        let prefs = load_ui_prefs()
+        let state = AppState { report: argus_core.empty_report(), caches: empty_caches(), ai_config: ai_cfg, ai_secrets: ai_sec, ui_prefs: prefs, dpi_scale: argus_capture.dpi_scale() }
         init_pktmon_paths(mut state)
         refresh_pktmon_state(mut state)
         refresh_capture_devices(mut state)
@@ -908,9 +953,119 @@ pub fn main() -> u8 {
                         .SelectAiProvider(p) => {
                             s.ai_config.active_provider = argus_ai.provider_to_slug(p)
                             s.ai_error = ""
+                            if s.has_capture {
+                                let red_p = s.ai_config.redact_cloud && !argus_ai.provider_is_local(p)
+                                s.ai_preview_text = argus_ai.build_evidence_bundle(s.report, red_p)
+                            }
                         }
-                        .ToggleAiRedact => s.ai_config.redact_cloud = !s.ai_config.redact_cloud,
+                        .ToggleAiRedact => {
+                            s.ai_config.redact_cloud = !s.ai_config.redact_cloud
+                            if s.has_capture {
+                                let ap = argus_ai.provider_from_slug(s.ai_config.active_provider)
+                                let red_p = s.ai_config.redact_cloud && !argus_ai.provider_is_local(ap)
+                                s.ai_preview_text = argus_ai.build_evidence_bundle(s.report, red_p)
+                            }
+                        }
                         .ToggleAiStream => s.ai_config.stream_responses = !s.ai_config.stream_responses,
+                        .ToggleAiRedactionPreview => {
+                            s.ai_show_redaction_preview = !s.ai_show_redaction_preview
+                            if s.ai_show_redaction_preview && s.has_capture {
+                                let ap = argus_ai.provider_from_slug(s.ai_config.active_provider)
+                                let red_p = s.ai_config.redact_cloud && !argus_ai.provider_is_local(ap)
+                                s.ai_preview_text = argus_ai.build_evidence_bundle(s.report, red_p)
+                            }
+                        }
+                        .FocusFilter => {
+                            s.active_tab = .Analysis
+                            let fid = ui.Id.child(ui.Id.child(ui.Id.child(ui.Id.child(ui.Id.root(), "root"), "main"), "sidebar"), "flt_input")
+                            cmds.focus(fid)
+                        }
+                        .OpenRecent(rp) => load_capture_from_path(mut s, rp),
+                        .SetNewFilterName(nm) => s.new_filter_name = nm,
+                        .AddCustomFilter => {
+                            if add_saved_filter(mut s.ui_prefs, s.new_filter_name.clone(), s.filter_text.clone()) {
+                                s.new_filter_name = ""
+                                let _ok = save_ui_prefs(s.ui_prefs)
+                                s.status_msg = "Saved custom filter."
+                            } else {
+                                s.status_msg = "Enter a unique display filter expression first."
+                            }
+                        }
+                        .DeleteCustomFilter(idx) => {
+                            remove_saved_filter(mut s.ui_prefs, idx)
+                            let _ok = save_ui_prefs(s.ui_prefs)
+                        }
+                        .RelaunchAdmin => {
+                            let rc = argus_capture.relaunch_as_admin()
+                            if rc == 0i32 {
+                                s.status_msg = "Launched elevated ARGUS instance (UAC approved)."
+                            } else {
+                                s.status_msg = "UAC elevation cancelled or failed (code $rc)."
+                            }
+                        }
+                        .CopyHex => {
+                            if s.has_capture && s.selected_packet > 0 && s.selected_packet <= s.report.packets.len() {
+                                let txt = ""
+                                for row in s.caches.hex_rows {
+                                    txt.push("${row.offset} ")
+                                    for c in row.cells {
+                                        txt.push("${c.hex} ")
+                                    }
+                                    txt.push("\n")
+                                }
+                                let ok = argus_capture.copy_to_clipboard(txt)
+                                s.status_msg = if ok { "Copied packet #${s.selected_packet} hex dump to clipboard." } else { "Clipboard copy failed." }
+                            }
+                        }
+                        .CopyStream => {
+                            if s.report.tcp_streams.len() > 0 {
+                                let txt = ""
+                                for st in s.report.tcp_streams {
+                                    txt.push("=== Flow #${st.flow_id}: ${st.endpoint_a} <-> ${st.endpoint_b} ===\n")
+                                    if st.a_to_b_preview.len() > 0 { txt.push("A->B: ${st.a_to_b_preview}\n") }
+                                    if st.b_to_a_preview.len() > 0 { txt.push("B->A: ${st.b_to_a_preview}\n") }
+                                }
+                                let ok = argus_capture.copy_to_clipboard(txt)
+                                s.status_msg = if ok { "Copied TCP stream previews to clipboard." } else { "Clipboard copy failed." }
+                            }
+                        }
+                        .CopyFindingMd(fi) => {
+                            if fi < s.report.findings.len() {
+                                let f = s.report.findings[fi]
+                                let md = "### ${f.severity}: ${f.rule_id} — ${f.title}\n\n- Flow: #${f.flow_id}\n- Summary: ${f.summary}\n- Limitation: ${f.limitation}\n"
+                                if f.evidence.len() > 0 {
+                                    md.push("\n**Evidence:**\n")
+                                    for ev in f.evidence {
+                                        md.push("- pkt #${ev.packet_id} `${ev.field_path}` bytes `[${ev.span.start}..${ev.span.end})` — ${ev.note}\n")
+                                    }
+                                }
+                                let ok = argus_capture.copy_to_clipboard(md)
+                                s.status_msg = if ok { "Copied finding ${f.rule_id} as Markdown." } else { "Clipboard copy failed." }
+                            }
+                        }
+                        .ExportFilteredPcap => {
+                            if !s.has_capture || s.caches.filtered.len() == 0 {
+                                s.status_msg = "No filtered packets to export."
+                            } else if argus_capture.pick_save_pcap_file() is .Some(out_p) {
+                                let pcap_bytes = argus_core.export_filtered_pcap(s.capture_bytes, s.report.packets, s.caches.filtered, s.report.capture.linktype)
+                                try {
+                                    std.sys.Fs.write(out_p, pcap_bytes)?
+                                    s.status_msg = "Exported ${s.caches.filtered.len()} filtered packet(s) to $out_p"
+                                } catch {
+                                    std.sys.IoError { .. } => s.status_msg = "Failed to write filtered PCAP to $out_p"
+                                }
+                            }
+                        }
+                        .JumpToPacket(pid) => {
+                            if pid > 0 && pid <= s.report.packets.len() {
+                                s.selected_packet = pid
+                                s.has_evidence_hl = false
+                                if s.hl_layer == .Evidence { s.hl_layer = .L4 }
+                                ensure_selected_visible(mut s)
+                                rebuild_inspector_cache(mut s)
+                                s.status_msg = "Jumped to packet #$pid"
+                            }
+                        }
                         .SetAiQuestion(q) => s.ai_question = q,
                         .AiClearOutput => {
                             let old_id: u64 = if s.ai_pending_job is .Some(h) { h.id } else { 0 }

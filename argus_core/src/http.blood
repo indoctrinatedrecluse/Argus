@@ -65,6 +65,7 @@ pub fn analyze_http_transactions(
 
         let has_cl = false
         let has_te = false
+        let is_chunked = false
         let host = ""
         let ctype = ""
         for li in 1..lines.len() {
@@ -73,7 +74,12 @@ pub fn analyze_http_transactions(
             if header_value_ci(ln, "host:", "Host:") is .Some(v) { host = v }
             if header_value_ci(ln, "content-type:", "Content-Type:") is .Some(v) { ctype = v }
             if header_value_ci(ln, "content-length:", "Content-Length:") is .Some(_) { has_cl = true }
-            if header_value_ci(ln, "transfer-encoding:", "Transfer-Encoding:") is .Some(_) { has_te = true }
+            if header_value_ci(ln, "transfer-encoding:", "Transfer-Encoding:") is .Some(v) {
+                has_te = true
+                if v.contains("chunked") || v.contains("Chunked") {
+                    is_chunked = true
+                }
+            }
         }
 
         if is_http_method_line(first) {
@@ -103,6 +109,7 @@ pub fn analyze_http_transactions(
                 latency_us: 0,
                 latency_known: false,
                 has_cl_te_conflict: has_cl && has_te,
+                is_chunked: is_chunked,
             })
         } else if first.starts_with("HTTP/1.") {
             let (code, reason) = parse_status_code(first)
@@ -118,6 +125,9 @@ pub fn analyze_http_transactions(
                 txns[tidx].resp_span = pkt.payload_span
                 txns[tidx].latency_known = lat_ok
                 txns[tidx].latency_us = if lat_ok { (pkt.ts_ns - req_ts) / 1000 } else { 0 }
+                if is_chunked {
+                    txns[tidx].is_chunked = true
+                }
                 if has_cl && has_te {
                     txns[tidx].has_cl_te_conflict = true
                 }
@@ -144,6 +154,7 @@ pub fn analyze_http_transactions(
                     latency_us: 0,
                     latency_known: false,
                     has_cl_te_conflict: has_cl && has_te,
+                    is_chunked: is_chunked,
                 })
             }
         }

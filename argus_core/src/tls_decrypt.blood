@@ -73,6 +73,9 @@ pub fn parse_keylog(text: str) -> Vec<KeyLogEntry> {
         }
         let .Some(secret) = decode_hex_bytes(sec_hex) else { continue }
         if label == "CLIENT_TRAFFIC_SECRET_0" || label == "SERVER_TRAFFIC_SECRET_0"
+            || label == "CLIENT_TRAFFIC_SECRET_1" || label == "SERVER_TRAFFIC_SECRET_1"
+            || label == "CLIENT_TRAFFIC_SECRET_2" || label == "SERVER_TRAFFIC_SECRET_2"
+            || label == "CLIENT_TRAFFIC_SECRET_3" || label == "SERVER_TRAFFIC_SECRET_3"
             || label == "CLIENT_HANDSHAKE_TRAFFIC_SECRET" || label == "SERVER_HANDSHAKE_TRAFFIC_SECRET"
             || label == "CLIENT_RANDOM" {
             out.push(KeyLogEntry {
@@ -553,22 +556,42 @@ priv fn parse_tls_stream_records(stream: [u8], chunks: [TlsChunk]) -> Vec<TlsRaw
     out
 }
 
+priv fn collect_tls13_epoch_keys(
+    entries: [KeyLogEntry],
+    cr_hex: str,
+    prefix: str,
+    use_sha384: bool,
+    key_len: u64,
+) -> Vec<(Vec<u8>, [u8; 12])> {
+    let out: Vec<(Vec<u8>, [u8; 12])> = []
+    let labels: [str] = ["${prefix}_0", "${prefix}_1", "${prefix}_2", "${prefix}_3"]
+    for lbl in labels {
+        if find_secret(entries, cr_hex, lbl) is .Some(sec) {
+            if derive_tls13_key_iv(sec, use_sha384, key_len) is .Some(kiv) {
+                out.push(kiv)
+            }
+        }
+    }
+    out
+}
+
 priv fn decrypt_tls13_stream(
     stream: [u8],
     chunks: [TlsChunk],
     flow_id: u64,
     direction: str,
     hs_keys: Option<(Vec<u8>, [u8; 12])>,
-    app_keys: Option<(Vec<u8>, [u8; 12])>,
+    app_epochs: [(Vec<u8>, [u8; 12])],
     is_chacha: bool,
 ) -> Vec<DecryptedTlsRecord> {
     let out: Vec<DecryptedTlsRecord> = []
-    if hs_keys is .None && app_keys is .None {
+    if hs_keys is .None && app_epochs.len() == 0 {
         return out
     }
     let records = parse_tls_stream_records(stream, chunks)
     let hs_seq: u64 = 0
     let app_seq: u64 = 0
+    let cur_epoch: u64 = 0
     for rec in records {
         if rec.content_type != 23u8 {
             continue
@@ -601,26 +624,49 @@ priv fn decrypt_tls13_stream(
                 done = true
             }
         }
-        if !done {
-            if app_keys is .Some((ak, aiv)) {
-                if decrypt_tls13_record(ak, aiv, is_chacha, app_seq, hdr, body) is .Some((ict, plain)) {
+        if !done && app_epochs.len() > 0 {
+            let (ak, aiv) = app_epochs[cur_epoch]
+            if decrypt_tls13_record(ak, aiv, is_chacha, app_seq, hdr, body) is .Some((ict, plain)) {
+                let note = if ict == 21u8 && plain.len() >= 2 {
+                    "decrypted alert: ${tls_alert_desc(plain[1])}"
+                } else {
+                    "decrypted via std.crypto (experimental/unaudited)"
+                }
+                out.push(DecryptedTlsRecord {
+                    packet_id: rec.packet_id,
+                    flow_id: flow_id,
+                    direction: direction.clone(),
+                    seq_num: app_seq,
+                    inner_content_type: inner_type_name(ict),
+                    plaintext_len: plain.len(),
+                    plaintext_preview: make_plain_preview(plain),
+                    span: rec.span,
+                    note: note,
+                })
+                app_seq = app_seq + 1
+            } else if cur_epoch + 1 < app_epochs.len() {
+                // TLS 1.3 KeyUpdate: retry with next traffic secret epoch at seq 0.
+                let next_ep = cur_epoch + 1
+                let (nk, niv) = app_epochs[next_ep]
+                if decrypt_tls13_record(nk, niv, is_chacha, 0, hdr, body) is .Some((ict, plain)) {
+                    cur_epoch = next_ep
+                    app_seq = 1
                     let note = if ict == 21u8 && plain.len() >= 2 {
-                        "decrypted alert: ${tls_alert_desc(plain[1])}"
+                        "decrypted alert (KeyUpdate epoch $cur_epoch): ${tls_alert_desc(plain[1])}"
                     } else {
-                        "decrypted via std.crypto (experimental/unaudited)"
+                        "decrypted via std.crypto KeyUpdate epoch $cur_epoch (experimental/unaudited)"
                     }
                     out.push(DecryptedTlsRecord {
                         packet_id: rec.packet_id,
                         flow_id: flow_id,
                         direction: direction.clone(),
-                        seq_num: app_seq,
+                        seq_num: 0,
                         inner_content_type: inner_type_name(ict),
                         plaintext_len: plain.len(),
                         plaintext_preview: make_plain_preview(plain),
                         span: rec.span,
                         note: note,
                     })
-                    app_seq = app_seq + 1
                 }
             }
         }
@@ -718,9 +764,9 @@ pub fn decrypt_tls_sessions(
         }
         let cli_hs_sec_opt = find_secret(entries, ts.client_random_hex, "CLIENT_HANDSHAKE_TRAFFIC_SECRET")
         let srv_hs_sec_opt = find_secret(entries, ts.client_random_hex, "SERVER_HANDSHAKE_TRAFFIC_SECRET")
-        let cli_sec_opt = find_secret(entries, ts.client_random_hex, "CLIENT_TRAFFIC_SECRET_0")
-        let srv_sec_opt = find_secret(entries, ts.client_random_hex, "SERVER_TRAFFIC_SECRET_0")
-        if cli_sec_opt is .None && srv_sec_opt is .None && cli_hs_sec_opt is .None && srv_hs_sec_opt is .None {
+        let cli_epochs = collect_tls13_epoch_keys(entries, ts.client_random_hex, "CLIENT_TRAFFIC_SECRET", use_sha384, key_len)
+        let srv_epochs = collect_tls13_epoch_keys(entries, ts.client_random_hex, "SERVER_TRAFFIC_SECRET", use_sha384, key_len)
+        if cli_epochs.len() == 0 && srv_epochs.len() == 0 && cli_hs_sec_opt is .None && srv_hs_sec_opt is .None {
             continue
         }
 
@@ -732,19 +778,11 @@ pub fn decrypt_tls_sessions(
             .Some(sec) => derive_tls13_key_iv(sec, use_sha384, key_len),
             .None => .None,
         }
-        let cli_keys: Option<(Vec<u8>, [u8; 12])> = match cli_sec_opt {
-            .Some(sec) => derive_tls13_key_iv(sec, use_sha384, key_len),
-            .None => .None,
-        }
-        let srv_keys: Option<(Vec<u8>, [u8; 12])> = match srv_sec_opt {
-            .Some(sec) => derive_tls13_key_iv(sec, use_sha384, key_len),
-            .None => .None,
-        }
 
-        for rec in decrypt_tls13_stream(cli_stream, cli_chunks, ts.flow_id, "C->S", cli_hs_keys, cli_keys, is_chacha) {
+        for rec in decrypt_tls13_stream(cli_stream, cli_chunks, ts.flow_id, "C->S", cli_hs_keys, cli_epochs, is_chacha) {
             out.push(rec.clone())
         }
-        for rec in decrypt_tls13_stream(srv_stream, srv_chunks, ts.flow_id, "S->C", srv_hs_keys, srv_keys, is_chacha) {
+        for rec in decrypt_tls13_stream(srv_stream, srv_chunks, ts.flow_id, "S->C", srv_hs_keys, srv_epochs, is_chacha) {
             out.push(rec.clone())
         }
     }

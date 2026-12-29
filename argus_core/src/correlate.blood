@@ -38,6 +38,7 @@ pub fn compute_coverage_gaps(
     flows: [FlowSummary],
     tls_sessions: [TlsSession],
     tcp_streams: [TcpStreamSummary],
+    reassembled_fragments: [ReassembledDatagram],
     keylog_loaded: bool,
     decrypted_records: [DecryptedTlsRecord],
 ) -> Vec<str> {
@@ -54,7 +55,21 @@ pub fn compute_coverage_gaps(
         gaps.push("$truncated_count packet(s) truncated by snaplen or EOF; missing payload bytes cannot be analyzed.")
     }
     if frag_count > 0 {
-        gaps.push("$frag_count IPv4 fragment(s) observed; full IP fragment reassembly is not yet performed.")
+        let incomplete_groups: u64 = 0
+        let overlap_groups: u64 = 0
+        for dg in reassembled_fragments {
+            if !dg.complete { incomplete_groups = incomplete_groups + 1 }
+            if dg.has_overlap { overlap_groups = overlap_groups + 1 }
+        }
+        if incomplete_groups > 0 {
+            gaps.push("$incomplete_groups fragmented IP datagram(s) are incomplete ($frag_count fragment packet(s) observed); missing fragments cannot be analyzed.")
+        }
+        if overlap_groups > 0 {
+            gaps.push("$overlap_groups fragmented IP datagram(s) contain overlapping fragment ranges (possible evasion or reassembly ambiguity).")
+        }
+        if incomplete_groups == 0 && overlap_groups == 0 && reassembled_fragments.len() > 0 {
+            gaps.push("${reassembled_fragments.len()} fragmented IP datagram(s) tracked as complete ($frag_count fragment packet(s)); full L4 payload re-dissection across fragments is not yet performed.")
+        }
     }
     if zero_ts > 0 {
         gaps.push("$zero_ts packet(s) lack timestamps; latency attribution is unavailable for those packets.")
@@ -108,6 +123,7 @@ pub fn build_replay_manifest(
     flows: [FlowSummary],
     tls_sessions: [TlsSession],
     tcp_streams: [TcpStreamSummary],
+    reassembled_fragments: [ReassembledDatagram],
     keylog_loaded: bool,
     decrypted_records: [DecryptedTlsRecord],
 ) -> ReplayManifest {
@@ -121,7 +137,7 @@ pub fn build_replay_manifest(
         tcp_stream_cap_bytes: 65536,
         keylog_loaded: keylog_loaded,
         crypto_disclaimer: if keylog_loaded { tls_crypto_disclaimer() } else { "" },
-        coverage_gaps: compute_coverage_gaps(packets, flows, tls_sessions, tcp_streams, keylog_loaded, decrypted_records),
+        coverage_gaps: compute_coverage_gaps(packets, flows, tls_sessions, tcp_streams, reassembled_fragments, keylog_loaded, decrypted_records),
         determinism_note: "Pure deterministic analysis: no wall-clock reads, RNG, external enrichment, or LLM calls affect findings.",
     }
 }

@@ -1,0 +1,116 @@
+namespace argus_ui
+
+/// User-defined saved display filter preset stored locally in `%APPDATA%\Argus\ui_prefs.json`.
+@derive(Eq, std.Json)
+pub struct SavedFilter {
+    pub name: str
+    pub expr: str
+}
+
+/// Non-sensitive UI workflow preferences. Never stores API keys or credentials.
+@derive(Eq, std.Json)
+pub struct UiPrefs {
+    pub recent_captures: Vec<str> = []
+    pub saved_filters: Vec<SavedFilter> = []
+}
+
+pub fn default_ui_prefs() -> UiPrefs {
+    UiPrefs {
+        recent_captures: [],
+        saved_filters: [
+            SavedFilter { name: "DNS Slow/Err", expr: "dns" },
+            SavedFilter { name: "TLS/QUIC", expr: "tls || quic" },
+            SavedFilter { name: "HTTP/WS", expr: "http || ws" },
+            SavedFilter { name: "TCP SYN/RST", expr: "tcp.flags.syn || tcp.flags.rst" },
+        ],
+    }
+}
+
+pub fn ui_prefs_path() -> str needs { std.sys.Env } {
+    std.path.join(argus_ai.argus_config_dir(), "ui_prefs.json")
+}
+
+pub fn load_ui_prefs() -> UiPrefs needs { std.sys.Env, std.sys.Fs } {
+    let p = ui_prefs_path()
+    let exists = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return default_ui_prefs()
+    }
+    let parsed: Option<UiPrefs> = try {
+        let txt = std.sys.Fs.read_text(p)?
+        let prefs: UiPrefs = std.json.decode(txt)?
+        .Some(prefs)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+        std.json.Bad { .. } => .None
+    }
+    if parsed is .Some(prefs) {
+        if prefs.saved_filters.len() == 0 {
+            let d = default_ui_prefs()
+            UiPrefs { recent_captures: prefs.recent_captures, saved_filters: d.saved_filters }
+        } else {
+            prefs
+        }
+    } else {
+        default_ui_prefs()
+    }
+}
+
+pub fn save_ui_prefs(prefs: UiPrefs) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = argus_ai.argus_config_dir()
+    let p = ui_prefs_path()
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        let encoded = std.json.encode(prefs)
+        let pretty = std.json.format_pretty(encoded)?
+        std.sys.write_text(p, pretty)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.json.Bad { .. } => false
+    }
+}
+
+pub fn push_recent_capture(mut prefs: UiPrefs, path: str) {
+    let clean = path.trim()
+    if clean.len() == 0 {
+        return
+    }
+    let next: Vec<str> = [clean.clone()]
+    for existing in prefs.recent_captures {
+        if existing != clean && next.len() < 8 {
+            next.push(existing.clone())
+        }
+    }
+    prefs.recent_captures = next
+}
+
+pub fn add_saved_filter(mut prefs: UiPrefs, name: str, expr: str) -> bool {
+    let n = name.trim()
+    let e = expr.trim()
+    if e.len() == 0 || prefs.saved_filters.len() >= 24 {
+        return false
+    }
+    let label = if n.len() > 0 { n } else { e.clone() }
+    for f in prefs.saved_filters {
+        if f.expr == e {
+            return false
+        }
+    }
+    prefs.saved_filters.push(SavedFilter { name: label, expr: e })
+    true
+}
+
+pub fn remove_saved_filter(mut prefs: UiPrefs, idx: u64) {
+    if idx >= prefs.saved_filters.len() {
+        return
+    }
+    let next: Vec<SavedFilter> = []
+    for i in 0..prefs.saved_filters.len() {
+        if i != idx {
+            next.push(prefs.saved_filters[i].clone())
+        }
+    }
+    prefs.saved_filters = next
+}

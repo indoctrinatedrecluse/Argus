@@ -259,34 +259,69 @@ pub fn analyze_websocket_sessions(
         }
         let fid = packet_flow_ids[idx]
 
-        // Already upgraded flow -> decode as RFC 6455 WebSocket frame
+        // Already upgraded flow -> decode one or more coalesced RFC 6455 WebSocket frames
         if flow_to_idx.lookup(fid) is .Some(sidx) {
             if sessions[sidx].handshake_complete {
                 let is_cli = fmt_endpoint(pkt.src_ip, pkt.src_port) == sessions[sidx].client
-                let dir = if is_cli { "C->S" } else { "S->C" }
-                let fr = parse_ws_frame(data, pkt, move dir, is_cli)
-                sessions[sidx].total_frames = sessions[sidx].total_frames + 1
-                if fr.opcode == 1u8 { sessions[sidx].text_frames = sessions[sidx].text_frames + 1 }
-                else if fr.opcode == 2u8 { sessions[sidx].binary_frames = sessions[sidx].binary_frames + 1 }
-                else if fr.opcode == 8u8 {
-                    sessions[sidx].close_frames = sessions[sidx].close_frames + 1
-                    sessions[sidx].last_close_code = fr.close_code
-                    sessions[sidx].last_close_reason = fr.close_reason.clone()
-                } else if fr.opcode == 9u8 { sessions[sidx].ping_frames = sessions[sidx].ping_frames + 1 }
-                else if fr.opcode == 10u8 { sessions[sidx].pong_frames = sessions[sidx].pong_frames + 1 }
-                if is_cli && !fr.masked {
-                    sessions[sidx].unmasked_client_frames = sessions[sidx].unmasked_client_frames + 1
-                }
-                if fr.rsv_bits != 0u8 {
-                    sessions[sidx].rsv_violation_frames = sessions[sidx].rsv_violation_frames + 1
-                }
-                if fr.is_malformed {
-                    sessions[sidx].malformed_frames = sessions[sidx].malformed_frames + 1
+                let pos = s
+                let frame_count_in_pkt: u64 = 0
+                let last_info = ""
+                while pos + 2 <= e && frame_count_in_pkt < 16 {
+                    let b1 = data[pos + 1]
+                    let masked = (b1 & 0x80u8) != 0u8
+                    let l7 = (b1 & 0x7fu8).to_u64()
+                    let hdr_sz: u64 = 2 + (if l7 == 126 { 2 } else if l7 == 127 { 8 } else { 0 }) + (if masked { 4 } else { 0 })
+                    let plen: u64 = if l7 < 126 {
+                        l7
+                    } else if l7 == 126 && pos + 4 <= e {
+                        read_u16_end(data, pos + 2, true).to_u64()
+                    } else if l7 == 127 && pos + 10 <= e {
+                        read_u64_end(data, pos + 2, true)
+                    } else {
+                        e - pos
+                    }
+                    let frame_end = if plen <= e - pos && hdr_sz <= e - pos && pos + hdr_sz + plen <= e {
+                        pos + hdr_sz + plen
+                    } else {
+                        e
+                    }
+                    let sub_pkt = pkt.clone()
+                    sub_pkt.payload_span = ByteSpan { start: pos, end: frame_end }
+                    let dir = if is_cli { "C->S" } else { "S->C" }
+                    let fr = parse_ws_frame(data, sub_pkt, move dir, is_cli)
+                    sessions[sidx].total_frames = sessions[sidx].total_frames + 1
+                    if fr.opcode == 1u8 { sessions[sidx].text_frames = sessions[sidx].text_frames + 1 }
+                    else if fr.opcode == 2u8 { sessions[sidx].binary_frames = sessions[sidx].binary_frames + 1 }
+                    else if fr.opcode == 8u8 {
+                        sessions[sidx].close_frames = sessions[sidx].close_frames + 1
+                        sessions[sidx].last_close_code = fr.close_code
+                        sessions[sidx].last_close_reason = fr.close_reason.clone()
+                    } else if fr.opcode == 9u8 { sessions[sidx].ping_frames = sessions[sidx].ping_frames + 1 }
+                    else if fr.opcode == 10u8 { sessions[sidx].pong_frames = sessions[sidx].pong_frames + 1 }
+                    if is_cli && !fr.masked {
+                        sessions[sidx].unmasked_client_frames = sessions[sidx].unmasked_client_frames + 1
+                    }
+                    if fr.rsv_bits != 0u8 {
+                        sessions[sidx].rsv_violation_frames = sessions[sidx].rsv_violation_frames + 1
+                    }
+                    if fr.is_malformed {
+                        sessions[sidx].malformed_frames = sessions[sidx].malformed_frames + 1
+                    }
+                    last_info = "WS ${fr.opcode_name} ${fr.payload_len}B${if fr.masked { " masked" } else { " unmasked" }}"
+                    if sessions[sidx].frames.len() < 64 {
+                        sessions[sidx].frames.push(fr)
+                    }
+                    frame_count_in_pkt = frame_count_in_pkt + 1
+                    if frame_end <= pos || frame_end >= e {
+                        break
+                    }
+                    pos = frame_end
                 }
                 packets[idx].app_proto = "WS"
-                packets[idx].info = "WS ${fr.opcode_name} ${fr.payload_len}B${if fr.masked { " masked" } else { " unmasked" }}"
-                if sessions[sidx].frames.len() < 64 {
-                    sessions[sidx].frames.push(fr)
+                packets[idx].info = if frame_count_in_pkt > 1 {
+                    "WS (${frame_count_in_pkt} coalesced frames) • $last_info"
+                } else {
+                    last_info
                 }
                 continue
             }

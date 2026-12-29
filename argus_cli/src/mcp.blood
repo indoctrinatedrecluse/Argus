@@ -20,6 +20,10 @@ priv fn mcp_tools_payload() -> str {
     s.push("{\"name\":\"argus_analyze_capture\",\"description\":\"Deterministically dissect and diagnose a PCAP/PCAPNG file and return the full JSON report (with ReplayManifest, CoverageGaps, CausalChains, TLS/HTTP/WS/DNS/DHCP, and EvidenceRefs).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"keylog_path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},")
     s.push("{\"name\":\"argus_summarize_evidence\",\"description\":\"Build a compact, citation-ready Markdown Evidence Bundle from a PCAP/PCAPNG file with optional IP/domain redaction.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"redact\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}},")
     s.push("{\"name\":\"argus_diff_captures\",\"description\":\"Compare baseline capture A against capture B and return host, rule, TLS, and DNS latency diffs as JSON.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"baseline_path\":{\"type\":\"string\"},\"compare_path\":{\"type\":\"string\"}},\"required\":[\"baseline_path\",\"compare_path\"]}},")
+    s.push("{\"name\":\"argus_filter_packets\",\"description\":\"Filter packets using ARGUS display-filter syntax (e.g. 'proto == dns', 'tcp.port == 443 && syn', 'has_finding') with pagination.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"offset\":{\"type\":\"integer\"}},\"required\":[\"path\",\"filter\"]}},")
+    s.push("{\"name\":\"argus_get_packet\",\"description\":\"Return full decoded record and byte spans for a single 1-indexed packet ID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"packet_id\":{\"type\":\"integer\"}},\"required\":[\"path\",\"packet_id\"]}},")
+    s.push("{\"name\":\"argus_follow_stream\",\"description\":\"Return reassembled TCP stream metadata and directional previews for a given flow ID.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"flow_id\":{\"type\":\"integer\"}},\"required\":[\"path\",\"flow_id\"]}},")
+    s.push("{\"name\":\"argus_explain_finding\",\"description\":\"Return all findings matching a rule ID (with exact EvidenceRefs, byte spans, and limitations).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"rule_id\":{\"type\":\"string\"}},\"required\":[\"path\",\"rule_id\"]}},")
     s.push("{\"name\":\"argus_list_devices\",\"description\":\"List optional Npcap adapters available for live capture on Windows.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},")
     s.push("{\"name\":\"argus_pktmon_status\",\"description\":\"Check built-in Windows pktmon availability, Administrator elevation status, and current driver state.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}")
     s.push("]}")
@@ -40,6 +44,14 @@ priv fn opt_bool_field(cur: std.json.Cursor, key: str) -> bool {
         cur.field(key)?.as_bool()?
     } catch {
         std.json.Bad { .. } => false
+    }
+}
+
+priv fn opt_u64_field(cur: std.json.Cursor, key: str, default_val: u64) -> u64 {
+    try {
+        cur.field(key)?.as_u64()?
+    } catch {
+        std.json.Bad { .. } => default_val
     }
 }
 
@@ -130,6 +142,138 @@ priv fn handle_mcp_tool_call(
             std.sys.IoError { .. } => write_mcp_tool_text(id_raw, "failed to read one or both captures", true)?
             std.Malformed { at } => write_mcp_tool_text(id_raw, "invalid PCAP/PCAPNG at offset $at", true)?
             std.json.Bad { .. } => write_mcp_tool_text(id_raw, "failed to encode diff JSON", true)?
+        }
+        return
+    }
+    if name == "argus_filter_packets" {
+        let path = if opt_str_field(args_cursor, "path") is .Some(p) { p } else {
+            write_mcp_tool_text(id_raw, "missing required argument: path", true)?
+            return
+        }
+        let flt = if opt_str_field(args_cursor, "filter") is .Some(f) { f } else { "" }
+        let limit = opt_u64_field(args_cursor, "limit", 50)
+        let offset = opt_u64_field(args_cursor, "offset", 0)
+        let safe_lim = if limit == 0 { 50 } else if limit > 200 { 200 } else { limit }
+        try {
+            let raw = std.sys.Fs.read(path)?
+            let rep = argus_core.analyze_capture(raw)?
+            let anom: Set<u64> = Set.new()
+            for f in rep.findings {
+                for ev in f.evidence { anom.insert(ev.packet_id) }
+            }
+            for p in rep.packets {
+                if p.is_malformed || p.is_truncated { anom.insert(p.id) }
+            }
+            let out = ""
+            let matched_total: u64 = 0
+            let emitted: u64 = 0
+            let syntax_ok = for p in rep.packets {
+                let (ok, hit) = argus_core.eval_display_filter(flt, p, anom.contains(p.id))
+                if !ok {
+                    break false
+                }
+                if hit {
+                    if matched_total >= offset && emitted < safe_lim {
+                        let proto = if p.app_proto.len() > 0 { p.app_proto.clone() } else if p.transport_proto.len() > 0 { p.transport_proto.clone() } else { p.net_proto.clone() }
+                        out.push("#${p.id} ${p.src_ip}:${p.src_port} -> ${p.dst_ip}:${p.dst_port} [${proto}] len=${p.origlen} ${p.info}\n")
+                        emitted = emitted + 1
+                    }
+                    matched_total = matched_total + 1
+                }
+            } else {
+                true
+            }
+            if !syntax_ok {
+                write_mcp_tool_text(id_raw, "invalid display filter expression: $flt", true)?
+            } else {
+                let hdr = "matched=$matched_total offset=$offset returned=$emitted\n"
+                write_mcp_tool_text(id_raw, "$hdr$out", false)?
+            }
+        } catch {
+            std.sys.IoError { .. } => write_mcp_tool_text(id_raw, "failed to read capture file", true)?
+            std.Malformed { at } => write_mcp_tool_text(id_raw, "invalid PCAP/PCAPNG at offset $at", true)?
+        }
+        return
+    }
+    if name == "argus_get_packet" {
+        let path = if opt_str_field(args_cursor, "path") is .Some(p) { p } else {
+            write_mcp_tool_text(id_raw, "missing required argument: path", true)?
+            return
+        }
+        let pid = opt_u64_field(args_cursor, "packet_id", 0)
+        try {
+            let raw = std.sys.Fs.read(path)?
+            let rep = argus_core.analyze_capture(raw)?
+            if pid == 0 || pid > rep.packets.len() {
+                write_mcp_tool_text(id_raw, "packet_id $pid out of range (1..${rep.packets.len()})", true)?
+            } else {
+                let pj = std.json.format_pretty(std.json.encode(rep.packets[pid - 1]))?
+                write_mcp_tool_text(id_raw, pj, false)?
+            }
+        } catch {
+            std.sys.IoError { .. } => write_mcp_tool_text(id_raw, "failed to read capture file", true)?
+            std.Malformed { at } => write_mcp_tool_text(id_raw, "invalid PCAP/PCAPNG at offset $at", true)?
+            std.json.Bad { .. } => write_mcp_tool_text(id_raw, "failed to encode packet JSON", true)?
+        }
+        return
+    }
+    if name == "argus_follow_stream" {
+        let path = if opt_str_field(args_cursor, "path") is .Some(p) { p } else {
+            write_mcp_tool_text(id_raw, "missing required argument: path", true)?
+            return
+        }
+        let fid = opt_u64_field(args_cursor, "flow_id", 0)
+        try {
+            let raw = std.sys.Fs.read(path)?
+            let rep = argus_core.analyze_capture(raw)?
+            let found: Option<argus_core.TcpStreamSummary> = .None
+            for st in rep.tcp_streams {
+                if st.flow_id == fid {
+                    found = .Some(st.clone())
+                    break
+                }
+            }
+            if found is .Some(st) {
+                let sj = std.json.format_pretty(std.json.encode(st))?
+                write_mcp_tool_text(id_raw, sj, false)?
+            } else {
+                write_mcp_tool_text(id_raw, "no TCP stream found for flow_id $fid", true)?
+            }
+        } catch {
+            std.sys.IoError { .. } => write_mcp_tool_text(id_raw, "failed to read capture file", true)?
+            std.Malformed { at } => write_mcp_tool_text(id_raw, "invalid PCAP/PCAPNG at offset $at", true)?
+            std.json.Bad { .. } => write_mcp_tool_text(id_raw, "failed to encode stream JSON", true)?
+        }
+        return
+    }
+    if name == "argus_explain_finding" {
+        let path = if opt_str_field(args_cursor, "path") is .Some(p) { p } else {
+            write_mcp_tool_text(id_raw, "missing required argument: path", true)?
+            return
+        }
+        let rid = if opt_str_field(args_cursor, "rule_id") is .Some(r) { r } else {
+            write_mcp_tool_text(id_raw, "missing required argument: rule_id", true)?
+            return
+        }
+        try {
+            let raw = std.sys.Fs.read(path)?
+            let rep = argus_core.analyze_capture(raw)?
+            let hits: Vec<argus_core.Finding> = []
+            for f in rep.findings {
+                if f.rule_id == rid {
+                    hits.push(f.clone())
+                }
+            }
+            if hits.len() == 0 {
+                write_mcp_tool_text(id_raw, "no findings matched rule_id '$rid'", true)?
+            } else {
+                let fj = std.json.format_pretty(std.json.encode(hits))?
+                write_mcp_tool_text(id_raw, fj, false)?
+            }
+        } catch {
+            std.sys.IoError { .. } => write_mcp_tool_text(id_raw, "failed to read capture file", true)?
+            std.Malformed { at } => write_mcp_tool_text(id_raw, "invalid PCAP/PCAPNG at offset $at", true)?
+            std.json.Bad { .. } => write_mcp_tool_text(id_raw, "failed to encode findings JSON", true)?
         }
         return
     }

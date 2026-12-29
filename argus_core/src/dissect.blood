@@ -117,7 +117,9 @@ priv fn peek_http_info(data: [u8], start: u64, end: u64) -> str {
         return ""
     }
     let s = std.text.from_utf8_lossy(data[start..line_end])
-    if s.starts_with("GET ") || s.starts_with("POST ") || s.starts_with("PUT ") || s.starts_with("DELETE ") || s.starts_with("HEAD ") || s.starts_with("OPTIONS ") || s.starts_with("HTTP/1.") {
+    if s.starts_with("PRI * HTTP/2.0") {
+        "HTTP/2 Preface"
+    } else if s.starts_with("GET ") || s.starts_with("POST ") || s.starts_with("PUT ") || s.starts_with("DELETE ") || s.starts_with("HEAD ") || s.starts_with("OPTIONS ") || s.starts_with("PATCH ") || s.starts_with("HTTP/1.") || s.starts_with("HTTP/2") {
         s
     } else {
         ""
@@ -167,36 +169,99 @@ pub fn dissect_packet(data: [u8], linktype: u32, raw: RawPacket) -> PacketRecord
     }
 
     let frame_end = raw.data_end
-    if linktype != 1u32 {
+    let l3_start = raw.data_start
+    let ethertype: u16 = 0u16
+
+    if linktype == 1u32 {
+        rec.link_proto = "ETH"
+        if frame_end - raw.data_start < 14 {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "ethernet header truncated"
+            return rec
+        }
+        l3_start = raw.data_start + 14
+        ethertype = read_u16_be(data, raw.data_start + 12)
+        // Handle up to two 802.1Q / 802.1ad QinQ VLAN tags (0x8100, 0x88a8).
+        let vlan_hops: u64 = 0
+        while (ethertype == 0x8100u16 || ethertype == 0x88a8u16) && vlan_hops < 2 {
+            if frame_end - l3_start < 4 {
+                rec.is_truncated = true
+                rec.is_malformed = true
+                rec.error_note = "vlan tag truncated"
+                return rec
+            }
+            ethertype = read_u16_be(data, l3_start + 2)
+            l3_start = l3_start + 4
+            vlan_hops = vlan_hops + 1
+        }
+    } else if linktype == 0u32 {
+        // BSD Loopback (DLT_NULL): 4-byte address family (LE or BE)
+        rec.link_proto = "LOOP"
+        if frame_end - raw.data_start < 4 {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "loopback header truncated"
+            return rec
+        }
+        let af_le = data[raw.data_start].to_u32()
+            | (data[raw.data_start + 1].to_u32() << 8)
+            | (data[raw.data_start + 2].to_u32() << 16)
+            | (data[raw.data_start + 3].to_u32() << 24)
+        let af_be = read_u32_be(data, raw.data_start)
+        let af = if af_le == 2u32 || af_le == 24u32 || af_le == 28u32 || af_le == 30u32 { af_le } else { af_be }
+        ethertype = if af == 2u32 {
+            0x0800u16
+        } else if af == 24u32 || af == 28u32 || af == 30u32 {
+            0x86ddu16
+        } else {
+            0u16
+        }
+        l3_start = raw.data_start + 4
+    } else if linktype == 101u32 {
+        // Raw IP (DLT_RAW): detect IPv4/IPv6 from version nibble
+        rec.link_proto = "RAW"
+        if frame_end <= raw.data_start {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "raw ip frame empty"
+            return rec
+        }
+        let ver = (data[raw.data_start] >> 4) & 0x0fu8
+        ethertype = if ver == 4u8 { 0x0800u16 } else if ver == 6u8 { 0x86ddu16 } else { 0u16 }
+        l3_start = raw.data_start
+    } else if linktype == 113u32 {
+        // Linux cooked capture v1 (DLT_LINUX_SLL): 16-byte header, protocol at bytes 14..16
+        rec.link_proto = "SLL"
+        if frame_end - raw.data_start < 16 {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "sll header truncated"
+            return rec
+        }
+        ethertype = read_u16_be(data, raw.data_start + 14)
+        l3_start = raw.data_start + 16
+    } else if linktype == 276u32 {
+        // Linux cooked capture v2 (DLT_LINUX_SLL2): 20-byte header, protocol at bytes 0..2
+        rec.link_proto = "SLL2"
+        if frame_end - raw.data_start < 20 {
+            rec.is_truncated = true
+            rec.is_malformed = true
+            rec.error_note = "sll2 header truncated"
+            return rec
+        }
+        ethertype = read_u16_be(data, raw.data_start)
+        l3_start = raw.data_start + 20
+    } else {
         rec.error_note = "unsupported linktype"
         rec.info = "linktype=$linktype"
         return rec
     }
 
-    rec.link_proto = "ETH"
-    if frame_end - raw.data_start < 14 {
-        rec.is_truncated = true
-        rec.is_malformed = true
-        rec.error_note = "ethernet header truncated"
-        return rec
+    if l3_start > raw.data_start {
+        rec.has_l2_span = true
+        rec.l2_span = ByteSpan { start: raw.data_start, end: l3_start }
     }
-
-    let l3_start = raw.data_start + 14
-    let ethertype = read_u16_be(data, raw.data_start + 12)
-    // Handle single 802.1Q VLAN tag (0x8100).
-    if ethertype == 0x8100u16 {
-        if frame_end - l3_start < 4 {
-            rec.is_truncated = true
-            rec.is_malformed = true
-            rec.error_note = "vlan tag truncated"
-            return rec
-        }
-        ethertype = read_u16_be(data, l3_start + 2)
-        l3_start = l3_start + 4
-    }
-
-    rec.has_l2_span = true
-    rec.l2_span = ByteSpan { start: raw.data_start, end: l3_start }
 
     let l4_proto: u8 = 0
     let l4_start: u64 = frame_end
@@ -489,7 +554,22 @@ pub fn dissect_packet(data: [u8], linktype: u32, raw: RawPacket) -> PacketRecord
         rec.has_l4_span = true
         rec.l4_span = ByteSpan { start: l4_start, end: l3_payload_end }
         if avail >= 2 {
-            rec.info = "ICMPv6 type=${data[l4_start].to_u64()} code=${data[l4_start + 1].to_u64()}"
+            let t6 = data[l4_start].to_u64()
+            let c6 = data[l4_start + 1].to_u64()
+            rec.info = match t6 {
+                1 => "Destination unreachable (code $c6)",
+                2 => "Packet too big",
+                3 => "Time exceeded (code $c6)",
+                4 => "Parameter problem (code $c6)",
+                128 => "Echo request",
+                129 => "Echo reply",
+                133 => "Router Solicitation (NDP)",
+                134 => "Router Advertisement (NDP)",
+                135 => "Neighbor Solicitation (NDP)",
+                136 => "Neighbor Advertisement (NDP)",
+                137 => "Redirect (NDP)",
+                _ => "ICMPv6 type=$t6 code=$c6",
+            }
         }
     }
 

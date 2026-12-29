@@ -44,6 +44,7 @@ static int validate_safe_arg(const uint8_t *s, uint64_t len, size_t max_len) {
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 
 /* Minimal ABI-compatible subset of pcap_if_t from Npcap/libpcap headers. */
 typedef struct argus_pcap_if {
@@ -462,6 +463,80 @@ int64_t argus_save_file_dialog(uint8_t *buf, uint64_t cap) {
     return wide_to_utf8_buf(file_buf, buf, cap);
 }
 
+int64_t argus_save_pcap_dialog(uint8_t *buf, uint64_t cap) {
+    if (!buf || cap == 0) {
+        return -1;
+    }
+    wchar_t file_buf[4096];
+    wcscpy(file_buf, L"argus_filtered.pcap");
+
+    OPENFILENAMEW ofn;
+    ZeroMemory(&ofn, sizeof(ofn));
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = GetForegroundWindow();
+    ofn.lpstrFilter = L"PCAP Captures (*.pcap)\0*.pcap\0All Files (*.*)\0*.*\0";
+    ofn.lpstrDefExt = L"pcap";
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = (DWORD)(sizeof(file_buf) / sizeof(file_buf[0]));
+    ofn.lpstrTitle = L"Export Filtered PCAP Capture";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+    if (!GetSaveFileNameW(&ofn)) {
+        return 0;
+    }
+    return wide_to_utf8_buf(file_buf, buf, cap);
+}
+
+int32_t argus_copy_clipboard(const uint8_t *text, uint64_t len) {
+    if (!text) {
+        return -1;
+    }
+    int wlen = (len == 0) ? 1 : (MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, NULL, 0) + 1);
+    if (wlen <= 0) {
+        return -2;
+    }
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)wlen * sizeof(wchar_t));
+    if (!hmem) {
+        return -3;
+    }
+    wchar_t *dst = (wchar_t *)GlobalLock(hmem);
+    if (!dst) {
+        GlobalFree(hmem);
+        return -4;
+    }
+    if (len > 0) {
+        MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, dst, wlen - 1);
+    }
+    dst[wlen - 1] = L'\0';
+    GlobalUnlock(hmem);
+
+    if (!OpenClipboard(GetForegroundWindow())) {
+        GlobalFree(hmem);
+        return -5;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, hmem)) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return -6;
+    }
+    CloseClipboard();
+    return 0;
+}
+
+int32_t argus_relaunch_elevated(void) {
+    wchar_t exe_path[4096];
+    DWORD n = GetModuleFileNameW(NULL, exe_path, (DWORD)(sizeof(exe_path) / sizeof(exe_path[0])));
+    if (n == 0 || n >= (DWORD)(sizeof(exe_path) / sizeof(exe_path[0]))) {
+        return -1;
+    }
+    HINSTANCE res = ShellExecuteW(GetForegroundWindow(), L"runas", exe_path, NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)res <= 32) {
+        return -2;
+    }
+    return 0;
+}
+
 int32_t argus_system_dpi(void) {
     typedef UINT (WINAPI *pfn_GetDpiForSystem)(void);
     HMODULE u32 = GetModuleHandleA("user32.dll");
@@ -498,6 +573,9 @@ int32_t argus_pktmon_stop(void) { return -10; }
 int32_t argus_pktmon_etl2pcap(const uint8_t *etl_path, uint64_t etl_len, const uint8_t *out_path, uint64_t out_len) { (void)etl_path; (void)etl_len; (void)out_path; (void)out_len; return -10; }
 int64_t argus_open_file_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
 int64_t argus_save_file_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
+int64_t argus_save_pcap_dialog(uint8_t *buf, uint64_t cap) { (void)buf; (void)cap; return 0; }
+int32_t argus_copy_clipboard(const uint8_t *text, uint64_t len) { (void)text; (void)len; return -10; }
+int32_t argus_relaunch_elevated(void) { return -10; }
 int32_t argus_system_dpi(void) { return 96; }
 
 #endif

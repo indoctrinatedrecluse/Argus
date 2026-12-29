@@ -1,0 +1,274 @@
+namespace argus_core
+
+priv fn b1_push_u16_be(mut b: Vec<u8>, v: u16) {
+    b.push(((v >> 8) & 0xffu16).to_u8())
+    b.push((v & 0xffu16).to_u8())
+}
+
+priv fn b1_push_u32_be(mut b: Vec<u8>, v: u32) {
+    b.push(((v >> 24) & 0xffu32).to_u8())
+    b.push(((v >> 16) & 0xffu32).to_u8())
+    b.push(((v >> 8) & 0xffu32).to_u8())
+    b.push((v & 0xffu32).to_u8())
+}
+
+priv fn b1_ipv4_udp_bytes(src_last: u8, dst_last: u8, sport: u16, dport: u16, payload: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let udp_len = (8 + payload.len()).to_u16()
+    let ip_len = (20 + udp_len.to_u64()).to_u16()
+    b.push(0x45u8); b.push(0u8)
+    b1_push_u16_be(mut b, ip_len)
+    b1_push_u16_be(mut b, 1u16)
+    b1_push_u16_be(mut b, 0u16)
+    b.push(64u8); b.push(17u8)
+    b1_push_u16_be(mut b, 0u16)
+    b.push(10u8); b.push(0u8); b.push(0u8); b.push(src_last)
+    b.push(10u8); b.push(0u8); b.push(0u8); b.push(dst_last)
+    b1_push_u16_be(mut b, sport)
+    b1_push_u16_be(mut b, dport)
+    b1_push_u16_be(mut b, udp_len)
+    b1_push_u16_be(mut b, 0u16)
+    for x in payload { b.push(x) }
+    b
+}
+
+test "dissect supports loopback, raw ip, linux sll, sll2, and qinq vlan" {
+    let ip = b1_ipv4_udp_bytes(1u8, 2u8, 5000u16, 53u16, [0u8, 1u8, 2u8, 3u8])
+
+    // Raw IP (linktype 101)
+    let r_raw = dissect_packet(ip, 101u32, RawPacket { id: 1, ts_sec: 1, ts_subsec: 0, ts_ns: 1, caplen: ip.len().to_u32(), origlen: ip.len().to_u32(), data_start: 0, data_end: ip.len(), linktype: 101u32, truncated_in_file: false })
+    assert r_raw.link_proto == "RAW"
+    assert r_raw.net_proto == "IPv4"
+    assert r_raw.transport_proto == "UDP"
+
+    // BSD Loopback (linktype 0, AF_INET=2 LE)
+    let loop_f: Vec<u8> = [2u8, 0u8, 0u8, 0u8]
+    for x in ip { loop_f.push(x) }
+    let r_loop = dissect_packet(loop_f, 0u32, RawPacket { id: 2, ts_sec: 1, ts_subsec: 0, ts_ns: 2, caplen: loop_f.len().to_u32(), origlen: loop_f.len().to_u32(), data_start: 0, data_end: loop_f.len(), linktype: 0u32, truncated_in_file: false })
+    assert r_loop.link_proto == "LOOP"
+    assert r_loop.net_proto == "IPv4"
+    assert r_loop.dst_port == 53u16
+
+    // Linux SLL (linktype 113)
+    let sll_f: Vec<u8> = [0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0x08u8, 0x00u8]
+    for x in ip { sll_f.push(x) }
+    let r_sll = dissect_packet(sll_f, 113u32, RawPacket { id: 3, ts_sec: 1, ts_subsec: 0, ts_ns: 3, caplen: sll_f.len().to_u32(), origlen: sll_f.len().to_u32(), data_start: 0, data_end: sll_f.len(), linktype: 113u32, truncated_in_file: false })
+    assert r_sll.link_proto == "SLL"
+    assert r_sll.net_proto == "IPv4"
+
+    // Linux SLL2 (linktype 276)
+    let sll2_f: Vec<u8> = [0x08u8, 0x00u8, 0, 0, 0, 0, 0, 1, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0]
+    for x in ip { sll2_f.push(x) }
+    let r_sll2 = dissect_packet(sll2_f, 276u32, RawPacket { id: 4, ts_sec: 1, ts_subsec: 0, ts_ns: 4, caplen: sll2_f.len().to_u32(), origlen: sll2_f.len().to_u32(), data_start: 0, data_end: sll2_f.len(), linktype: 276u32, truncated_in_file: false })
+    assert r_sll2.link_proto == "SLL2"
+    assert r_sll2.net_proto == "IPv4"
+
+    // Ethernet + QinQ (0x88a8 + 0x8100)
+    let qinq_f: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x88u8, 0xa8u8, 0, 10u8, 0x81u8, 0x00u8, 0, 20u8, 0x08u8, 0x00u8]
+    for x in ip { qinq_f.push(x) }
+    let r_q = dissect_packet(qinq_f, 1u32, RawPacket { id: 5, ts_sec: 1, ts_subsec: 0, ts_ns: 5, caplen: qinq_f.len().to_u32(), origlen: qinq_f.len().to_u32(), data_start: 0, data_end: qinq_f.len(), linktype: 1u32, truncated_in_file: false })
+    assert r_q.link_proto == "ETH"
+    assert r_q.net_proto == "IPv4"
+    assert r_q.l2_span.end == 22
+}
+
+test "icmpv6 neighbor solicitation label and ipv4 fragment reassembly" {
+    // ICMPv6 Neighbor Solicitation (type 135) over IPv6
+    let v6: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x86u8, 0xddu8]
+    b1_push_u32_be(mut v6, 0x60000000u32)
+    b1_push_u16_be(mut v6, 8u16)
+    v6.push(58u8); v6.push(255u8)
+    for _ in 0..32 { v6.push(0u8) }
+    v6.push(135u8); v6.push(0u8); b1_push_u16_be(mut v6, 0u16); b1_push_u32_be(mut v6, 0u32)
+    let p_nd = dissect_packet(v6, 1u32, RawPacket { id: 1, ts_sec: 1, ts_subsec: 0, ts_ns: 1, caplen: v6.len().to_u32(), origlen: v6.len().to_u32(), data_start: 0, data_end: v6.len(), linktype: 1u32, truncated_in_file: false })
+    assert p_nd.transport_proto == "ICMPv6"
+    assert p_nd.info.contains("Neighbor Solicitation")
+
+    // Complete 2-fragment IPv4 datagram
+    let empty = ByteSpan { start: 0, end: 0 }
+    let frags: Vec<PacketRecord> = [
+        PacketRecord {
+            id: 1, ts_sec: 1, ts_subsec: 0, ts_ns: 1, caplen: 40, origlen: 40, data_span: empty,
+            link_proto: "ETH", net_proto: "IPv4", transport_proto: "", app_proto: "",
+            src_ip: "10.0.0.1", dst_ip: "10.0.0.2", src_port: 0u16, dst_port: 0u16,
+            ip_id: 99u16, ip_frag_offset: 0u16, ip_more_fragments: true, is_fragment: true,
+            tcp_seq: 0u32, tcp_ack: 0u32, tcp_flags: 0u8, tcp_window: 0u16, payload_len: 16,
+            has_l2_span: false, l2_span: empty, has_l3_span: false, l3_span: empty,
+            has_l4_span: false, l4_span: empty, has_payload_span: false, payload_span: empty,
+            is_truncated: false, is_malformed: false, info: "", error_note: "",
+        },
+        PacketRecord {
+            id: 2, ts_sec: 1, ts_subsec: 0, ts_ns: 2, caplen: 32, origlen: 32, data_span: empty,
+            link_proto: "ETH", net_proto: "IPv4", transport_proto: "", app_proto: "",
+            src_ip: "10.0.0.1", dst_ip: "10.0.0.2", src_port: 0u16, dst_port: 0u16,
+            ip_id: 99u16, ip_frag_offset: 16u16, ip_more_fragments: false, is_fragment: true,
+            tcp_seq: 0u32, tcp_ack: 0u32, tcp_flags: 0u8, tcp_window: 0u16, payload_len: 12,
+            has_l2_span: false, l2_span: empty, has_l3_span: false, l3_span: empty,
+            has_l4_span: false, l4_span: empty, has_payload_span: false, payload_span: empty,
+            is_truncated: false, is_malformed: false, info: "", error_note: "",
+        },
+    ]
+    let dgrams = reassemble_ip_fragments(frags)
+    assert dgrams.len() == 1
+    assert dgrams[0].complete
+    assert dgrams[0].total_bytes == 28
+    assert !dgrams[0].has_overlap
+}
+
+test "export filtered pcap round-trips through analyze_capture" {
+    let raw = std.bytes.Bytes.new()
+    let ip = b1_ipv4_udp_bytes(1u8, 2u8, 5000u16, 53u16, [0x12u8, 0x34u8, 0x01u8, 0x00u8, 0, 0, 0, 0, 0, 0, 0, 0])
+    let eth: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x08u8, 0x00u8]
+    for x in ip { eth.push(x) }
+    raw.push_bytes(eth)
+    let empty = ByteSpan { start: 0, end: eth.len() }
+    let pkts: Vec<PacketRecord> = [
+        PacketRecord {
+            id: 1, ts_sec: 10, ts_subsec: 0, ts_ns: 10000000000, caplen: eth.len().to_u32(), origlen: eth.len().to_u32(), data_span: empty,
+            link_proto: "ETH", net_proto: "IPv4", transport_proto: "UDP", app_proto: "DNS",
+            src_ip: "10.0.0.1", dst_ip: "10.0.0.2", src_port: 5000u16, dst_port: 53u16,
+            ip_id: 1u16, ip_frag_offset: 0u16, ip_more_fragments: false, is_fragment: false,
+            tcp_seq: 0u32, tcp_ack: 0u32, tcp_flags: 0u8, tcp_window: 0u16, payload_len: 12,
+            has_l2_span: true, l2_span: empty, has_l3_span: true, l3_span: empty,
+            has_l4_span: true, l4_span: empty, has_payload_span: true, payload_span: empty,
+            is_truncated: false, is_malformed: false, info: "", error_note: "",
+        },
+    ]
+    let pcap = export_filtered_pcap(raw.view_of(), pkts, [0], 1u32)
+    let rep = analyze_capture(pcap)?
+    assert rep.capture.packet_count == 1
+    assert rep.packets[0].dst_port == 53u16
+}
+
+priv fn b1_pkt_tcp(id: u64, sport: u16, dport: u16, payload_start: u64, payload_end: u64, app: str) -> PacketRecord {
+    let sp = ByteSpan { start: payload_start, end: payload_end }
+    PacketRecord {
+        id: id, ts_sec: id, ts_subsec: 0, ts_ns: id * 1000000000,
+        caplen: (payload_end - payload_start).to_u32(), origlen: (payload_end - payload_start).to_u32(),
+        data_span: sp, link_proto: "ETH", net_proto: "IPv4", transport_proto: "TCP", app_proto: app.clone(),
+        src_ip: "10.0.0.1", dst_ip: "10.0.0.2", src_port: sport, dst_port: dport,
+        ip_id: 1u16, ip_frag_offset: 0u16, ip_more_fragments: false, is_fragment: false,
+        tcp_seq: 100u32, tcp_ack: 1u32, tcp_flags: 0x18u8, tcp_window: 65535u16,
+        payload_len: payload_end - payload_start,
+        has_l2_span: false, l2_span: sp, has_l3_span: false, l3_span: sp,
+        has_l4_span: false, l4_span: sp, has_payload_span: true, payload_span: sp,
+        is_truncated: false, is_malformed: false, info: "", error_note: "",
+    }
+}
+
+test "coalesced websocket frames decode in single packet" {
+    let buf = std.bytes.Bytes.new()
+    let req = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    let r1_start = buf.len()
+    buf.push_str(req)
+    let r1_end = buf.len()
+
+    let resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"
+    let r2_start = buf.len()
+    buf.push_str(resp)
+    let r2_end = buf.len()
+
+    // Two unmasked server->client text frames coalesced into one TCP payload: "hi" and "ok"
+    let ws_start = buf.len()
+    buf.push_bytes([0x81u8, 0x02u8, 104u8, 105u8, 0x81u8, 0x02u8, 111u8, 107u8])
+    let ws_end = buf.len()
+
+    let p1 = b1_pkt_tcp(1, 50000u16, 80u16, r1_start, r1_end, "HTTP")
+    let p2 = b1_pkt_tcp(2, 80u16, 50000u16, r2_start, r2_end, "HTTP")
+    p2.src_ip = "10.0.0.2"; p2.dst_ip = "10.0.0.1"
+    let p3 = b1_pkt_tcp(3, 80u16, 50000u16, ws_start, ws_end, "")
+    p3.src_ip = "10.0.0.2"; p3.dst_ip = "10.0.0.1"
+    let pkts: Vec<PacketRecord> = [p1, p2, p3]
+    let sessions = analyze_websocket_sessions(buf.view_of(), mut pkts, [1, 1, 1])
+    assert sessions.len() == 1
+    assert sessions[0].total_frames == 2
+    assert sessions[0].text_frames == 2
+    assert sessions[0].frames[0].preview == "hi"
+    assert sessions[0].frames[1].preview == "ok"
+    assert pkts[2].info.contains("2 coalesced frames")
+}
+
+test "http chunked encoding and http2 preface detected" {
+    let buf = std.bytes.Bytes.new()
+    let req = "GET /stream HTTP/1.1\r\nHost: a.test\r\n\r\n"
+    let s1 = buf.len(); buf.push_str(req); let e1 = buf.len()
+    let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n"
+    let s2 = buf.len(); buf.push_str(resp); let e2 = buf.len()
+    let p1 = b1_pkt_tcp(1, 50000u16, 80u16, s1, e1, "HTTP")
+    let p2 = b1_pkt_tcp(2, 80u16, 50000u16, s2, e2, "HTTP")
+    p2.src_ip = "10.0.0.2"; p2.dst_ip = "10.0.0.1"
+    let txns = analyze_http_transactions(buf.view_of(), [p1, p2], [1, 1])
+    assert txns.len() == 1
+    assert txns[0].is_chunked
+
+    // HTTP/2 preface check via dissect_packet
+    let preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+    let f: Vec<u8> = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0x08u8, 0x00u8]
+    let pbytes = std.bytes.of_str(preface)
+    let tcp_len = (20 + pbytes.len()).to_u16()
+    let ip_len = (20 + tcp_len.to_u64()).to_u16()
+    f.push(0x45u8); f.push(0u8); b1_push_u16_be(mut f, ip_len)
+    b1_push_u16_be(mut f, 1u16); b1_push_u16_be(mut f, 0u16)
+    f.push(64u8); f.push(6u8); b1_push_u16_be(mut f, 0u16)
+    f.push(10u8); f.push(0u8); f.push(0u8); f.push(1u8)
+    f.push(10u8); f.push(0u8); f.push(0u8); f.push(2u8)
+    b1_push_u16_be(mut f, 50000u16); b1_push_u16_be(mut f, 80u16)
+    b1_push_u32_be(mut f, 1u32); b1_push_u32_be(mut f, 1u32)
+    f.push(0x50u8); f.push(0x18u8); b1_push_u16_be(mut f, 65535u16)
+    b1_push_u16_be(mut f, 0u16); b1_push_u16_be(mut f, 0u16)
+    for b in pbytes { f.push(b) }
+    let r = dissect_packet(f, 1u32, RawPacket { id: 1, ts_sec: 1, ts_subsec: 0, ts_ns: 1, caplen: f.len().to_u32(), origlen: f.len().to_u32(), data_start: 0, data_end: f.len(), linktype: 1u32, truncated_in_file: false })
+    assert r.app_proto == "HTTP"
+    assert r.info.contains("HTTP/2 Preface")
+}
+
+test "dns over tcp detects edns0 opt arcount" {
+    let msg: Vec<u8> = []
+    // DNS message with arcount=1 for EDNS0 OPT
+    let body: Vec<u8> = []
+    b1_push_u16_be(mut body, 0xabcdu16)
+    b1_push_u16_be(mut body, 0x0100u16)
+    b1_push_u16_be(mut body, 1u16)
+    b1_push_u16_be(mut body, 0u16)
+    b1_push_u16_be(mut body, 0u16)
+    b1_push_u16_be(mut body, 1u16) // ARCOUNT = 1
+    body.push(1u8); body.push(97u8); body.push(0u8) // "a"
+    b1_push_u16_be(mut body, 1u16); b1_push_u16_be(mut body, 1u16)
+    b1_push_u16_be(mut msg, body.len().to_u16())
+    for b in body { msg.push(b) }
+    let p = b1_pkt_tcp(1, 50000u16, 53u16, 0, msg.len(), "DNS")
+    let txns = correlate_dns(msg, [p], [1])
+    assert txns.len() == 1
+    assert txns[0].qname == "a"
+    assert txns[0].parse_note.contains("EDNS/OPT ar=1")
+}
+
+test "tls 1.3 keyupdate switches to traffic secret epoch 1" {
+    let sec0: Vec<u8> = Vec.filled(32, 0x11u8)
+    let sec1: Vec<u8> = Vec.filled(32, 0x22u8)
+    let .Some((k0, iv0)) = derive_tls13_key_iv(sec0, false, 16) else { assert false; return }
+    let .Some((k1, iv1)) = derive_tls13_key_iv(sec1, false, 16) else { assert false; return }
+
+    let r0 = seal_tls13_record(sec0, false, 16, false, 0, 23u8, std.bytes.of_str("ep0"))?
+    let r1 = seal_tls13_record(sec1, false, 16, false, 0, 23u8, std.bytes.of_str("ep1"))?
+
+    let stream: Vec<u8> = []
+    let r0_start = stream.len()
+    for b in r0 { stream.push(b) }
+    let r0_end = stream.len()
+
+    let r1_start = stream.len()
+    for b in r1 { stream.push(b) }
+    let r1_end = stream.len()
+
+    let chunks: Vec<TlsChunk> = [
+        TlsChunk { packet_id: 1, span: ByteSpan { start: r0_start, end: r0_end }, offset: r0_start, len: r0_end - r0_start },
+        TlsChunk { packet_id: 2, span: ByteSpan { start: r1_start, end: r1_end }, offset: r1_start, len: r1_end - r1_start },
+    ]
+    let epochs: Vec<(Vec<u8>, [u8; 12])> = [(k0, iv0), (k1, iv1)]
+    let dec = decrypt_tls13_stream(stream, chunks, 1, "C->S", .None, epochs, false)
+    assert dec.len() == 2
+    assert dec[0].plaintext_preview == "ep0"
+    assert dec[1].plaintext_preview == "ep1"
+    assert dec[1].note.contains("KeyUpdate epoch 1")
+}

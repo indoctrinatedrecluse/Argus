@@ -9,10 +9,10 @@ pub struct FlowTrackResult {
     pub dup_ack_packet_ids: Vec<u64>
 }
 
+@derive(Copy)
 priv struct DirState {
     has_seq: bool = false
     next_seq: u32 = 0
-    ooo: Vec<(u32, u32)> = []
     has_ack: bool = false
     last_ack: u32 = 0
     last_win: u16 = 0
@@ -46,6 +46,8 @@ pub fn track_flows(packets: [PacketRecord]) -> FlowTrackResult {
     let flows: Vec<FlowSummary> = []
     let fwd_states: Vec<DirState> = []
     let rev_states: Vec<DirState> = []
+    let fwd_ooo: Vec<Vec<(u32, u32)>> = []
+    let rev_ooo: Vec<Vec<(u32, u32)>> = []
     let packet_flow_ids: Vec<u64> = []
     let retransmit_packet_ids: Vec<u64> = []
     let dup_ack_packet_ids: Vec<u64> = []
@@ -87,6 +89,8 @@ pub fn track_flows(packets: [PacketRecord]) -> FlowTrackResult {
             })
             fwd_states.push(DirState {})
             rev_states.push(DirState {})
+            fwd_ooo.push([])
+            rev_ooo.push([])
         }
 
         flows[flow_idx].packets = flows[flow_idx].packets + 1
@@ -94,7 +98,7 @@ pub fn track_flows(packets: [PacketRecord]) -> FlowTrackResult {
         flows[flow_idx].last_ts_ns = pkt.ts_ns
 
         let is_forward = src_ep == flows[flow_idx].endpoint_a
-        let st = if is_forward { fwd_states[flow_idx].clone() } else { rev_states[flow_idx].clone() }
+        let st = if is_forward { fwd_states[flow_idx] } else { rev_states[flow_idx] }
 
         if pkt.transport_proto == "TCP" && !pkt.is_malformed && pkt.has_l4_span {
             let is_syn = tcp_flag(pkt.tcp_flags, 0x02u8)
@@ -104,7 +108,7 @@ pub fn track_flows(packets: [PacketRecord]) -> FlowTrackResult {
 
             if is_syn && is_ack {
                 flows[flow_idx].syn_ack_count = flows[flow_idx].syn_ack_count + 1
-                let peer_st = if is_forward { rev_states[flow_idx].clone() } else { fwd_states[flow_idx].clone() }
+                let peer_st = if is_forward { rev_states[flow_idx] } else { fwd_states[flow_idx] }
                 if !flows[flow_idx].handshake_rtt_known && peer_st.has_syn_ts && pkt.ts_ns >= peer_st.syn_ts_ns {
                     flows[flow_idx].handshake_rtt_us = (pkt.ts_ns - peer_st.syn_ts_ns) / 1000
                     flows[flow_idx].handshake_rtt_known = true
@@ -149,9 +153,17 @@ pub fn track_flows(packets: [PacketRecord]) -> FlowTrackResult {
                     } else if d0 == 0 {
                         st.next_seq = wrap_add_u32(pkt.tcp_seq, seg_len.to_u32())
                         need_drain = true
-                    } else if st.ooo.len() < 64 {
+                    } else {
                         // Future sequence range (out-of-order): bounded queue prevents DoS / O(n^2) growth.
-                        st.ooo.push((pkt.tcp_seq, seg_len.to_u32()))
+                        if is_forward {
+                            if fwd_ooo[flow_idx].len() < 64 {
+                                fwd_ooo[flow_idx].push((pkt.tcp_seq, seg_len.to_u32()))
+                            }
+                        } else {
+                            if rev_ooo[flow_idx].len() < 64 {
+                                rev_ooo[flow_idx].push((pkt.tcp_seq, seg_len.to_u32()))
+                            }
+                        }
                     }
                 } else {
                     st.has_seq = true
@@ -160,24 +172,33 @@ pub fn track_flows(packets: [PacketRecord]) -> FlowTrackResult {
                 }
                 if need_drain {
                     let progressed = true
-                    while progressed && st.ooo.len() > 0 {
+                    while progressed {
+                        let ooo_len = if is_forward { fwd_ooo[flow_idx].len() } else { rev_ooo[flow_idx].len() }
+                        if ooo_len == 0 {
+                            break
+                        }
                         progressed = false
-                        let found: u64 = for oi in 0..st.ooo.len() {
-                            let r = st.ooo[oi]
+                        let found: u64 = 0
+                        for oi in 0..ooo_len {
+                            let r = if is_forward { fwd_ooo[flow_idx][oi] } else { rev_ooo[flow_idx][oi] }
                             let od0 = seq_diff_u32(r.0, st.next_seq)
                             let od1 = od0 + r.1.to_i64()
                             if od0 <= 0 {
                                 if od1 > 0 { st.next_seq = wrap_add_u32(r.0, r.1) }
-                                break oi + 1
+                                found = oi + 1
+                                break
                             }
-                        } else {
-                            0
                         }
                         if found > 0 {
                             let hit_ix = found - 1
-                            let last = st.ooo.len() - 1
-                            if hit_ix != last { st.ooo[hit_ix] = st.ooo[last] }
-                            let _ = try { st.ooo.pop()? } catch { std.NotFound { .. } => (0u32, 0u32) }
+                            let last = ooo_len - 1
+                            if is_forward {
+                                if hit_ix != last { fwd_ooo[flow_idx][hit_ix] = fwd_ooo[flow_idx][last] }
+                                let _ = try { fwd_ooo[flow_idx].pop()? } catch { std.NotFound { .. } => (0u32, 0u32) }
+                            } else {
+                                if hit_ix != last { rev_ooo[flow_idx][hit_ix] = rev_ooo[flow_idx][last] }
+                                let _ = try { rev_ooo[flow_idx].pop()? } catch { std.NotFound { .. } => (0u32, 0u32) }
+                            }
                             progressed = true
                         }
                     }
