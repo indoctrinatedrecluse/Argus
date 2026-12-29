@@ -29,7 +29,7 @@ First public `1.0.0` release of **ARGUS** — a Blood-first, deterministic netwo
   - Bring-Your-Own-Key support for OpenAI, OpenRouter, DeepSeek, Gemini/Google AI Studio, and Ollama/local endpoints with custom endpoint URLs and standard Markdown rendering.
   - Non-authoritative evidence bundling (~12 KiB severity/latency-ranked), redaction preview, multi-turn conversation memory, SSE streaming, clickable packet/flow/rule citations, and persistent per-capture history.
   - OS TLS transport only (WinHTTP/Schannel on Windows; dynamic `dlopen` `libcurl` + `pthread` workers on POSIX) with immediate volatile auth-buffer wiping.
-  - Theme-consistent **Version & Updates** auto-updater inside Settings: checks GitHub Releases `update-manifest.json` over HTTPS, strictly allows trusted GitHub release hosts, downloads the installer, verifies mandatory SHA-256 against the manifest before enabling launch (deleting on mismatch), and supports opt-in update checks on launch.
+  - Theme-consistent **Version & Updates** auto-updater inside Settings: checks GitHub Releases `update-manifest.json` over HTTPS, strictly allows trusted GitHub release hosts, downloads asynchronously with a theme-consistent progress bar (KB/MB, %, Cancel), verifies mandatory SHA-256 against the manifest before enabling launch (deleting on mismatch), auto-detects and passes the current install directory (`/DIR=`) to update in place, and supports opt-in update checks on launch.
 - **CLI & MCP Server (`argus_cli`):**
   - Deterministic JSON capture analysis, `--diff`, `--keylog`, `--devices`, `--pktmon-status`, `--etl2pcap`, `--version`, and stdio JSON-RPC 2.0 `--mcp` server with 9 forensic tools.
 - **Responsive GPU-Accelerated Desktop UI (`argus_ui`):**
@@ -39,9 +39,9 @@ First public `1.0.0` release of **ARGUS** — a Blood-first, deterministic netwo
   - Complete in-app Documentation tab kept in sync with all features, rules, CLI flags, MCP tools, and limitations.
 - **Packaging, Fixtures & CI/CD:**
   - Deterministic Blood-themed vector icon (`assets/argus.png`, `assets/argus.ico`) embedded via pure Win32 resource updater.
-  - Inno Setup 6 Windows installer (`installer/argus.iss`) with per-user install default, Start Menu/Desktop/PATH options, optional `.pcap`/`.pcapng` file association, and Control Panel uninstall entry with icon.
+  - Inno Setup 6 Windows installer (`installer/argus.iss`) with custom install directory page, auto-detection of previous install dir (`UsePreviousAppDir=yes` / `/DIR=`), Start Menu and Desktop shortcut checkboxes, PATH option, optional `.pcap`/`.pcapng` file association, optional launch-after-install checkbox, and Control Panel uninstall entry with icon.
   - 5 synthetic RFC-layout test fixtures in `fixtures/` (`mixed_protocols.pcap`, `tcp_anomalies.pcap`, `dns_http_arp.pcap`, `tls_ws_vlan.pcap`, `pcapng_frags.pcapng`).
-  - Tag-triggered GitHub Actions release workflow publishing portable zip, Windows setup exe, `SHA256SUMS.txt`, and `update-manifest.json`.
+  - Tag-triggered cross-platform GitHub Actions release workflow building **Windows x64** (portable zip + setup exe), **Linux x64** (portable `.tar.gz`), and **macOS arm64** (portable `.tar.gz`), plus unified `SHA256SUMS.txt` and `update-manifest.json`.
 
 ### Changed
 - Bumped canonical `engine_version` and `rule_set_version` to `1.0.0` (displayed in Settings, status bar, CLI `--version`, reports, and installer).

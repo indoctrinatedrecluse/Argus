@@ -138,6 +138,8 @@ pub enum Msg {
     UpdatePollTick
     CancelUpdateCheck
     DownloadUpdate
+    UpdateDlPollTick
+    CancelUpdateDownload
     InstallVerifiedUpdate
     FilterByProtoName(str)
     SelectDocSection(DocSection)
@@ -240,6 +242,11 @@ pub struct AppState {
     pub update_available: bool = false
     pub update_manifest: Option<argus_ai.UpdateManifest> = .None
     pub update_verified_path: str = ""
+    pub update_dl_job: u64 = 0
+    pub update_dl_active: bool = false
+    pub update_dl_path: str = ""
+    pub update_dl_bytes: u64 = 0
+    pub update_dl_total: u64 = 0
     pub report: argus_core.AnalysisReport
     pub caches: UiCaches
 }
@@ -1781,17 +1788,67 @@ pub fn main() -> u8 {
                         }
                         .DownloadUpdate => {
                             if s.update_manifest is .Some(m) {
+                                if s.update_dl_job > 0 {
+                                    argus_ai.cancel_download_update_async(s.update_dl_job)
+                                    s.update_dl_job = 0
+                                }
                                 let tmp_dir = std.sys.Env.var("TEMP") ?? (std.sys.Env.var("TMP") ?? ".")
-                                match argus_ai.download_and_verify_update(m.clone(), tmp_dir) {
-                                    .Ok(p) => {
+                                match argus_ai.start_download_update_async(m.clone(), tmp_dir) {
+                                    .Ok((jid, dest)) => {
+                                        s.update_error = ""
+                                        s.update_verified_path = ""
+                                        s.update_dl_job = jid
+                                        s.update_dl_active = true
+                                        s.update_dl_path = dest
+                                        s.update_dl_bytes = 0
+                                        s.update_dl_total = 0
+                                        s.update_status = "Downloading v${m.version} over HTTPS..."
+                                        cmds.after(std.time.millis(80), .UpdateDlPollTick)
+                                    }
+                                    .Err(e) => {
+                                        s.update_dl_active = false
+                                        s.update_verified_path = ""
+                                        s.update_error = e
+                                    }
+                                }
+                            }
+                        }
+                        .CancelUpdateDownload => {
+                            if s.update_dl_job > 0 {
+                                argus_ai.cancel_download_update_async(s.update_dl_job)
+                                s.update_dl_job = 0
+                            }
+                            s.update_dl_active = false
+                            s.update_dl_bytes = 0
+                            s.update_dl_total = 0
+                            s.update_status = "Update download cancelled."
+                        }
+                        .UpdateDlPollTick => {
+                            if s.update_dl_job > 0 && s.update_manifest is .Some(m) {
+                                match argus_ai.poll_download_update_async(s.update_dl_job, s.update_dl_path.clone(), m.installer_sha256.clone()) {
+                                    .Pending(dl, tot) => {
+                                        s.update_dl_bytes = dl
+                                        s.update_dl_total = tot
+                                        cmds.after(std.time.millis(80), .UpdateDlPollTick)
+                                    }
+                                    .Missing => {
+                                        s.update_dl_job = 0
+                                        s.update_dl_active = false
+                                        s.update_error = "Download worker handle was lost."
+                                    }
+                                    .Done(.Err(e)) => {
+                                        s.update_dl_job = 0
+                                        s.update_dl_active = false
+                                        s.update_verified_path = ""
+                                        s.update_error = e
+                                    }
+                                    .Done(.Ok(p)) => {
+                                        s.update_dl_job = 0
+                                        s.update_dl_active = false
                                         s.update_error = ""
                                         s.update_verified_path = p.clone()
                                         s.update_status = "✓ SHA-256 verified! Ready to install from $p"
                                         s.status_msg = "Update v${m.version} downloaded and SHA-256 verified."
-                                    }
-                                    .Err(e) => {
-                                        s.update_verified_path = ""
-                                        s.update_error = e
                                     }
                                 }
                             }

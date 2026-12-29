@@ -236,6 +236,76 @@ pub fn download_and_verify_update(manifest: UpdateManifest, dest_dir: str) -> Re
     }
 }
 
+pub enum DownloadPollResult {
+    Pending(u64, u64)
+    Done(Result<str, str>)
+    Missing
+}
+
+/// Start an asynchronous HTTPS installer download to `dest_dir` with progress polling.
+pub fn start_download_update_async(manifest: UpdateManifest, dest_dir: str) -> Result<(u64, str), str> needs { AiNative } {
+    if !is_trusted_release_url(manifest.installer_url) {
+        return .Err("Refused untrusted update download URL.")
+    }
+    if !is_valid_sha256_hex(manifest.installer_sha256) {
+        return .Err("Refused update without valid SHA-256 checksum.")
+    }
+    let fname = manifest.installer_name.trim()
+    if fname.len() == 0 || fname.contains("/") || fname.contains("\\") || fname.contains("..") || !fname.ends_with(".exe") {
+        return .Err("Invalid installer filename in update manifest.")
+    }
+    let dest = std.path.join(dest_dir, fname)
+    let url_b = std.bytes.of_str(manifest.installer_url)
+    let dest_b = std.bytes.of_str(dest)
+    let jid = AiNative.http_download_async_start(url_b, url_b.len(), dest_b, dest_b.len(), 120000i32)
+    if jid == 0 {
+        .Err("Failed to start background update download.")
+    } else {
+        .Ok((jid, dest))
+    }
+}
+
+/// Poll an in-flight download job; on completion, verifies SHA-256 strictly and deletes on mismatch.
+pub fn poll_download_update_async(job_id: u64, dest: str, expected_sha256: str) -> DownloadPollResult needs { AiNative, std.sys.Fs } {
+    let status: i32 = 0i32
+    let dl: u64 = 0
+    let tot: u64 = 0
+    let st = AiNative.http_download_async_poll(job_id, mut status, mut dl, mut tot)
+    if st == -1i32 {
+        return .Missing
+    }
+    if st == 0i32 {
+        return .Pending(dl, tot)
+    }
+    if status != 200i32 {
+        return .Done(.Err(if status == -30i32 {
+            "Download cancelled."
+        } else if status < 0i32 {
+            "Update download failed (code $status)."
+        } else {
+            "Update download returned HTTP $status."
+        }))
+    }
+    match verify_file_sha256(dest, expected_sha256) {
+        .Ok(true) => .Done(.Ok(dest.clone())),
+        .Ok(false) => {
+            let _rm = try { std.sys.Fs.remove(dest)?; true } catch { std.sys.IoError { .. } => false }
+            .Done(.Err("SHA-256 checksum mismatch! Deleted untrusted download immediately."))
+        }
+        .Err(e) => {
+            let _rm = try { std.sys.Fs.remove(dest)?; true } catch { std.sys.IoError { .. } => false }
+            .Done(.Err(e.clone()))
+        }
+    }
+}
+
+/// Cancel an in-flight background update download.
+pub fn cancel_download_update_async(job_id: u64) needs { AiNative } {
+    if job_id > 0 {
+        AiNative.http_download_async_cancel(job_id)
+    }
+}
+
 /// Launch a previously SHA-256-verified installer executable.
 pub fn launch_verified_installer(path: str) -> Result<(), str> needs { AiNative } {
     let raw = std.bytes.of_str(path)

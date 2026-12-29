@@ -1,6 +1,6 @@
 name: Release
 
-# Triggered ONLY when pushing a version tag (e.g. git tag v0.3.1 && git push origin v0.3.1).
+# Triggered ONLY when pushing a version tag (e.g. git tag v1.0.0 && git push origin v1.0.0).
 # Normal pushes to main run ci.yml only and NEVER create a release.
 on:
   push:
@@ -64,9 +64,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ env.LOCALAPPDATA }}\blood\cache
-          key: blood-pkgs-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          key: blood-pkgs-win-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
           restore-keys: |
-            blood-pkgs-${{ env.BLOOD_VERSION }}-
+            blood-pkgs-win-${{ env.BLOOD_VERSION }}-
 
       - name: Fetch locked Blood dependencies
         shell: pwsh
@@ -75,47 +75,6 @@ jobs:
       - name: Build portable zip and setup installer
         shell: pwsh
         run: .\scripts\build.ps1 -Release -Installer -Version "${{ steps.ver.outputs.version }}"
-
-      - name: Generate SHA256SUMS.txt and update-manifest.json
-        shell: pwsh
-        run: |
-          $v = "${{ steps.ver.outputs.version }}"
-          $tag = "${{ steps.ver.outputs.tag }}"
-          $repo = "${{ github.repository }}"
-          $portName = "argus-v$v-windows-x64-portable.zip"
-          $instName = "argus-v$v-windows-x64-setup.exe"
-          $portHash = (Get-FileHash -Path "dist\$portName" -Algorithm SHA256).Hash.ToLower()
-          $instHash = (Get-FileHash -Path "dist\$instName" -Algorithm SHA256).Hash.ToLower()
-          @("$portHash  $portName", "$instHash  $instName") | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
-          $manifest = [ordered]@{
-            version          = $v
-            tag              = $tag
-            published_at     = (Get-Date).ToUniversalTime().ToString("o")
-            installer_name   = $instName
-            installer_url    = "https://github.com/$repo/releases/download/$tag/$instName"
-            installer_sha256 = $instHash
-            portable_name    = $portName
-            portable_url     = "https://github.com/$repo/releases/download/$tag/$portName"
-            portable_sha256  = $portHash
-            release_url      = "https://github.com/$repo/releases/tag/$tag"
-          }
-          $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath "dist\update-manifest.json" -Encoding utf8
-          Get-Content "dist\SHA256SUMS.txt"
-          Get-Content "dist\update-manifest.json"
-
-      - name: Extract release notes from CHANGELOG.md
-        shell: pwsh
-        run: |
-          $v = "${{ steps.ver.outputs.version }}"
-          $raw = Get-Content -Path "CHANGELOG.md" -Raw
-          $escaped = [regex]::Escape($v)
-          $m = [regex]::Match($raw, "(?s)## \[$escaped\][^\n]*\r?\n(.*?)(?=\r?\n## \[|\r?\n\[Unreleased\]:|\z)")
-          if ($m.Success) {
-            $m.Groups[1].Value.Trim() | Out-File -FilePath "dist\RELEASE_NOTES.md" -Encoding utf8
-          } else {
-            "ARGUS v$v release (see CHANGELOG.md for full details)." | Out-File -FilePath "dist\RELEASE_NOTES.md" -Encoding utf8
-          }
-          Get-Content "dist\RELEASE_NOTES.md"
 
       - name: Smoke-test release CLI & MCP server
         shell: pwsh
@@ -131,15 +90,244 @@ jobs:
           $mcp = '{"jsonrpc":"2.0","id":1,"method":"ping"}' + "`n" | .\target\argus.exe --mcp
           if ($LASTEXITCODE -ne 0 -or -not ($mcp -match '"result":\{\}')) { throw "MCP ping failed" }
 
-      - name: Create GitHub Release
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/argus-v${{ steps.ver.outputs.version }}-windows-x64-portable.zip
+            dist/argus-v${{ steps.ver.outputs.version }}-windows-x64-setup.exe
+
+  linux-release:
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_SHA256: "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version from tag
+        id: ver
+        run: |
+          tag="${{ github.ref_name }}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies (clang, UI/window dev libs)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld pkg-config libwayland-dev libxkbcommon-dev libvulkan-dev libfontconfig1-dev libfreetype-dev libpcap-dev libcurl4-openssl-dev libx11-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          url="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          curl -fsSL "$url" -o /tmp/blood.tar.gz
+          echo "$BLOOD_SHA256  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/blood_dist
+          tar -xzf /tmp/blood.tar.gz -C /tmp/blood_dist
+          binDir="$(dirname "$(find /tmp/blood_dist -name blood -type f | head -1)")"
+          echo "BloodPATH=$binDir" >> "$GITHUB_ENV"
+          echo "$binDir" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-pkgs-linux-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-linux-${{ env.BLOOD_VERSION }}-
+
+      - name: Fetch locked Blood dependencies
+        run: blood pkg fetch
+
+      - name: Build & package Linux x64 release
+        run: |
+          chmod +x scripts/build.sh
+          ./scripts/build.sh --release --skip-tests --version "${{ steps.ver.outputs.version }}"
+
+      - name: Smoke-test Linux CLI & MCP server
+        run: |
+          ver="$(./target/argus --version)"
+          echo "CLI: $ver"
+          echo "$ver" | grep -q "${{ steps.ver.outputs.version }}"
+          ./target/argus ./fixtures/mixed_protocols.pcap | grep -q '"packet_count":13'
+          printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' | ./target/argus --mcp | grep -q '"result":{}'
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: dist/argus-v${{ steps.ver.outputs.version }}-linux-x64-portable.tar.gz
+
+  macos-release:
+    runs-on: macos-latest
+    env:
+      BLOOD_VERSION: "0.0.25"
+      BLOOD_SHA256: "d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version from tag
+        id: ver
+        run: |
+          tag="${{ github.ref_name }}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          url="https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          curl -fsSL "$url" -o /tmp/blood.tar.gz
+          echo "$BLOOD_SHA256  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p /tmp/blood_dist
+          tar -xzf /tmp/blood.tar.gz -C /tmp/blood_dist
+          binDir="$(dirname "$(find /tmp/blood_dist -name blood -type f | head -1)")"
+          echo "BloodPATH=$binDir" >> "$GITHUB_ENV"
+          echo "$binDir" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/blood
+          key: blood-pkgs-macos-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-macos-${{ env.BLOOD_VERSION }}-
+
+      - name: Fetch locked Blood dependencies
+        run: blood pkg fetch
+
+      - name: Build & package macOS arm64 release
+        run: |
+          chmod +x scripts/build.sh
+          ./scripts/build.sh --release --skip-tests --version "${{ steps.ver.outputs.version }}"
+
+      - name: Smoke-test macOS CLI & MCP server
+        run: |
+          ver="$(./target/argus --version)"
+          echo "CLI: $ver"
+          echo "$ver" | grep -q "${{ steps.ver.outputs.version }}"
+          ./target/argus ./fixtures/mixed_protocols.pcap | grep -q '"packet_count":13'
+          printf '{"jsonrpc":"2.0","id":1,"method":"ping"}\n' | ./target/argus --mcp | grep -q '"result":{}'
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist/argus-v${{ steps.ver.outputs.version }}-macos-arm64-portable.tar.gz
+
+  publish-release:
+    needs: [windows-release, linux-release, macos-release]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version from tag
+        id: ver
+        run: |
+          tag="${{ github.ref_name }}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and update-manifest.json
+        run: |
+          python3 - <<'PY'
+          import datetime, hashlib, json, os
+
+          v = "${{ steps.ver.outputs.version }}"
+          tag = "${{ steps.ver.outputs.tag }}"
+          repo = "${{ github.repository }}"
+
+          assets = {
+              "win_setup": f"argus-v{v}-windows-x64-setup.exe",
+              "win_port": f"argus-v{v}-windows-x64-portable.zip",
+              "linux_port": f"argus-v{v}-linux-x64-portable.tar.gz",
+              "macos_port": f"argus-v{v}-macos-arm64-portable.tar.gz",
+          }
+
+          hashes = {}
+          lines = []
+          for key, name in assets.items():
+              p = os.path.join("dist", name)
+              h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+              hashes[key] = h
+              lines.append(f"{h}  {name}")
+
+          with open("dist/SHA256SUMS.txt", "w", encoding="ascii") as f:
+              f.write("\n".join(lines) + "\n")
+
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+          manifest = {
+              "version": v,
+              "tag": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+              "installer_name": assets["win_setup"],
+              "installer_url": f"{base}/{assets['win_setup']}",
+              "installer_sha256": hashes["win_setup"],
+              "portable_name": assets["win_port"],
+              "portable_url": f"{base}/{assets['win_port']}",
+              "portable_sha256": hashes["win_port"],
+              "platforms": {
+                  "windows_x64": {
+                      "installer_name": assets["win_setup"],
+                      "installer_url": f"{base}/{assets['win_setup']}",
+                      "installer_sha256": hashes["win_setup"],
+                      "portable_name": assets["win_port"],
+                      "portable_url": f"{base}/{assets['win_port']}",
+                      "portable_sha256": hashes["win_port"],
+                  },
+                  "linux_x64": {
+                      "portable_name": assets["linux_port"],
+                      "portable_url": f"{base}/{assets['linux_port']}",
+                      "portable_sha256": hashes["linux_port"],
+                  },
+                  "macos_arm64": {
+                      "portable_name": assets["macos_port"],
+                      "portable_url": f"{base}/{assets['macos_port']}",
+                      "portable_sha256": hashes["macos_port"],
+                  },
+              },
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+          }
+          with open("dist/update-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          print(open("dist/SHA256SUMS.txt").read())
+          print(open("dist/update-manifest.json").read())
+          PY
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 - <<'PY'
+          import re
+          v = "${{ steps.ver.outputs.version }}"
+          raw = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"(?s)## \[{re.escape(v)}\][^\n]*\r?\n(.*?)(?=\r?\n## \[|\r?\n\[Unreleased\]:|\Z)", raw)
+          notes = m.group(1).strip() if m else f"ARGUS v{v} release (see CHANGELOG.md)."
+          open("dist/RELEASE_NOTES.md", "w", encoding="utf-8").write(notes + "\n")
+          print(notes[:400])
+          PY
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
-          name: ARGUS ${{ steps.ver.outputs.tag }} (Windows x64)
+          name: ARGUS ${{ steps.ver.outputs.tag }} (Windows x64, Linux x64, macOS arm64)
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: false
           files: |
             dist/argus-v${{ steps.ver.outputs.version }}-windows-x64-portable.zip
             dist/argus-v${{ steps.ver.outputs.version }}-windows-x64-setup.exe
+            dist/argus-v${{ steps.ver.outputs.version }}-linux-x64-portable.tar.gz
+            dist/argus-v${{ steps.ver.outputs.version }}-macos-arm64-portable.tar.gz
             dist/SHA256SUMS.txt
             dist/update-manifest.json

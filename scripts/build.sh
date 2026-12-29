@@ -276,17 +276,25 @@ fi
 
 if [ -f "$ICO" ]; then
     # Runtime fallback for argus_capture.install_window_icon(): <exedir>/assets/argus.ico.
-    mkdir -p "$REPO_ROOT/target/assets"
-    cp -f "$ICO" "$REPO_ROOT/target/assets/argus.ico"
-    if [ -n "$PS" ]; then
-        echo "==> embedding app icon into executables"
-        EMBED_PS="$(to_native_path "$REPO_ROOT/scripts/embed_icon.ps1")"
-        ICO_WIN="$(to_native_path "$ICO")"
-        run_ps_file "$EMBED_PS" -ExePath "$CLI_OUT" -IcoPath "$ICO_WIN" -Verify
-        run_ps_file "$EMBED_PS" -ExePath "$UI_OUT" -IcoPath "$ICO_WIN" -Verify
-    else
-        echo "warning: PowerShell not found; RT_GROUP_ICON embedding skipped (staged file icon only)" >&2
-    fi
+    UNAME_ICON="$(uname -s 2>/dev/null || echo unknown)"
+    case "$UNAME_ICON" in
+        Linux*|Darwin*)
+            # Native PE icon embedding is Windows-only; skip even if pwsh is installed on runner.
+            ;;
+        *)
+            mkdir -p "$REPO_ROOT/target/assets"
+            cp -f "$ICO" "$REPO_ROOT/target/assets/argus.ico"
+            if [ -n "$PS" ]; then
+                echo "==> embedding app icon into executables"
+                EMBED_PS="$(to_native_path "$REPO_ROOT/scripts/embed_icon.ps1")"
+                ICO_WIN="$(to_native_path "$ICO")"
+                run_ps_file "$EMBED_PS" -ExePath "$CLI_OUT" -IcoPath "$ICO_WIN" -Verify
+                run_ps_file "$EMBED_PS" -ExePath "$UI_OUT" -IcoPath "$ICO_WIN" -Verify
+            else
+                echo "warning: PowerShell not found; RT_GROUP_ICON embedding skipped (staged file icon only)" >&2
+            fi
+            ;;
+    esac
 else
     echo "warning: no assets/argus.ico — icon embedding skipped (run scripts/generate_icon.ps1)" >&2
 fi
@@ -299,32 +307,67 @@ echo "  Icon: $([ -f "$REPO_ROOT/target/assets/argus.ico" ] && printf 'embedded 
 DIST_DIR="$REPO_ROOT/dist"
 
 if [ "$RELEASE" -eq 1 ]; then
-    STAGE="$DIST_DIR/argus-v$VERSION-windows-x64-portable"
-    ZIP="$DIST_DIR/argus-v$VERSION-windows-x64-portable.zip"
-    echo "==> staging portable bundle"
-    rm -rf "$STAGE"
-    rm -f "$ZIP"
-    mkdir -p "$STAGE/assets" "$STAGE/fixtures"
-    cp -f "$CLI_POSIX" "$STAGE/argus.exe"
-    cp -f "$UI_POSIX" "$STAGE/argus_ui.exe"
-    cp -f "$REPO_ROOT/LICENSE" "$STAGE/"
-    cp -f "$REPO_ROOT/NOTICE" "$STAGE/"
-    cp -f "$REPO_ROOT/README.md" "$STAGE/"
-    if [ -f "$ICO" ]; then
-        cp -f "$ICO" "$STAGE/assets/argus.ico"
-    fi
-    cp -f "$REPO_ROOT/fixtures/mixed_protocols.pcap" "$STAGE/fixtures/"
-    cp -f "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
-    if run_ps_cmd "Compress-Archive -Path '$(to_native_path "$STAGE")\*' -DestinationPath '$(to_native_path "$ZIP")' -Force"; then
-        :
-    elif command -v zip >/dev/null 2>&1; then
-        (cd "$STAGE" && zip -qr "$(to_native_path "$ZIP")" .)
-    else
-        echo "error: neither PowerShell nor zip is available to build the portable bundle" >&2
-        exit 1
-    fi
-    echo "Portable bundle: $ZIP"
-    echo "  SHA-256: $(sha256sum "$ZIP" | cut -d' ' -f1)"
+    UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
+    case "$UNAME_S" in
+        Linux*)
+            STAGE="$DIST_DIR/argus-v$VERSION-linux-x64-portable"
+            TAR="$DIST_DIR/argus-v$VERSION-linux-x64-portable.tar.gz"
+            echo "==> staging Linux portable bundle"
+            rm -rf "$STAGE" "$TAR"
+            mkdir -p "$STAGE/assets" "$STAGE/fixtures"
+            cp -f "$CLI_POSIX" "$STAGE/argus"
+            cp -f "$UI_POSIX" "$STAGE/argus_ui"
+            chmod +x "$STAGE/argus" "$STAGE/argus_ui"
+            cp -f "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$REPO_ROOT/CHANGELOG.md" "$STAGE/"
+            [ -f "$REPO_ROOT/assets/argus.png" ] && cp -f "$REPO_ROOT/assets/argus.png" "$STAGE/assets/"
+            cp -f "$REPO_ROOT"/fixtures/*.pcap "$REPO_ROOT"/fixtures/*.pcapng "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
+            tar -czf "$TAR" -C "$DIST_DIR" "$(basename "$STAGE")"
+            echo "Portable bundle: $TAR"
+            ;;
+        Darwin*)
+            STAGE="$DIST_DIR/argus-v$VERSION-macos-arm64-portable"
+            TAR="$DIST_DIR/argus-v$VERSION-macos-arm64-portable.tar.gz"
+            echo "==> staging macOS portable bundle"
+            rm -rf "$STAGE" "$TAR"
+            mkdir -p "$STAGE/assets" "$STAGE/fixtures"
+            cp -f "$CLI_POSIX" "$STAGE/argus"
+            cp -f "$UI_POSIX" "$STAGE/argus_ui"
+            chmod +x "$STAGE/argus" "$STAGE/argus_ui"
+            cp -f "$REPO_ROOT/LICENSE" "$REPO_ROOT/NOTICE" "$REPO_ROOT/README.md" "$REPO_ROOT/CHANGELOG.md" "$STAGE/"
+            [ -f "$REPO_ROOT/assets/argus.png" ] && cp -f "$REPO_ROOT/assets/argus.png" "$STAGE/assets/"
+            cp -f "$REPO_ROOT"/fixtures/*.pcap "$REPO_ROOT"/fixtures/*.pcapng "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
+            tar -czf "$TAR" -C "$DIST_DIR" "$(basename "$STAGE")"
+            echo "Portable bundle: $TAR"
+            ;;
+        *)
+            STAGE="$DIST_DIR/argus-v$VERSION-windows-x64-portable"
+            ZIP="$DIST_DIR/argus-v$VERSION-windows-x64-portable.zip"
+            echo "==> staging portable bundle"
+            rm -rf "$STAGE"
+            rm -f "$ZIP"
+            mkdir -p "$STAGE/assets" "$STAGE/fixtures"
+            cp -f "$CLI_POSIX" "$STAGE/argus.exe"
+            cp -f "$UI_POSIX" "$STAGE/argus_ui.exe"
+            cp -f "$REPO_ROOT/LICENSE" "$STAGE/"
+            cp -f "$REPO_ROOT/NOTICE" "$STAGE/"
+            cp -f "$REPO_ROOT/README.md" "$STAGE/"
+            cp -f "$REPO_ROOT/CHANGELOG.md" "$STAGE/"
+            if [ -f "$ICO" ]; then
+                cp -f "$ICO" "$STAGE/assets/argus.ico"
+            fi
+            cp -f "$REPO_ROOT"/fixtures/*.pcap "$REPO_ROOT"/fixtures/*.pcapng "$REPO_ROOT/fixtures/README.md" "$STAGE/fixtures/"
+            if run_ps_cmd "Compress-Archive -Path '$(to_native_path "$STAGE")\*' -DestinationPath '$(to_native_path "$ZIP")' -Force"; then
+                :
+            elif command -v zip >/dev/null 2>&1; then
+                (cd "$STAGE" && zip -qr "$(to_native_path "$ZIP")" .)
+            else
+                echo "error: neither PowerShell nor zip is available to build the portable bundle" >&2
+                exit 1
+            fi
+            echo "Portable bundle: $ZIP"
+            echo "  SHA-256: $(sha256sum "$ZIP" | cut -d' ' -f1)"
+            ;;
+    esac
 fi
 
 if [ "$INSTALLER" -eq 1 ]; then

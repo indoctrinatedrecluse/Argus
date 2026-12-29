@@ -527,11 +527,13 @@ uint64_t argus_http_get_async_start(
     return start_async_job_internal(url_ptr, url_len, NULL, 0, NULL, 0, timeout_ms, 0, 1);
 }
 
-/* Stream an HTTPS GET directly to disk (max 256 MiB). Returns HTTP status or negative error. */
-int32_t argus_http_download_file(
+static int32_t win_http_download_impl(
     const uint8_t *url_ptr, uint64_t url_len,
     const uint8_t *dest_ptr, uint64_t dest_len,
-    int32_t timeout_ms
+    int32_t timeout_ms,
+    volatile LONG64 *out_downloaded,
+    volatile LONG64 *out_total,
+    volatile LONG *cancel_flag
 ) {
     if (!url_ptr || url_len == 0 || !dest_ptr || dest_len == 0) {
         return -1;
@@ -608,6 +610,12 @@ int32_t argus_http_download_file(
         return (int32_t)status_code;
     }
 
+    DWORD clen = 0;
+    DWORD clen_sz = sizeof(clen);
+    if (WinHttpQueryHeaders(h_request, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &clen, &clen_sz, WINHTTP_NO_HEADER_INDEX)) {
+        if (out_total) InterlockedExchange64(out_total, (LONG64)clen);
+    }
+
     HANDLE hf = CreateFileW(dest_w, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) {
         WinHttpCloseHandle(h_request);
@@ -620,7 +628,13 @@ int32_t argus_http_download_file(
     const uint64_t max_bytes = 256ULL * 1024ULL * 1024ULL;
     uint64_t written_total = 0;
     int write_ok = 1;
+    int cancelled = 0;
     for (;;) {
+        if (cancel_flag && InterlockedCompareExchange(cancel_flag, 0, 0) != 0) {
+            cancelled = 1;
+            write_ok = 0;
+            break;
+        }
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(h_request, &avail) || avail == 0) break;
         uint8_t chunk[8192];
@@ -631,6 +645,7 @@ int32_t argus_http_download_file(
         DWORD wbytes = 0;
         if (!WriteFile(hf, chunk, read_bytes, &wbytes, NULL) || wbytes != read_bytes) { write_ok = 0; break; }
         written_total += (uint64_t)read_bytes;
+        if (out_downloaded) InterlockedExchange64(out_downloaded, (LONG64)written_total);
     }
 
     CloseHandle(hf);
@@ -640,10 +655,168 @@ int32_t argus_http_download_file(
     if (!write_ok || written_total == 0) {
         DeleteFileW(dest_w);
         HeapFree(GetProcessHeap(), 0, dest_w);
-        return -21;
+        return cancelled ? -30 : -21;
     }
     HeapFree(GetProcessHeap(), 0, dest_w);
     return 200;
+}
+
+int32_t argus_http_download_file(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *dest_ptr, uint64_t dest_len,
+    int32_t timeout_ms
+) {
+    return win_http_download_impl(url_ptr, url_len, dest_ptr, dest_len, timeout_ms, NULL, NULL, NULL);
+}
+
+typedef struct ArgusDlJob {
+    uint64_t id;
+    uint8_t *url;
+    uint64_t url_len;
+    uint8_t *dest;
+    uint64_t dest_len;
+    int32_t timeout_ms;
+    int32_t status_code;
+    volatile LONG64 downloaded;
+    volatile LONG64 total;
+    volatile LONG done;
+    volatile LONG cancel;
+    HANDLE thread;
+    struct ArgusDlJob *next;
+} ArgusDlJob;
+
+static ArgusDlJob *g_dl_jobs = NULL;
+
+static void free_dl_job(ArgusDlJob *j) {
+    if (!j) return;
+    if (j->url) HeapFree(GetProcessHeap(), 0, j->url);
+    if (j->dest) HeapFree(GetProcessHeap(), 0, j->dest);
+    if (j->thread) CloseHandle(j->thread);
+    HeapFree(GetProcessHeap(), 0, j);
+}
+
+static DWORD WINAPI async_dl_thread(LPVOID param) {
+    ArgusDlJob *j = (ArgusDlJob *)param;
+    int32_t rc = win_http_download_impl(
+        j->url, j->url_len, j->dest, j->dest_len, j->timeout_ms,
+        &j->downloaded, &j->total, &j->cancel
+    );
+    EnterCriticalSection(&g_job_lock);
+    j->status_code = rc;
+    LONG drop = j->cancel;
+    InterlockedExchange(&j->done, 1);
+    LeaveCriticalSection(&g_job_lock);
+    if (drop) {
+        free_dl_job(j);
+    }
+    return 0;
+}
+
+uint64_t argus_http_download_async_start(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *dest_ptr, uint64_t dest_len,
+    int32_t timeout_ms
+) {
+    if (!url_ptr || url_len == 0 || !dest_ptr || dest_len == 0) return 0;
+    InitOnceExecuteOnce(&g_job_init, init_job_lock_cb, NULL, NULL);
+    ArgusDlJob *j = (ArgusDlJob *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(ArgusDlJob));
+    if (!j) return 0;
+    j->url = dup_bytes(url_ptr, url_len);
+    j->url_len = url_len;
+    j->dest = dup_bytes(dest_ptr, dest_len);
+    j->dest_len = dest_len;
+    j->timeout_ms = timeout_ms;
+    if (!j->url || !j->dest) { free_dl_job(j); return 0; }
+    EnterCriticalSection(&g_job_lock);
+    uint64_t id = g_next_job_id++;
+    if (g_next_job_id == 0) g_next_job_id = 1;
+    j->id = id;
+    j->next = g_dl_jobs;
+    g_dl_jobs = j;
+    LeaveCriticalSection(&g_job_lock);
+    HANDLE th = CreateThread(NULL, 0, async_dl_thread, j, 0, NULL);
+    if (!th) {
+        EnterCriticalSection(&g_job_lock);
+        ArgusDlJob **pp = &g_dl_jobs;
+        while (*pp) { if (*pp == j) { *pp = j->next; break; } pp = &(*pp)->next; }
+        LeaveCriticalSection(&g_job_lock);
+        free_dl_job(j);
+        return 0;
+    }
+    EnterCriticalSection(&g_job_lock);
+    j->thread = th;
+    LeaveCriticalSection(&g_job_lock);
+    return id;
+}
+
+int32_t argus_http_download_async_poll(
+    uint64_t job_id,
+    int32_t *out_status,
+    uint64_t *out_downloaded,
+    uint64_t *out_total
+) {
+    if (out_status) *out_status = 0;
+    if (out_downloaded) *out_downloaded = 0;
+    if (out_total) *out_total = 0;
+    if (job_id == 0) return -1;
+    InitOnceExecuteOnce(&g_job_init, init_job_lock_cb, NULL, NULL);
+    ArgusDlJob *finished = NULL;
+    int32_t state = -1;
+    EnterCriticalSection(&g_job_lock);
+    ArgusDlJob **pp = &g_dl_jobs;
+    while (*pp) {
+        if ((*pp)->id == job_id) {
+            ArgusDlJob *j = *pp;
+            if (out_downloaded) {
+                LONG64 d = InterlockedCompareExchange64(&j->downloaded, 0, 0);
+                *out_downloaded = d > 0 ? (uint64_t)d : 0;
+            }
+            if (out_total) {
+                LONG64 t = InterlockedCompareExchange64(&j->total, 0, 0);
+                *out_total = t > 0 ? (uint64_t)t : 0;
+            }
+            if (j->done) {
+                finished = j;
+                *pp = j->next;
+                state = 1;
+            } else {
+                state = 0;
+            }
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    LeaveCriticalSection(&g_job_lock);
+    if (finished) {
+        if (out_status) *out_status = finished->status_code;
+        if (finished->thread) WaitForSingleObject(finished->thread, 1000);
+        free_dl_job(finished);
+    }
+    return state;
+}
+
+void argus_http_download_async_cancel(uint64_t job_id) {
+    if (job_id == 0) return;
+    InitOnceExecuteOnce(&g_job_init, init_job_lock_cb, NULL, NULL);
+    ArgusDlJob *finished = NULL;
+    EnterCriticalSection(&g_job_lock);
+    ArgusDlJob **pp = &g_dl_jobs;
+    while (*pp) {
+        if ((*pp)->id == job_id) {
+            ArgusDlJob *j = *pp;
+            *pp = j->next;
+            j->next = NULL;
+            InterlockedExchange(&j->cancel, 1);
+            if (j->done) finished = j;
+            break;
+        }
+        pp = &(*pp)->next;
+    }
+    LeaveCriticalSection(&g_job_lock);
+    if (finished) {
+        if (finished->thread) WaitForSingleObject(finished->thread, 1000);
+        free_dl_job(finished);
+    }
 }
 
 int32_t argus_launch_installer(const uint8_t *path_ptr, uint64_t path_len) {
@@ -665,7 +838,23 @@ int32_t argus_launch_installer(const uint8_t *path_ptr, uint64_t path_len) {
         HeapFree(GetProcessHeap(), 0, path_w);
         return -3;
     }
-    HINSTANCE res = ShellExecuteW(NULL, L"open", path_w, L"/CLOSEAPPLICATIONS", NULL, SW_SHOWNORMAL);
+    /* Auto-detect current install directory and pass /DIR= so Inno updates in place. */
+    wchar_t params[2200];
+    ZeroMemory(params, sizeof(params));
+    wchar_t self_path[2048];
+    DWORD sn = GetModuleFileNameW(NULL, self_path, 2048);
+    if (sn > 0 && sn < 2048) {
+        wchar_t *slash = wcsrchr(self_path, L'\\');
+        if (slash) {
+            *slash = L'\0';
+            _snwprintf(params, 2199, L"/CLOSEAPPLICATIONS /DIR=\"%s\"", self_path);
+        } else {
+            wcscpy(params, L"/CLOSEAPPLICATIONS");
+        }
+    } else {
+        wcscpy(params, L"/CLOSEAPPLICATIONS");
+    }
+    HINSTANCE res = ShellExecuteW(NULL, L"open", path_w, params, NULL, SW_SHOWNORMAL);
     HeapFree(GetProcessHeap(), 0, path_w);
     return ((INT_PTR)res > 32) ? 0 : -4;
 }
@@ -1262,6 +1451,32 @@ int32_t argus_http_download_file(
 int32_t argus_launch_installer(const uint8_t *path_ptr, uint64_t path_len) {
     (void)path_ptr; (void)path_len;
     return -10;
+}
+
+uint64_t argus_http_download_async_start(
+    const uint8_t *url_ptr, uint64_t url_len,
+    const uint8_t *dest_ptr, uint64_t dest_len,
+    int32_t timeout_ms
+) {
+    (void)url_ptr; (void)url_len; (void)dest_ptr; (void)dest_len; (void)timeout_ms;
+    return 0;
+}
+
+int32_t argus_http_download_async_poll(
+    uint64_t job_id,
+    int32_t *out_status,
+    uint64_t *out_downloaded,
+    uint64_t *out_total
+) {
+    (void)job_id;
+    if (out_status) *out_status = -10;
+    if (out_downloaded) *out_downloaded = 0;
+    if (out_total) *out_total = 0;
+    return -1;
+}
+
+void argus_http_download_async_cancel(uint64_t job_id) {
+    (void)job_id;
 }
 
 uint64_t argus_http_post_async_start(

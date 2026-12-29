@@ -22,7 +22,11 @@ AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}/issues
 AppUpdatesURL={#MyAppURL}/releases
 DefaultDirName={autopf}\{#MyAppName}
+DisableDirPage=no
+UsePreviousAppDir=yes
+DirExistsWarning=no
 DefaultGroupName={#MyAppName}
+DisableProgramGroupPage=no
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
 OutputDir=..\dist
@@ -44,7 +48,8 @@ ChangesAssociations=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "startmenuicon"; Description: "Create a Start Menu shortcut"; GroupDescription: "Shortcuts:"
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "Shortcuts:"; Flags: unchecked
 Name: "addtopath"; Description: "Add ARGUS CLI (argus.exe) to user PATH"; GroupDescription: "Developer options:"
 Name: "assocpcap"; Description: "Associate .pcap and .pcapng files with ARGUS"; GroupDescription: "File associations:"; Flags: unchecked
 
@@ -61,8 +66,8 @@ Source: "..\fixtures\*.pcapng"; DestDir: "{app}\fixtures"; Flags: ignoreversion
 Source: "..\fixtures\README.md"; DestDir: "{app}\fixtures"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0
-Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\assets\argus.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; Tasks: startmenuicon
+Name: "{group}\Uninstall {#MyAppName}"; Filename: "{uninstallexe}"; IconFilename: "{app}\assets\argus.ico"; Tasks: startmenuicon
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\{#MyAppExeName}"; IconIndex: 0; Tasks: desktopicon
 
 [Registry]
